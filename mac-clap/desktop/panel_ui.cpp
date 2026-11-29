@@ -43,12 +43,25 @@ PanelUI::PanelUI (DesktopPlugin* plugin)
 
 PanelUI::~PanelUI() { cancelInput(); }
 
+void PanelUI::lostCapture()
+{
+    if (drag_ == Drag::None) return;
+    cancelInput();
+}
+
 void PanelUI::cancelInput()
 {
     // A host can close the editor in the middle of a note or an automation gesture.
     moved_ = true;
-    if (drag_ == Drag::MenuPending) drag_ = Drag::None;
-    else mouseUp (lastX_, lastY_, dragButton_, 0);
+    if (drag_ == Drag::MenuPending)
+    {
+        drag_ = Drag::None;
+        dragTile_ = -1;
+        dragSpot_ = {};
+        fullDirty_ = true;
+    }
+    else
+        mouseUp (lastX_, lastY_, dragButton_, 0);
     dragParam_ = dragParamY_ = -1;
     closePopup();
     endWheelGesture();
@@ -241,6 +254,11 @@ Rect PanelUI::update (uint64_t now)
     if (wheelParam_ >= 0 && now_ - wheelAt_ > 240)
         endWheelGesture();
 
+    if (p_->pendingTextRefresh.exchange (false, std::memory_order_acq_rel))
+    {
+        p_->screenWholeNeeded = true;
+        fullDirty_ = true;
+    }
     if (layoutDirty_)
     {
         layout();

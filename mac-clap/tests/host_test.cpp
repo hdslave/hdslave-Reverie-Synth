@@ -707,6 +707,29 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, boo
         process (&inEv);
         if (value (57) != 0 || value (58) != 0) return false;
 
+        mouse (0, 384, 136);
+        mouse (1, 420, 100);
+        process (&inEv);
+        const double held57 = value (57), held58 = value (58);
+        mouse (4, 420, 100);
+        process (&inEv);
+        if (!ctx.openGestures.empty())
+        {
+            std::fprintf (stderr, "FAIL: losing mouse capture left motion pad gestures open\n");
+            return false;
+        }
+        mouse (1, 200, 40);
+        process (&inEv);
+        if (value (57) != held57 || value (58) != held58)
+        {
+            std::fprintf (stderr, "FAIL: a lost mouse capture kept dragging the motion pad\n");
+            return false;
+        }
+        mouse (2, 200, 40);
+        click (384, 136, 2);
+        process (&inEv);
+        if (value (57) != 0 || value (58) != 0) return false;
+
         // A save can arrive between mouse-up and the next process or flush.
         auto centered = MemStream::save (plug, state);
         mouse (0, 384, 136);

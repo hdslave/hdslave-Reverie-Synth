@@ -208,7 +208,11 @@ void CLAP_ABI tParamsRescan (const clap_host_t* h, clap_param_rescan_flags flags
 {
     auto* dp = fromHost (h);
     if (!dp) return;
-    dp->markAllDirty();
+    // A text refresh must not wipe a drag's held value; ask the panel to redraw text instead.
+    if (flags == CLAP_PARAM_RESCAN_TEXT)
+        dp->pendingTextRefresh.store (true, std::memory_order_release);
+    else
+        dp->markAllDirty();
     dp->pendingRescanFlags.fetch_or (flags, std::memory_order_acq_rel);
     scheduleMainThreadFlush (dp);
 }
@@ -634,8 +638,18 @@ void drainUiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_inp
             if (flags & 1) out.pushGesture (0, id, true);
             if (flags & 2)
             {
-                const UiParamEvent value { UiEventKind::Value, id, dp.spillValues[i].load (std::memory_order_relaxed),
-                                           dp.spillSequences[i].load (std::memory_order_relaxed) };
+                // Seqlock read matching spill(Value): even sequence means committed (value, sequence) pair.
+                uint64_t s1 = 0, s2 = 0;
+                double val = 0.0;
+                do
+                {
+                    s1 = dp.spillSequences[i].load (std::memory_order_acquire);
+                    if (s1 & 1u) continue;
+                    val = dp.spillValues[i].load (std::memory_order_relaxed);
+                    std::atomic_thread_fence (std::memory_order_acquire);
+                    s2 = dp.spillSequences[i].load (std::memory_order_relaxed);
+                } while (s1 != s2);
+                const UiParamEvent value { UiEventKind::Value, id, val, s1 >> 1u };
                 if (reverie::currentPanelEdit (dp.inner, value.sequence))
                 {
                     merged.addInjected (value, dp.inner);
@@ -1180,6 +1194,8 @@ void CLAP_ABI wrapDeactivate (const clap_plugin_t* p)
 {
     auto& dp = of (p);
     dp.processing.store (false, std::memory_order_release);
+    std::fill (dp.openGestures.begin(), dp.openGestures.end(), GestureState::Closed);
+    dp.retryGestureEnds = false;
     if (dp.inner) dp.inner->deactivate (dp.inner);
 }
 
@@ -1262,6 +1278,7 @@ void debugUiMouse (const clap_plugin_t* p, int kind, float x, float y, int butto
     else if (kind == 1) dp.ui->mouseMove (x, y, mods);
     else if (kind == 2) dp.ui->mouseUp (x, y, button, mods);
     else if (kind == 3) dp.ui->wheel (x, y, 0.0f, delta, false, mods);
+    else if (kind == 4) dp.ui->lostCapture();
 }
 int debugPresetCount (const clap_plugin_t* p) { return int (of (p).presets.size()); }
 bool debugPresetLoad (const clap_plugin_t* p, int index) { return of (p).loadPresetByIndex (index); }
@@ -1565,10 +1582,15 @@ void DesktopPlugin::spill (UiEventKind kind, clap_id id, double value, uint64_t 
                 flags.fetch_or (1, std::memory_order_acq_rel);
             break;
         case UiEventKind::Value:
+        {
+            const uint64_t encoded = sequence << 1u;
+            spillSequences[size_t (index)].store (encoded | 1u, std::memory_order_relaxed);
+            std::atomic_thread_fence (std::memory_order_release);
             spillValues[size_t (index)].store (value, std::memory_order_relaxed);
-            spillSequences[size_t (index)].store (sequence, std::memory_order_relaxed);
+            spillSequences[size_t (index)].store (encoded, std::memory_order_release);
             flags.fetch_or (2, std::memory_order_acq_rel);
             break;
+        }
         case UiEventKind::GestureEnd:
             flags.fetch_or (4, std::memory_order_acq_rel);
             break;

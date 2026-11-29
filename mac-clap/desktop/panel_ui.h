@@ -68,6 +68,7 @@ public:
     void rotate (float x, float y, float degrees);
     void mouseExit();
     void cancelInput();
+    void lostCapture();
     bool key (int k);
 
     double lastRenderMs() const { return lastRenderMs_; }

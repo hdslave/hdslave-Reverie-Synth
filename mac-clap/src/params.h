@@ -16,7 +16,7 @@
 #include "../../src/mood_data.h"
 
 #ifndef REVERIE_VERSION
-#define REVERIE_VERSION "0.3.8"
+#define REVERIE_VERSION "0.3.9"
 #endif
 
 namespace reverie
