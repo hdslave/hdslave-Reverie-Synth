@@ -1,6 +1,7 @@
 // Black-box CLAP screen contract test. Runs on the native preview and the ARMv7 device build.
 #include "png.h"
-#include "sixteen_screen.h"
+#include <sixteen/screen.h>
+#include <sixteen/screen-v1.h>
 #include "presets.h"
 #include "engine.h"
 #include "mood_notes.h"
@@ -18,7 +19,7 @@
 namespace
 {
 using namespace reverie::ParamId;
-constexpr int canvasWidth = SIXTEEN_SCREEN_WIDTH, height = SIXTEEN_SCREEN_HEIGHT, stride = canvasWidth + 12;
+constexpr int canvasWidth = SIXTEEN_SCREEN_V1_WIDTH, height = SIXTEEN_SCREEN_V1_HEIGHT, stride = canvasWidth + 12;
 constexpr uint32_t guard = 0x12345678;
 int wakes = 0;
 
@@ -26,7 +27,7 @@ struct Fixture
 {
     clap_host host {};
     const clap_plugin* plugin = nullptr;
-    const sixteen_plugin_screen_t* screen = nullptr;
+    const sixteen_plugin_screen_v1_t* screen = nullptr;
     const clap_plugin_params_t* params = nullptr;
     clap_event_note_t note {};
     bool sendNote = false;
@@ -36,7 +37,7 @@ struct Fixture
     float left[256] {}, right[256] {};
     float* channels[2] = { left, right };
     std::vector<uint32_t> pixels = std::vector<uint32_t> (stride * height, guard);
-    sixteen_screen_surface_t surface { pixels.data(), canvasWidth, height, stride, 0 };
+    sixteen_screen_surface_v1_t surface { pixels.data(), canvasWidth, height, stride, 0 };
 
     void attach (const clap_plugin_factory_t& factory)
     {
@@ -46,7 +47,7 @@ struct Fixture
         host.request_process = [] (const clap_host*) { ++wakes; };
         plugin = factory.create_plugin (&factory, &host, factory.get_plugin_descriptor (&factory, 0)->id);
         assert (plugin && plugin->init (plugin));
-        screen = static_cast<const sixteen_plugin_screen_t*> (plugin->get_extension (plugin, SIXTEEN_EXT_SCREEN));
+        screen = static_cast<const sixteen_plugin_screen_v1_t*> (plugin->get_extension (plugin, SIXTEEN_EXT_SCREEN_V1));
         params = static_cast<const clap_plugin_params_t*> (plugin->get_extension (plugin, CLAP_EXT_PARAMS));
         assert (screen && params && plugin->activate (plugin, 48000.0, 1, 256) && plugin->start_processing (plugin));
 
@@ -372,15 +373,15 @@ int main (int argc, char** argv)
     // The Mood encoder bank, screen pads and physical chromatic notes must agree.
     assert (f.touch (SIXTEEN_TOUCH_DOWN, 367, 97));
     uint32_t moodIds[6];
-    char bankName[SIXTEEN_TAB_NAME_SIZE] {};
+    char bankName[SIXTEEN_SCREEN_V1_TAB_NAME_SIZE] {};
     assert (screen->knobs (plugin, moodIds, bankName) && moodIds[0] == 97 && moodIds[1] == 98);
     f.setValue (moodIds[0], 2);
     f.setValue (moodIds[1], -3);
     assert (f.touch (SIXTEEN_TOUCH_DOWN, 240, 97));
     uint32_t progIds[6];
     assert (screen->knobs (plugin, progIds, bankName));
-    assert (progIds[0] == SIXTEEN_INVALID_PARAM_ID && progIds[1] == SIXTEEN_INVALID_PARAM_ID && progIds[2] == SIXTEEN_INVALID_PARAM_ID);
-    assert (progIds[3] == octave && progIds[4] == strum && progIds[5] == SIXTEEN_INVALID_PARAM_ID);
+    assert (progIds[0] == SIXTEEN_SCREEN_V1_INVALID_PARAM_ID && progIds[1] == SIXTEEN_SCREEN_V1_INVALID_PARAM_ID && progIds[2] == SIXTEEN_SCREEN_V1_INVALID_PARAM_ID);
+    assert (progIds[3] == octave && progIds[4] == strum && progIds[5] == SIXTEEN_SCREEN_V1_INVALID_PARAM_ID);
     assert (f.touch (SIXTEEN_TOUCH_DOWN, 367, 97));
     assert (f.frame (true));
     const auto moodIdle = f.pixels;
@@ -455,11 +456,11 @@ int main (int argc, char** argv)
         for (int b = 0; b < bankCounts[p]; ++b)
         {
             uint32_t ids[6];
-            char label[SIXTEEN_TAB_NAME_SIZE] {};
+            char label[SIXTEEN_SCREEN_V1_TAB_NAME_SIZE] {};
             assert (screen->knobs (plugin, ids, label));
             assert (std::strstr (label, " / ") != nullptr);
             for (auto id : ids)
-                if (id != SIXTEEN_INVALID_PARAM_ID) { const int row = reverie::paramIndex (id); assert (row >= 0); ++uses[row]; }
+                if (id != SIXTEEN_SCREEN_V1_INVALID_PARAM_ID) { const int row = reverie::paramIndex (id); assert (row >= 0); ++uses[row]; }
             if (p == 0 && b == 0)
             {
                 const uint32_t expected[] = { 99, voicing, key, octave, strum, 100 };
@@ -627,11 +628,142 @@ int main (int argc, char** argv)
                  bothRangesMatch ? "PASS" : "FAIL", oldChordReleased ? "PASS" : "FAIL");
     std::printf ("Late keyed NOTE_OFF/CHOKE: %s\nPreset boundary jump: %.7f\n",
                  retriggerKept ? "PASS" : "FAIL", transitionJump);
+    // sp16plugins SPEC 0.2: org.sixteen.screen/2 dirty rects, 18-page clap.remote-controls,
+    // suggest_page, request_redraw coalescing, optional clap.timer-support, paired Motion gestures.
+    {
+        struct V2HostState
+        {
+            int redraws = 0, remoteChanged = 0;
+            std::vector<clap_id> suggested;
+            clap_id nextTimer = 10;
+            std::vector<std::pair<clap_id, uint32_t>> regTimers;
+            std::vector<clap_id> unregTimers;
+        } st;
+        static V2HostState* activeSt = nullptr;
+        activeSt = &st;
+        static const sixteen_host_screen_t s16Host { sizeof (sixteen_host_screen_t), SIXTEEN_SCREEN_VERSION,
+                                                     [] (const void*) { ++activeSt->redraws; } };
+        static const clap_host_remote_controls_t remoteHost {
+            [] (const clap_host*) { ++activeSt->remoteChanged; },
+            [] (const clap_host*, clap_id id) { activeSt->suggested.push_back (id); },
+        };
+        static const clap_host_timer_support_t timerHost {
+            [] (const clap_host*, uint32_t ms, clap_id* id) {
+                if (! id) return false;
+                *id = activeSt->nextTimer++;
+                activeSt->regTimers.push_back ({ *id, ms });
+                return true;
+            },
+            [] (const clap_host*, clap_id id) {
+                activeSt->unregTimers.push_back (id);
+                return true;
+            },
+        };
+        clap_host h2 {};
+        h2.clap_version = CLAP_VERSION;
+        h2.name = "SP-16 v2 test";
+        h2.get_extension = [] (const clap_host*, const char* id) -> const void* {
+            if (std::strcmp (id, SIXTEEN_EXT_SCREEN_HOST) == 0) return &s16Host;
+            if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0) return &remoteHost;
+            if (std::strcmp (id, CLAP_EXT_TIMER_SUPPORT) == 0) return &timerHost;
+            return nullptr;
+        };
+        h2.request_process = [] (const clap_host*) {};
+        h2.request_callback = [] (const clap_host*) {};
+        const clap_plugin* p2 = factory->create_plugin (factory, &h2, factory->get_plugin_descriptor (factory, 0)->id);
+        assert (p2 && p2->init (p2));
+        const auto* v2 = static_cast<const sixteen_plugin_screen_t*> (p2->get_extension (p2, SIXTEEN_EXT_SCREEN));
+        const auto* rc = static_cast<const clap_plugin_remote_controls_t*> (p2->get_extension (p2, CLAP_EXT_REMOTE_CONTROLS));
+        const auto* tm = static_cast<const clap_plugin_timer_support_t*> (p2->get_extension (p2, CLAP_EXT_TIMER_SUPPORT));
+        const auto* pr = static_cast<const clap_plugin_params_t*> (p2->get_extension (p2, CLAP_EXT_PARAMS));
+        assert (v2 && v2->struct_size >= sizeof (sixteen_plugin_screen_t) && v2->version == SIXTEEN_SCREEN_VERSION);
+        assert (rc && rc->count (p2) == 18 && tm && pr);
+        clap_remote_controls_page_t rpage {};
+        assert (! rc->get (p2, 18, &rpage));
+        for (uint32_t i = 0; i < 18; ++i)
+        {
+            std::memset (&rpage, 0, sizeof (rpage));
+            assert (rc->get (p2, i, &rpage));
+            assert (rpage.page_id == i && rpage.param_ids[6] == CLAP_INVALID_ID && rpage.param_ids[7] == CLAP_INVALID_ID);
+        }
+        uint16_t pw = 0, ph = 0;
+        assert (v2->preferred_size (p2, &pw, &ph) && pw == SIXTEEN_SCREEN_DEFAULT_WIDTH && ph == SIXTEEN_SCREEN_DEFAULT_HEIGHT);
+        assert (p2->activate (p2, 48000.0, 1, 256) && p2->start_processing (p2));
+        v2->on_open (p2, pw, ph);
+        assert (st.regTimers.size() == 1 && st.regTimers[0].second == 40);
+        tm->on_timer (p2, st.regTimers[0].first);
+        tm->on_timer (p2, st.regTimers[0].first);
+        assert (st.redraws == 1);
+
+        std::vector<uint32_t> px ((size_t) pw * ph, 0u);
+        sixteen_screen_surface_t s2 {};
+        s2.struct_size = sizeof (s2);
+        s2.version = SIXTEEN_SCREEN_VERSION;
+        s2.pixels = px.data();
+        s2.width = pw;
+        s2.height = ph;
+        s2.stride = pw;
+        s2.now_ms = 1000;
+        sixteen_screen_rect_t rects[4] {};
+        uint32_t n = v2->render (p2, &s2, true, rects, 4);
+        assert (n == 1 && rects[0].x == 0 && rects[0].y == 0 && rects[0].width == pw && rects[0].height == ph);
+        assert (v2->render (p2, &s2, false, rects, 4) == 0);
+
+        // Selector turn advances bank within Chord pads -> suggest_page(1).
+        assert (v2->selector_turn (p2, 1));
+        assert (st.suggested.size() == 1 && st.suggested.back() == 1);
+        const auto before = px;
+        s2.now_ms += 45;
+        n = v2->render (p2, &s2, false, rects, 4);
+        assert (n == 1);
+        for (int y = 0; y < ph; ++y)
+            for (int x = 0; x < pw; ++x)
+                if (px[(size_t) y * pw + (size_t) x] != before[(size_t) y * pw + (size_t) x])
+                    assert (x >= rects[0].x && x < rects[0].x + rects[0].width && y >= rects[0].y && y < rects[0].y + rects[0].height);
+
+        // Paired Motion X/Y touch drag gestures, closed cleanly on on_close mid-drag.
+        struct Ev { uint16_t type; clap_id id; };
+        std::vector<Ev> evs;
+        clap_input_events_t emptyIn { nullptr, [] (const clap_input_events_t*) { return 0u; },
+                                      [] (const clap_input_events_t*, uint32_t) -> const clap_event_header_t* { return nullptr; } };
+        clap_output_events_t capOut { &evs, [] (const clap_output_events_t* o, const clap_event_header_t* h) {
+            auto* out = static_cast<std::vector<Ev>*> (o->ctx);
+            if (h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_VALUE)
+                out->push_back ({ h->type, reinterpret_cast<const clap_event_param_value*> (h)->param_id });
+            else if (h->space_id == CLAP_CORE_EVENT_SPACE_ID
+                     && (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN || h->type == CLAP_EVENT_PARAM_GESTURE_END))
+                out->push_back ({ h->type, reinterpret_cast<const clap_event_param_gesture*> (h)->param_id });
+            return true;
+        } };
+        pr->flush (p2, &emptyIn, &capOut);
+        evs.clear();
+        assert (v2->touch (p2, SIXTEEN_TOUCH_DOWN, 472, 188));
+        assert (v2->touch (p2, SIXTEEN_TOUCH_MOVE, 500, 160));
+        v2->on_close (p2);
+        assert (st.unregTimers.size() == 1 && st.unregTimers[0] == st.regTimers[0].first);
+        pr->flush (p2, &emptyIn, &capOut);
+        int xBeg = 0, xEnd = 0, yBeg = 0, yEnd = 0, xVal = 0, yVal = 0;
+        for (const auto& ev : evs)
+        {
+            if (ev.id == reverie::paramTable[motionX].id && ev.type == CLAP_EVENT_PARAM_GESTURE_BEGIN) ++xBeg;
+            if (ev.id == reverie::paramTable[motionX].id && ev.type == CLAP_EVENT_PARAM_GESTURE_END) ++xEnd;
+            if (ev.id == reverie::paramTable[motionX].id && ev.type == CLAP_EVENT_PARAM_VALUE) ++xVal;
+            if (ev.id == reverie::paramTable[motionY].id && ev.type == CLAP_EVENT_PARAM_GESTURE_BEGIN) ++yBeg;
+            if (ev.id == reverie::paramTable[motionY].id && ev.type == CLAP_EVENT_PARAM_GESTURE_END) ++yEnd;
+            if (ev.id == reverie::paramTable[motionY].id && ev.type == CLAP_EVENT_PARAM_VALUE) ++yVal;
+        }
+        assert (xBeg == 1 && xEnd == 1 && xVal >= 1 && yBeg == 1 && yEnd == 1 && yVal >= 1);
+        p2->stop_processing (p2);
+        p2->deactivate (p2);
+        p2->destroy (p2);
+        activeSt = nullptr;
+    }
+
     f.stop();
     entry->deinit();
     dlclose (dylib);
     if (! bothRangesMatch || ! oldChordReleased || ! retriggerKept || transitionJump > 1.0e-5f) return 1;
     assert (checkMoodNotes());
-    std::puts ("SP-16 screen, Mood, Prog banks, 88 parameters, chord pads, Motion, factory discovery, bottom-row selection and wet phaser audio passed");
+    std::puts ("SP-16 screen v2/v1, 18 remote-controls pages, Mood, Prog banks, 88 parameters, chord pads, Motion gestures, factory discovery, bottom-row selection and wet phaser audio passed");
     return 0;
 }

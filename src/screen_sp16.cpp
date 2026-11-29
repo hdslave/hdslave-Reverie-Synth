@@ -10,7 +10,7 @@ namespace
 using namespace hdui;
 using namespace ParamId;
 
-constexpr int w = SIXTEEN_SCREEN_WIDTH, h = SIXTEEN_SCREEN_HEIGHT;
+constexpr int w = SIXTEEN_SCREEN_DEFAULT_WIDTH, h = SIXTEEN_SCREEN_DEFAULT_HEIGHT;
 constexpr int headerH = 80, bodyTop = 114, paneW = w / 2;
 constexpr int patchX = 509, patchW = 262, arrowW = 36, patchH = 42;
 constexpr int viewsY = 43;
@@ -27,7 +27,7 @@ struct Bank
     std::array<uint32_t, 6> ids;
 };
 
-constexpr auto none = SIXTEEN_INVALID_PARAM_ID;
+constexpr auto none = SIXTEEN_SCREEN_V1_INVALID_PARAM_ID;
 constexpr Bank chordBanks[] = {
     { "Progression", "CHORDS / PROG", { originalProgression, voicing, key, octave, strum, progBank } },
     { "Feel", "CHORDS / FEEL", { humanize, bass, velocity, glide, latch, none } },
@@ -183,14 +183,45 @@ void section (const Raster& r, int x, int y, int width, const char* label)
 }
 } // namespace
 
-void Sp16Screen::knobs (uint32_t ids[6], char name[SIXTEEN_TAB_NAME_SIZE]) const
+void Sp16Screen::knobs (uint32_t ids[6], char name[SIXTEEN_SCREEN_V1_TAB_NAME_SIZE]) const
 {
     const Bank& bank = pages[page].banks[banks[page]];
     std::transform (bank.ids.begin(), bank.ids.end(), ids, [this] (uint32_t row) {
         if (row == originalProgression && std::lround (value (progBank)) != 0) row = progression;
         return row == none || !plots.controlEnabled (row) ? none : paramTable[row].id;
     });
-    std::snprintf (name, SIXTEEN_TAB_NAME_SIZE, "%s", bank.strip);
+    std::snprintf (name, SIXTEEN_SCREEN_V1_TAB_NAME_SIZE, "%s", bank.strip);
+}
+
+bool Sp16Screen::remotePageInfo (uint32_t index, uint32_t ids[6], const char*& section, const char*& name) const
+{
+    if (ids == nullptr)
+        return false;
+    uint32_t cursor = 0;
+    for (int p = 0; p < Screen::pageCount; ++p)
+    {
+        if (index < cursor + (uint32_t) pages[p].count)
+        {
+            const Bank& bank = pages[p].banks[index - cursor];
+            std::transform (bank.ids.begin(), bank.ids.end(), ids, [this] (uint32_t row) {
+                if (row == originalProgression && std::lround (value (progBank)) != 0) row = progression;
+                return row == none || ! plots.controlEnabled (row) ? none : paramTable[row].id;
+            });
+            section = pages[p].heading;
+            name = bank.strip;
+            return true;
+        }
+        cursor += (uint32_t) pages[p].count;
+    }
+    return false;
+}
+
+uint32_t Sp16Screen::currentPageId() const
+{
+    uint32_t cursor = 0;
+    for (int p = 0; p < page && p < Screen::pageCount; ++p)
+        cursor += (uint32_t) pages[p].count;
+    return cursor + (uint32_t) banks[page];
 }
 
 void Sp16Screen::soundLoaded (int index)
@@ -367,10 +398,11 @@ bool Sp16Screen::performanceChanged (uint32_t sounding)
     return changed;
 }
 
-bool Sp16Screen::render (const sixteen_screen_surface_t& surface, bool full)
+uint32_t Sp16Screen::renderV2 (uint32_t* dstPixels, uint16_t width, uint16_t height, uint16_t stride, uint32_t nowMs,
+                               bool full, sixteen_screen_rect_t* dirtyOut, uint32_t maxDirty, bool* stillMoving)
 {
-    if (surface.pixels == nullptr || surface.width != w || surface.height != h || surface.stride < w)
-        return false;
+    if (dstPixels == nullptr || width < w || height < h || stride < width)
+        return 0;
     // Static labels can survive many animation ticks. Paint them from the same values checked here.
     bool refresh = full || dirty;
     for (int i = 0; i < paramCount; ++i)
@@ -388,16 +420,18 @@ bool Sp16Screen::render (const sixteen_screen_surface_t& surface, bool full)
     const bool changed = sounding != shownSounding || held != shownHeld || strikes != shownStrikes || (perform && slot != shownSlot);
     // The path can keep moving during the effects tail after all the keys go dark.
     const bool pollMotion = moving || perform;
-    if (! refresh && (soundsOpen || (! changed && moving == wasMoving && (! pollMotion || surface.now_ms - frameAt < 40))))
-        return false;
+    if (stillMoving != nullptr)
+        *stillMoving = moving || (perform && value (motionDepth) > 0.0f);
+    if (! refresh && (soundsOpen || (! changed && moving == wasMoving && (! pollMotion || nowMs - frameAt < 40))))
+        return 0;
 
     if (perform)
     {
         const bool lightsChanged = performanceChanged (sounding);
         if (!refresh && !changed && !lightsChanged && moving == wasMoving)
         {
-            frameAt = surface.now_ms;
-            return false;
+            frameAt = nowMs;
+            return 0;
         }
     }
     const Raster r { pixels.data(), w, h };
@@ -429,23 +463,41 @@ bool Sp16Screen::render (const sixteen_screen_surface_t& surface, bool full)
 
     dirty = false;
     wasMoving = moving;
-    frameAt = surface.now_ms;
+    frameAt = nowMs;
     shownSounding = sounding;
     shownHeld = held;
     shownStrikes = strikes;
     shownSlot = slot;
-    bool drew = false;
+    int minY = h, maxY = -1;
     for (int y = refreshHeader ? 0 : bodyTop; y < h; ++y)
     {
         const uint32_t* row = pixels.data() + y * w;
-        uint32_t* out = surface.pixels + y * surface.stride;
+        uint32_t* out = dstPixels + y * stride;
         if (full || std::memcmp (row, out, w * sizeof (uint32_t)) != 0)
         {
             std::copy_n (row, w, out);
-            drew = true;
+            if (y < minY) minY = y;
+            maxY = y;
         }
     }
-    return drew;
+    if (maxY < minY)
+        return 0;
+    if (dirtyOut != nullptr && maxDirty > 0)
+    {
+        if (full)
+            dirtyOut[0] = { 0, 0, (uint16_t) w, (uint16_t) h };
+        else
+            dirtyOut[0] = { 0, (int16_t) minY, (uint16_t) w, (uint16_t) (maxY - minY + 1) };
+    }
+    return 1;
+}
+
+bool Sp16Screen::render (const sixteen_screen_surface_v1_t& surface, bool full)
+{
+    if (surface.width != w || surface.height != h)
+        return false;
+    sixteen_screen_rect_t rect {};
+    return renderV2 (surface.pixels, surface.width, surface.height, surface.stride, surface.now_ms, full, &rect, 1) > 0;
 }
 
 void Sp16Screen::header (const Raster& r, int sound, int slot) const

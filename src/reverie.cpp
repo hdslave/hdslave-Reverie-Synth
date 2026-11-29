@@ -148,6 +148,19 @@ struct Plugin
     const melodee_screen_host_t* hostScreen = nullptr;
     Screen screen { values, telemetry };
 #ifdef REVERIE_SP16
+    const sixteen_host_screen_t* hostScreen16 = nullptr;
+    const clap_host_timer_support_t* hostTimer = nullptr;
+    clap_id screenTimerId = CLAP_INVALID_ID;
+    std::atomic<bool> redraw16Pending { false };
+    std::atomic<bool> sp16Open { false };
+    std::atomic<bool> sp16Moving { true };
+    bool shownMoodOn = false;
+    bool motionGestureOpen = false;
+    enum class ScreenEvKind : uint8_t { GestureBegin, ParamValue, GestureEnd };
+    struct ScreenEv { ScreenEvKind kind; uint32_t paramId; float value; };
+    static constexpr uint32_t screenQueueMask = 255;
+    ScreenEv screenQueue[screenQueueMask + 1] {};
+    std::atomic<uint32_t> screenQueueHead { 0 }, screenQueueTail { 0 };
     Sp16Screen sp16Screen { values, telemetry, screen };
     std::atomic<uint32_t> audition { 0 }, auditionHeartbeat { 0 };
     // The host calls on_close when unloading the CLAP. A screen navigation can
@@ -164,21 +177,61 @@ struct Plugin
 
 Plugin& of (const clap_plugin* p) { return *static_cast<Plugin*> (p->plugin_data); }
 
-void requestPaint (const Plugin& p, uint32_t flags = 0)
+#ifdef REVERIE_SP16
+void askRedraw16 (Plugin& p)
+{
+    if (p.hostScreen16 == nullptr || p.hostScreen16->request_redraw == nullptr)
+        return;
+    if (! p.redraw16Pending.exchange (true, std::memory_order_seq_cst))
+        p.hostScreen16->request_redraw (p.host);
+}
+
+void clearRedraw16 (Plugin& p)
+{
+    p.redraw16Pending.store (false, std::memory_order_seq_cst);
+}
+
+void pushScreenEvent (Plugin& p, Plugin::ScreenEvKind kind, uint32_t paramId, float value = 0.0f)
+{
+    const uint32_t tail = p.screenQueueTail.load (std::memory_order_relaxed);
+    const uint32_t head = p.screenQueueHead.load (std::memory_order_acquire);
+    if (tail - head > Plugin::screenQueueMask)
+        return;
+    p.screenQueue[tail & Plugin::screenQueueMask] = { kind, paramId, value };
+    p.screenQueueTail.store (tail + 1, std::memory_order_release);
+}
+#endif
+
+void requestPaint (Plugin& p, uint32_t flags = 0)
 {
     if (p.hostScreen != nullptr && p.hostScreen->redraw != nullptr)
         p.hostScreen->redraw (p.host, flags);
+#ifdef REVERIE_SP16
+    p.sp16Moving.store (true, std::memory_order_relaxed);
+    if (p.sp16Open.load (std::memory_order_relaxed))
+        askRedraw16 (p);
+#endif
 }
 
 // [main thread] The host reads the Key's text again when the progression moved to the other mode.
 void refreshChordControls (Plugin& p, int progressionBefore = -1)
 {
     const bool factory = p.values[ParamId::progBank].load (std::memory_order_relaxed) != 0;
+#ifdef REVERIE_SP16
+    const bool moodOn = std::lround (p.values[ParamId::mood].load (std::memory_order_relaxed)) != 0;
+    if (factory != p.shownFactoryBank || moodOn != p.shownMoodOn)
+    {
+        p.shownFactoryBank = factory;
+        p.shownMoodOn = moodOn;
+        if (p.hostRemote && p.hostRemote->changed) p.hostRemote->changed (p.host);
+    }
+#else
     if (factory != p.shownFactoryBank)
     {
         p.shownFactoryBank = factory;
         if (p.hostRemote && p.hostRemote->changed) p.hostRemote->changed (p.host);
     }
+#endif
     if (progressionBefore >= 0
         && progressionMinor (progressionBefore) != progressionMinor (selectedProgression (p.values)))
         p.keyTextMoved.store (true, std::memory_order_relaxed);
@@ -202,7 +255,33 @@ bool pushValue (const clap_output_events* out, uint32_t time, clap_id id, double
 // full.
 void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
 {
-    if (out == nullptr || ! p.outgoing.any())
+    if (out == nullptr)
+        return;
+#ifdef REVERIE_SP16
+    uint32_t head = p.screenQueueHead.load (std::memory_order_relaxed);
+    const uint32_t tail = p.screenQueueTail.load (std::memory_order_acquire);
+    while (head != tail)
+    {
+        const auto& ev = p.screenQueue[head & Plugin::screenQueueMask];
+        bool ok = true;
+        if (ev.kind == Plugin::ScreenEvKind::ParamValue)
+            ok = pushValue (out, time, ev.paramId, ev.value);
+        else
+        {
+            clap_event_param_gesture e {};
+            e.header = { sizeof (e), time, CLAP_CORE_EVENT_SPACE_ID,
+                         ev.kind == Plugin::ScreenEvKind::GestureBegin ? (uint16_t) CLAP_EVENT_PARAM_GESTURE_BEGIN
+                                                                       : (uint16_t) CLAP_EVENT_PARAM_GESTURE_END, 0 };
+            e.param_id = ev.paramId;
+            ok = out->try_push (out, &e.header);
+        }
+        if (! ok)
+            break;
+        ++head;
+    }
+    p.screenQueueHead.store (head, std::memory_order_release);
+#endif
+    if (! p.outgoing.any())
         return;
     for (int w = 0; w < RowBits::words; ++w)
     {
@@ -308,7 +387,7 @@ void handle (Plugin& p, const clap_event_header* e)
             const float value = clampParam (paramTable[index], (float) v->value);
             const bool moved = p.applied[index] != value;
             const bool chordTextChanged = moved && (index == ParamId::progression
-              || index == ParamId::originalProgression || index == ParamId::progBank);
+              || index == ParamId::originalProgression || index == ParamId::progBank || index == ParamId::mood);
             const int before = chordTextChanged ? selectedProgression (p.applied) : 0;
             p.applied[index] = value;
             p.values[index].store (value, std::memory_order_relaxed);
@@ -316,7 +395,7 @@ void handle (Plugin& p, const clap_event_header* e)
             {
                 const bool keyChanged = progressionMinor (before) != progressionMinor (selectedProgression (p.applied));
                 if (keyChanged) p.keyTextMoved.store (true, std::memory_order_release);
-                if ((keyChanged || index == ParamId::progBank) && p.host->request_callback)
+                if ((keyChanged || index == ParamId::progBank || index == ParamId::mood) && p.host->request_callback)
                     p.host->request_callback (p.host);
             }
             p.engine.set ((uint32_t) index, value);
@@ -353,6 +432,8 @@ void handle (Plugin& p, const clap_event_header* e)
 
 void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const clap_output_events* out)
 {
+    if (plugin == nullptr)
+        return;
     auto& p = of (plugin);
     const uint32_t count = in != nullptr ? in->size (in) : 0;
     bool changed = false;
@@ -369,6 +450,30 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
         requestPaint (p);
 }
 
+#ifdef REVERIE_SP16
+// sp16plugins SPEC 6.2: all 18 six-encoder banks, matching Sp16Screen::knobs().
+uint32_t remoteCount (const clap_plugin*) { return Sp16Screen::remotePageCount; }
+bool remoteGet (const clap_plugin* plugin, uint32_t index, clap_remote_controls_page* page)
+{
+    if (plugin == nullptr || page == nullptr)
+        return false;
+    uint32_t ids[6] = {};
+    const char* section = nullptr;
+    const char* name = nullptr;
+    if (! of (plugin).sp16Screen.remotePageInfo (index, ids, section, name))
+        return false;
+    *page = {};
+    std::snprintf (page->section_name, sizeof (page->section_name), "%s", section);
+    page->page_id = index;
+    std::snprintf (page->page_name, sizeof (page->page_name), "%s", name);
+    for (int i = 0; i < 6; ++i)
+        page->param_ids[i] = ids[i] == SIXTEEN_SCREEN_V1_INVALID_PARAM_ID ? CLAP_INVALID_ID : ids[i];
+    page->param_ids[6] = CLAP_INVALID_ID;
+    page->param_ids[7] = CLAP_INVALID_ID;
+    page->is_for_preset = false;
+    return true;
+}
+#else
 // The MPC's standard Edit view and custom panel bind their first knob to the same bank.
 uint32_t remoteCount (const clap_plugin*) { return 2; }
 bool remoteGet (const clap_plugin* plugin, uint32_t index, clap_remote_controls_page* page)
@@ -385,6 +490,7 @@ bool remoteGet (const clap_plugin* plugin, uint32_t index, clap_remote_controls_
                                                 bass, latch, glide, velocity, factory ? original : progression }, false };
     return true;
 }
+#endif
 const clap_plugin_remote_controls remoteExtension { remoteCount, remoteGet };
 
 const clap_plugin_params paramsExtension { paramsCount, paramsInfo, paramsValue, paramsToText, paramsFromText, paramsFlush };
@@ -574,12 +680,25 @@ bool pluginInit (const clap_plugin* plugin)
     if (! p.hostRemote)
         p.hostRemote = static_cast<const clap_host_remote_controls*> (p.host->get_extension (p.host, CLAP_EXT_REMOTE_CONTROLS_COMPAT));
     p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
+#ifdef REVERIE_SP16
+    const auto* s16 = static_cast<const sixteen_host_screen_t*> (p.host->get_extension (p.host, SIXTEEN_EXT_SCREEN_HOST));
+    if (s16 != nullptr && s16->struct_size >= sizeof (sixteen_host_screen_t) && s16->version >= SIXTEEN_SCREEN_VERSION)
+        p.hostScreen16 = s16;
+    p.hostTimer = static_cast<const clap_host_timer_support_t*> (p.host->get_extension (p.host, CLAP_EXT_TIMER_SUPPORT));
+#endif
     return true;
 }
 
 void pluginDestroy (const clap_plugin* plugin)
 {
     auto* p = &of (plugin);
+#ifdef REVERIE_SP16
+    if (p->screenTimerId != CLAP_INVALID_ID && p->hostTimer != nullptr && p->hostTimer->unregister_timer != nullptr)
+    {
+        p->hostTimer->unregister_timer (p->host, p->screenTimerId);
+        p->screenTimerId = CLAP_INVALID_ID;
+    }
+#endif
     p->~Plugin();
     ::operator delete (p, std::align_val_t (64));
 }
@@ -853,19 +972,240 @@ const melodee_screen_t screenExtension { screenDraw, screenInput, screenControls
 #ifdef REVERIE_SP16
 void wakeSp16 (Plugin& p)
 {
-    if (p.host->request_process != nullptr)
+    if (p.host != nullptr && p.host->request_process != nullptr)
         p.host->request_process (p.host);
 }
 
-void sp16Close (const void* plugin)
+bool applySp16Edits (Plugin& p, bool nextMotionDrag, const hdui::Edits& edits)
 {
-    auto& p = of (static_cast<const clap_plugin*> (plugin));
+    const int progressionBefore = selectedProgression (p.values);
+    bool changed = false, gestureChanged = false;
+    if (nextMotionDrag && ! p.motionGestureOpen)
+    {
+        pushScreenEvent (p, Plugin::ScreenEvKind::GestureBegin, paramTable[ParamId::motionX].id);
+        pushScreenEvent (p, Plugin::ScreenEvKind::GestureBegin, paramTable[ParamId::motionY].id);
+        p.motionGestureOpen = true;
+        gestureChanged = true;
+    }
+    for (int i = 0; i < edits.count; ++i)
+    {
+        const auto& edit = edits.list[i];
+        const int index = paramIndex (edit.id);
+        if (index < 0)
+            continue;
+        const float value = clampParam (paramTable[index], edit.value);
+        if (p.values[index].load (std::memory_order_relaxed) == value)
+            continue;
+        p.values[index].store (value, std::memory_order_relaxed);
+        p.mainChanges.fetch_or (valuesChanged, std::memory_order_release);
+        if (! p.active)
+            p.applied[index] = value, p.engine.set ((uint32_t) index, value);
+        const bool inMotion = p.motionGestureOpen && (index == ParamId::motionX || index == ParamId::motionY);
+        if (! inMotion)
+            pushScreenEvent (p, Plugin::ScreenEvKind::GestureBegin, paramTable[index].id);
+        pushScreenEvent (p, Plugin::ScreenEvKind::ParamValue, paramTable[index].id, value);
+        if (! inMotion)
+            pushScreenEvent (p, Plugin::ScreenEvKind::GestureEnd, paramTable[index].id);
+        changed = true;
+    }
+    if (! nextMotionDrag && p.motionGestureOpen)
+    {
+        pushScreenEvent (p, Plugin::ScreenEvKind::GestureEnd, paramTable[ParamId::motionX].id);
+        pushScreenEvent (p, Plugin::ScreenEvKind::GestureEnd, paramTable[ParamId::motionY].id);
+        p.motionGestureOpen = false;
+        gestureChanged = true;
+    }
+    if ((changed || gestureChanged) && p.hostParams != nullptr)
+    {
+        if (changed && p.hostParams->rescan != nullptr)
+            p.hostParams->rescan (p.host, CLAP_PARAM_RESCAN_VALUES);
+        if (changed)
+            refreshChordControls (p, progressionBefore);
+        if (p.hostParams->request_flush != nullptr)
+            p.hostParams->request_flush (p.host);
+    }
+    return changed || gestureChanged;
+}
+
+void suggestSp16Page (Plugin& p, uint32_t prevPage)
+{
+    const uint32_t nowPage = p.sp16Screen.currentPageId();
+    if (nowPage != prevPage && p.hostRemote != nullptr && p.hostRemote->suggest_page != nullptr)
+        p.hostRemote->suggest_page (p.host, nowPage);
+}
+
+void sp16CloseCommon (Plugin& p)
+{
     p.sp16Screen.close();
-    if (p.audition.exchange (0, std::memory_order_acq_rel) != 0)
+    bool needFlush = false;
+    if (p.motionGestureOpen)
+    {
+        pushScreenEvent (p, Plugin::ScreenEvKind::GestureEnd, paramTable[ParamId::motionX].id);
+        pushScreenEvent (p, Plugin::ScreenEvKind::GestureEnd, paramTable[ParamId::motionY].id);
+        p.motionGestureOpen = false;
+        needFlush = true;
+    }
+    if (needFlush && p.hostParams != nullptr && p.hostParams->request_flush != nullptr)
+        p.hostParams->request_flush (p.host);
+    if (p.audition.exchange (0, std::memory_order_acq_rel) != 0 || (needFlush && p.active))
         wakeSp16 (p);
 }
 
-bool sp16Render (const void* plugin, const sixteen_screen_surface_t* surface, bool full)
+void pluginOnTimer (const clap_plugin* plugin, clap_id timerId)
+{
+    auto& p = of (plugin);
+    if (timerId == p.screenTimerId && p.sp16Open.load (std::memory_order_relaxed) && p.sp16Moving.load (std::memory_order_relaxed))
+        askRedraw16 (p);
+}
+const clap_plugin_timer_support_t timerExtension { pluginOnTimer };
+
+void loadSp16Sound (const clap_plugin* plugin, int sound)
+{
+    if (sound >= 0)
+        presetFromLocation (plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, presetTable[sound].key);
+}
+
+bool sp16TouchCommon (const void* plugin, int32_t phase, int32_t x, int32_t y, bool suggest)
+{
+    if (plugin == nullptr || phase < SIXTEEN_TOUCH_DOWN || phase > SIXTEEN_TOUCH_UP)
+        return false;
+    auto& p = of (static_cast<const clap_plugin*> (plugin));
+    const uint32_t prevPage = p.sp16Screen.currentPageId();
+    const auto touch = p.sp16Screen.touch (phase, x, y);
+    loadSp16Sound (static_cast<const clap_plugin*> (plugin), touch.sound);
+    if (touch.pad >= 0)
+        p.audition.store (auditionHeld | auditionStrike | uint32_t (touch.pad), std::memory_order_release);
+    else if (touch.release)
+        p.audition.fetch_and (~auditionHeld, std::memory_order_release);
+    const bool edited = applySp16Edits (p, p.sp16Screen.draggingMotion(), touch.edits);
+    if (touch.pad >= 0 || touch.release || edited)
+        wakeSp16 (p);
+    if (touch.used && p.sp16Open.load (std::memory_order_relaxed))
+    {
+        p.sp16Moving.store (true, std::memory_order_relaxed);
+        askRedraw16 (p);
+    }
+    if (suggest)
+        suggestSp16Page (p, prevPage);
+    return touch.used;
+}
+
+bool sp16TurnCommon (const void* plugin, int32_t delta, bool suggest)
+{
+    if (plugin == nullptr)
+        return false;
+    auto& p = of (static_cast<const clap_plugin*> (plugin));
+    const uint32_t prevPage = p.sp16Screen.currentPageId();
+    const bool used = p.sp16Screen.turn (delta);
+    if (used && p.sp16Open.load (std::memory_order_relaxed))
+    {
+        p.sp16Moving.store (true, std::memory_order_relaxed);
+        askRedraw16 (p);
+    }
+    if (suggest)
+        suggestSp16Page (p, prevPage);
+    return used;
+}
+
+bool sp16PushCommon (const void* plugin, bool suggest)
+{
+    if (plugin == nullptr)
+        return false;
+    const auto* clap = static_cast<const clap_plugin*> (plugin);
+    auto& p = of (clap);
+    const uint32_t prevPage = p.sp16Screen.currentPageId();
+    loadSp16Sound (clap, p.sp16Screen.push());
+    if (p.sp16Open.load (std::memory_order_relaxed))
+    {
+        p.sp16Moving.store (true, std::memory_order_relaxed);
+        askRedraw16 (p);
+    }
+    if (suggest)
+        suggestSp16Page (p, prevPage);
+    return true;
+}
+
+// org.sixteen.screen/2 (SPEC 9.1)
+bool sp16V2PreferredSize (const void*, uint16_t* w, uint16_t* h)
+{
+    if (w == nullptr || h == nullptr)
+        return false;
+    *w = SIXTEEN_SCREEN_DEFAULT_WIDTH;
+    *h = SIXTEEN_SCREEN_DEFAULT_HEIGHT;
+    return true;
+}
+
+void sp16V2Open (const void* plugin, uint16_t, uint16_t)
+{
+    if (plugin == nullptr)
+        return;
+    auto& p = of (static_cast<const clap_plugin*> (plugin));
+    p.sp16Screen.open();
+    p.sp16Open.store (true, std::memory_order_release);
+    p.sp16Moving.store (true, std::memory_order_relaxed);
+    clearRedraw16 (p);
+    if (p.screenTimerId == CLAP_INVALID_ID && p.hostTimer != nullptr && p.hostTimer->register_timer != nullptr)
+    {
+        clap_id id = CLAP_INVALID_ID;
+        if (p.hostTimer->register_timer (p.host, 40u, &id))
+            p.screenTimerId = id;
+    }
+}
+
+void sp16V2Close (const void* plugin)
+{
+    if (plugin == nullptr)
+        return;
+    auto& p = of (static_cast<const clap_plugin*> (plugin));
+    p.sp16Open.store (false, std::memory_order_release);
+    if (p.screenTimerId != CLAP_INVALID_ID && p.hostTimer != nullptr && p.hostTimer->unregister_timer != nullptr)
+    {
+        p.hostTimer->unregister_timer (p.host, p.screenTimerId);
+        p.screenTimerId = CLAP_INVALID_ID;
+    }
+    sp16CloseCommon (p);
+}
+
+uint32_t sp16V2Render (const void* plugin, const sixteen_screen_surface_t* surface, bool full,
+                       sixteen_screen_rect_t* dirty, uint32_t maxDirty)
+{
+    if (plugin == nullptr || surface == nullptr || surface->pixels == nullptr
+        || surface->struct_size < offsetof (sixteen_screen_surface_t, now_ms) + sizeof (surface->now_ms)
+        || surface->version != SIXTEEN_SCREEN_VERSION || surface->stride < surface->width)
+        return 0;
+    auto& p = of (static_cast<const clap_plugin*> (plugin));
+    clearRedraw16 (p);
+    if (p.audition.load (std::memory_order_relaxed) & auditionHeld)
+        p.auditionHeartbeat.fetch_add (1, std::memory_order_relaxed);
+    bool moving = false;
+    const uint32_t count = p.sp16Screen.renderV2 (surface->pixels, surface->width, surface->height, surface->stride,
+                                                  surface->now_ms, full, dirty, maxDirty, &moving);
+    p.sp16Moving.store (moving, std::memory_order_relaxed);
+    return count;
+}
+
+bool sp16V2Touch (const void* plugin, int32_t phase, int32_t x, int32_t y) { return sp16TouchCommon (plugin, phase, x, y, true); }
+bool sp16V2Turn (const void* plugin, int32_t delta) { return sp16TurnCommon (plugin, delta, true); }
+bool sp16V2Push (const void* plugin) { return sp16PushCommon (plugin, true); }
+
+const sixteen_plugin_screen_t sp16V2Extension { sizeof (sixteen_plugin_screen_t),
+                                                SIXTEEN_SCREEN_VERSION,
+                                                sp16V2PreferredSize,
+                                                sp16V2Open,
+                                                sp16V2Close,
+                                                sp16V2Render,
+                                                sp16V2Touch,
+                                                sp16V2Turn,
+                                                sp16V2Push };
+
+// org.sixteen.screen/1 (SPEC 9.2, frozen: kept beside /2 for v1 hosts)
+void sp16Close (const void* plugin)
+{
+    if (plugin != nullptr)
+        sp16CloseCommon (of (static_cast<const clap_plugin*> (plugin)));
+}
+
+bool sp16Render (const void* plugin, const sixteen_screen_surface_v1_t* surface, bool full)
 {
     if (plugin == nullptr || surface == nullptr)
         return false;
@@ -875,42 +1215,11 @@ bool sp16Render (const void* plugin, const sixteen_screen_surface_t* surface, bo
     return p.sp16Screen.render (*surface, full);
 }
 
-void loadSp16Sound (const clap_plugin* plugin, int sound)
-{
-    if (sound >= 0)
-        presetFromLocation (plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, presetTable[sound].key);
-}
+bool sp16Touch (const void* plugin, int32_t phase, int32_t x, int32_t y) { return sp16TouchCommon (plugin, phase, x, y, false); }
+bool sp16Turn (const void* plugin, int32_t delta) { return sp16TurnCommon (plugin, delta, false); }
+bool sp16Push (const void* plugin) { return sp16PushCommon (plugin, false); }
 
-bool sp16Touch (const void* plugin, int32_t phase, int32_t x, int32_t y)
-{
-    if (phase < SIXTEEN_TOUCH_DOWN || phase > SIXTEEN_TOUCH_UP)
-        return false;
-    auto& p = of (static_cast<const clap_plugin*> (plugin));
-    const auto touch = p.sp16Screen.touch (phase, x, y);
-    loadSp16Sound (static_cast<const clap_plugin*> (plugin), touch.sound);
-    if (touch.pad >= 0)
-        p.audition.store (auditionHeld | auditionStrike | uint32_t (touch.pad), std::memory_order_release);
-    else if (touch.release)
-        p.audition.fetch_and (~auditionHeld, std::memory_order_release);
-    const bool edited = applyScreenEdits (p, touch.edits);
-    if (touch.pad >= 0 || touch.release || edited)
-        wakeSp16 (p);
-    return touch.used;
-}
-
-bool sp16Turn (const void* plugin, int32_t delta)
-{
-    return of (static_cast<const clap_plugin*> (plugin)).sp16Screen.turn (delta);
-}
-
-bool sp16Push (const void* plugin)
-{
-    const auto* clap = static_cast<const clap_plugin*> (plugin);
-    loadSp16Sound (clap, of (clap).sp16Screen.push());
-    return true;
-}
-
-bool sp16Knobs (const void* plugin, uint32_t ids[6], char label[SIXTEEN_TAB_NAME_SIZE])
+bool sp16Knobs (const void* plugin, uint32_t ids[6], char label[SIXTEEN_SCREEN_V1_TAB_NAME_SIZE])
 {
     if (plugin == nullptr || ids == nullptr || label == nullptr)
         return false;
@@ -918,13 +1227,15 @@ bool sp16Knobs (const void* plugin, uint32_t ids[6], char label[SIXTEEN_TAB_NAME
     return true;
 }
 
-const sixteen_plugin_screen_t sp16Extension { nullptr, sp16Close, sp16Render, sp16Touch, sp16Turn, sp16Push, sp16Knobs };
+const sixteen_plugin_screen_v1_t sp16Extension { nullptr, sp16Close, sp16Render, sp16Touch, sp16Turn, sp16Push, sp16Knobs };
 #endif
 
 const void* pluginExtension (const clap_plugin*, const char* id)
 {
 #ifdef REVERIE_SP16
-    if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &sp16Extension;
+    if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &sp16V2Extension;
+    if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &sp16Extension;
+    if (std::strcmp (id, CLAP_EXT_TIMER_SUPPORT) == 0) return &timerExtension;
 #endif
     if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
     if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0) return &remoteExtension;

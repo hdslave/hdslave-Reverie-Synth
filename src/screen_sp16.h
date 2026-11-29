@@ -1,18 +1,27 @@
 #pragma once
 
 #include "screen.h"
-#include "sixteen_screen.h"
+#include <sixteen/screen.h>
+#include <sixteen/screen-v1.h>
 
 namespace reverie
 {
 class Sp16Screen final
 {
 public:
+    static constexpr uint32_t remotePageCount = 18;
+
     Sp16Screen (const std::atomic<float>* values, const Telemetry& telemetry, const Screen& plots)
         : values (values), telemetry (telemetry), plots (plots) {}
 
-    bool render (const sixteen_screen_surface_t& surface, bool full);
-    void knobs (uint32_t ids[6], char name[SIXTEEN_TAB_NAME_SIZE]) const;
+    void open() { dirty = true; }
+    uint32_t renderV2 (uint32_t* dstPixels, uint16_t width, uint16_t height, uint16_t stride, uint32_t nowMs,
+                       bool full, sixteen_screen_rect_t* dirtyOut, uint32_t maxDirty, bool* stillMoving = nullptr);
+    bool render (const sixteen_screen_surface_v1_t& surface, bool full);
+    void knobs (uint32_t ids[6], char name[SIXTEEN_SCREEN_V1_TAB_NAME_SIZE]) const;
+    bool remotePageInfo (uint32_t index, uint32_t ids[6], const char*& section, const char*& name) const;
+    uint32_t currentPageId() const;
+    bool draggingMotion() const { return gesture == Gesture::motion; }
     bool turn (int delta);
     void soundLoaded (int index);
     int push();
@@ -47,7 +56,7 @@ private:
     const std::atomic<float>* values;
     const Telemetry& telemetry;
     const Screen& plots;
-    std::array<uint32_t, SIXTEEN_SCREEN_WIDTH * SIXTEEN_SCREEN_HEIGHT> pixels {};
+    std::array<uint32_t, SIXTEEN_SCREEN_DEFAULT_WIDTH * SIXTEEN_SCREEN_DEFAULT_HEIGHT> pixels {};
     std::array<float, paramCount> seen {};
     std::array<int, Screen::pageCount> banks {};
     int page = Screen::chordsPage;

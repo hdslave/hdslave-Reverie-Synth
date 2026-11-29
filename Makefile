@@ -13,14 +13,14 @@ WARN := -Wall -Wextra -Werror
 # The MPC's cores. -ffp-contract=fast lets the compiler fuse multiply-adds; nothing here relies on IEEE errno, traps or
 # exceptions.
 OPT := -O3 -mcpu=cortex-a55 -ffp-contract=fast -fno-math-errno -fno-trapping-math
-BASE := -std=c++17 -fno-exceptions -fno-rtti -fvisibility=hidden -fPIC -Ithird_party/clap/include -Isrc -I$(OUT)
+BASE := -std=c++17 -fno-exceptions -fno-rtti -fvisibility=hidden -fPIC -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc -I$(OUT)
 CXXFLAGS := $(BASE) $(OPT)
 # Only clap_entry is exported; libstdc++ and libgcc are linked in so the MPC needs nothing beyond libc and libm. -s leaves
 # out the symbol table.
 LDFLAGS := -shared -s -static-libgcc -static-libstdc++ -Wl,--gc-sections -Wl,-z,now -Wl,-O1 -Wl,--version-script=src/exports.map
 PLUGIN_SOURCES := src/reverie.cpp src/screen.cpp
 ORIGINAL_NAMES := mac-clap/src/progressions.h
-HEADERS := $(ORIGINAL_NAMES) mac-clap/src/voicings.inc $(wildcard src/*.h src/ui/*.h) $(OUT)/voicings.inc
+HEADERS := $(ORIGINAL_NAMES) mac-clap/src/voicings.inc $(wildcard src/*.h src/ui/*.h third_party/sp16plugins/sixteen/*.h) $(OUT)/voicings.inc
 
 .PHONY: all test bench clean fingerprint-update sanitize render
 all: $(OUT)/Reverie.clap
@@ -97,7 +97,7 @@ $(OUT)/Reverie-sp16-preview.clap: $(SP16_DEPS)
 	$(CXX) $(CXXFLAGS) $(WARN) $(SP16_FLAGS) $(SP16_SOURCES) $(LDFLAGS) -o $@
 
 $(OUT)/sp16-test: tests/sp16.cpp tests/png.h tests/mood_notes.h $(HEADERS) Makefile
-	$(CXX) -std=c++17 -O2 $(WARN) -Ithird_party/clap/include -Isrc -I$(OUT) -DREVERIE_SP16 $< -ldl -o $@
+	$(CXX) -std=c++17 -O2 $(WARN) -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc -I$(OUT) -DREVERIE_SP16 $< -ldl -o $@
 
 $(OUT)/sp16-test-arm: tests/sp16.cpp tests/png.h tests/mood_notes.h $(HEADERS) Makefile
-	$(SP16_CXX) -std=c++17 -O2 $(WARN) -march=armv7-a -Ithird_party/clap/include -Isrc -I$(OUT) -DREVERIE_SP16 $< -static-libstdc++ -static-libgcc -ldl -o $@
+	$(SP16_CXX) -std=c++17 -O2 $(WARN) -march=armv7-a -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc -I$(OUT) -DREVERIE_SP16 $< -static-libstdc++ -static-libgcc -ldl -o $@
