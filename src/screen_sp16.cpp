@@ -403,6 +403,12 @@ uint32_t Sp16Screen::renderV2 (uint32_t* dstPixels, uint16_t width, uint16_t hei
 {
     if (dstPixels == nullptr || width < w || height < h || stride < width)
         return 0;
+    if (dirtyOut == nullptr || maxDirty == 0)
+    {
+        if (full)
+            dirty = true;
+        return 0;
+    }
     // Static labels can survive many animation ticks. Paint them from the same values checked here.
     bool refresh = full || dirty;
     for (int i = 0; i < paramCount; ++i)

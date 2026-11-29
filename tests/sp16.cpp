@@ -691,6 +691,8 @@ int main (int argc, char** argv)
         assert (p2->activate (p2, 48000.0, 1, 256) && p2->start_processing (p2));
         v2->on_open (p2, pw, ph);
         assert (st.regTimers.size() == 1 && st.regTimers[0].second == 40);
+        assert (st.suggested.size() == 1 && st.suggested.back() == 0);
+        st.suggested.clear();
         tm->on_timer (p2, st.regTimers[0].first);
         tm->on_timer (p2, st.regTimers[0].first);
         assert (st.redraws == 1);
@@ -705,6 +707,9 @@ int main (int argc, char** argv)
         s2.stride = pw;
         s2.now_ms = 1000;
         sixteen_screen_rect_t rects[4] {};
+        // Defensive guard: no dirty-rect room paints nothing and returns 0.
+        assert (v2->render (p2, &s2, true, nullptr, 0) == 0);
+        for (uint32_t v : px) assert (v == 0u);
         uint32_t n = v2->render (p2, &s2, true, rects, 4);
         assert (n == 1 && rects[0].x == 0 && rects[0].y == 0 && rects[0].width == pw && rects[0].height == ph);
         assert (v2->render (p2, &s2, false, rects, 4) == 0);
@@ -753,6 +758,11 @@ int main (int argc, char** argv)
             if (ev.id == reverie::paramTable[motionY].id && ev.type == CLAP_EVENT_PARAM_VALUE) ++yVal;
         }
         assert (xBeg == 1 && xEnd == 1 && xVal >= 1 && yBeg == 1 && yEnd == 1 && yVal >= 1);
+        // Reopening syncs host encoders to the remembered bank (page 1).
+        st.suggested.clear();
+        v2->on_open (p2, pw, ph);
+        assert (st.suggested.size() == 1 && st.suggested.back() == 1);
+        v2->on_close (p2);
         p2->stop_processing (p2);
         p2->deactivate (p2);
         p2->destroy (p2);
