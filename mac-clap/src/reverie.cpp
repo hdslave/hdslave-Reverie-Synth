@@ -224,6 +224,9 @@ bool applyMappedCc (Plugin& p, const clap_event_midi& event, const MidiMapper* m
         !mapper->map (mapper->context, event, value))
         return false;
     applyValue (p, value);
+    // A learned sustain pedal no longer reaches the engine: a sustain it held before it was learned is let go, so no
+    // note hangs on it.
+    if ((event.data[1] & 0x7f) == 64) p.engine.controller (64, 0, event.data[0] & 0x0f);
     return true;
 }
 
@@ -256,9 +259,9 @@ void handle (Plugin& p, const clap_event_header* e, const MidiMapper* mapper)
         }
         case CLAP_EVENT_MIDI:
         {
+            // A CC learned on the panel sets its parameter alone: a learned CC 1 no longer moves Motion's Y too.
             const auto& m = *reinterpret_cast<const clap_event_midi*> (e);
-            if (m.port_index == 0) midi (p, m.data);
-            applyMappedCc (p, m, mapper);
+            if (!applyMappedCc (p, m, mapper) && m.port_index == 0) midi (p, m.data);
             break;
         }
         default: break;

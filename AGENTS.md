@@ -41,6 +41,11 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
 
 ## This plug-in
 
+- **The desktop VST3.** `mac-clap/` builds it with `-DREVERIE_BUILD_VST3=ON`. It links the desktop CLAP's instrument and editor into clap-wrapper 0.18.0 and the VST 3 SDK 3.8.0, pinned in `mac-clap/cmake/ReverieVST3.cmake`.
+  - Fixed for saved projects: the class id `7DC0CCB2B3D95C6E9F43BB31D305A4FE` (derived from the CLAP id), the parameter ids (the CLAP's), and the program numbers, which follow the adapter's sort of the preset load keys. A new preset whose key sorts before others renumbers those, so ask before adding one.
+  - Several adapter files are compiled from patched copies. Each patch states what it fixes and fails the configure if its text is missing: review every one when clap-wrapper is updated. Slink's `mac-clap/cmake/SlinkVST3.cmake` carries the same set.
+  - `mac-clap/tests/vst3_test.cpp` holds the VST3 to the CLAP sample for sample at six block sizes and drives both editors. It must pass. The shell's VST3-only behaviour is under `kVst3` in `desktop/desktop_wrapper.cpp`.
+
 - **Chord controls.** Sound presets leave IDs 0–9 and 97–100 alone. Mood (97) and Mood Transpose (98) keep their sixteen-pad override in both banks.
 - **Prog banks.** Original Prog (99) has the 46 progressions from the first MPC release. Both the symbols and baked MIDI notes are shared with desktop Reverie in `mac-clap/src/progressions.h` and `mac-clap/src/voicings.inc`. Prog Bank (100) defaults to Original. Keep the Chords panel and the host’s first remote control bound to the active bank’s parameter.
 - **Factory compatibility.** ID 0 retains the released order and range of the 208 Factory progressions. The first 172 are M3 chord sets and the last 36 are paired eight-pad versions of the SQUID sets. `tools/make_progressions.py` generates the table from the two private chord packs outside the repo. Keep the packs private. The Factory voicing search runs at build time in `tools/voicings.cpp`. State version 2 restores Factory. Version 1 restores a recognized Original slot.

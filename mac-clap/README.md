@@ -4,9 +4,9 @@
 
 ![Reverie’s desktop panel with its chord pads, motion lens and live output meter](assets/desktop-preview.webp)
 
-Version **0.3.7** opens at its smallest size, **960 × 648**, and keeps the panel’s 40:27 proportions when resized. The glass panorama holds the sound preset selector, MIDI Learn and the live parameter readout. The six sections below it give direct access to all 86 parameters. The sixteen pads audition the chord bank from A01 at the lower left through A16 at the upper right.
+Version **0.3.8** opens at its smallest size, **960 × 648**, and keeps the panel’s 40:27 proportions when resized. The glass panorama holds the sound preset selector, MIDI Learn and the live parameter readout. The six sections below it give direct access to all 86 parameters. The sixteen pads audition the chord bank from A01 at the lower left through A16 at the upper right.
 
-Drag or scroll a value to edit it. Shift-drag or right-drag for fine adjustments. Click a choice to advance it, double-click to restore its default, or right-click for its menu. Click MIDI Learn, select a parameter and move a MIDI controller to bind it. MIDI Learn accepts CC 0–119. Existing assignments in the Channel Mode range are preserved when loading a project. Actual MIDI mode messages bypass parameter mappings.
+Drag or scroll a value to edit it. Shift-drag or right-drag for fine adjustments. Click a choice to advance it, double-click to restore its default, or right-click for its menu. Click MIDI Learn, select a parameter and move a MIDI controller to bind it. MIDI Learn accepts CC 0–119. Existing assignments in the Channel Mode range are preserved when loading a project. Actual MIDI mode messages bypass parameter mappings. A learned controller sets its parameter alone: a learned CC 1, for example, no longer also moves Motion Y. Learning the sustain pedal while it is down lets go of the notes it holds.
 
 The **Phaser** row in Effects & output has Mix, Rate, Feedback (FB) and Filter Envelope (F.Env). Set Rate to 0 Hz to let the filter envelope drive the sweep with each chord. Turn F.Env negative to reverse it. **Undertow Wah** uses this routing to sweep a low Choir oscillator layered with Hollow Pulse. Try it on pad A08 of Velvet Night in C with Neo Soul voicing and a 30 ms strum.
 
@@ -59,7 +59,7 @@ Copy `build\windows\clap\Release\Reverie.clap` to `C:\Program Files\Common Files
 
 ## Build VST3
 
-Run these commands from `mac-clap/` in a checkout of `main` with CMake 3.21 or later, Ninja, Git and a C++17 toolchain. CMake fetches the pinned adapter and SDK on first configure.
+Run these commands from `mac-clap/` in a checkout of `main` with CMake 3.27 or later, Ninja, Git and a C++17 toolchain. CMake fetches the pinned adapter and SDK on first configure.
 
 On macOS, build both architectures and sign the bundle locally.
 
@@ -79,3 +79,15 @@ cmake --build build/vst3-win --target ReverieVST3
 Copy the complete `vst3/Reverie.vst3` directory from the chosen build folder to the VST3 installation folder above.
 
 Run `host_test` with the CLAP bundle or file path to check parameters, state import, presets, MIDI Learn and the editor. Build the `vst3_automation_test` target to check that VST3 preserves dense sample-accurate automation across block sizes. Pass the full bundle path on macOS or the binary inside `Contents/x86_64-win` on Windows.
+
+`vst3_test Reverie.clap Reverie.vst3` plays one performance through both formats at 1- to 4000-sample blocks and requires every sample to match. It also checks:
+
+- states crossing between the formats;
+- the program list, and a project's program kept for its first two seconds of audio at any block size and sample rate;
+- notes and controllers in zero-sample calls, which come ahead of the next block's own and end with processing, and notes in blocks with no output bus;
+- the output flags;
+- the editor's attach, resize and removal;
+- the editor driven by mouse events as a VST3 host's window delivers them: edits while the host keeps Reverie inactive, edits that go out with the next block while the host processes, an overfull edit queue, a host that hands user edits back late, and panel presets, which hold while a host still sends its earlier programs;
+- the sustain pedal learned while it is down.
+
+Several clap-wrapper files are compiled from patched copies. `cmake/ReverieVST3.cmake` explains each patch. CMake 3.27 or later is needed for the VST3.

@@ -2,6 +2,7 @@
 #include "panel_ui.h"
 #include "panel_note.h"
 #include "desktop_input.h"
+#include "vst3_input.h"
 #include "../src/params.h"
 
 #include <algorithm>
@@ -18,34 +19,61 @@ extern "C" const clap_plugin_entry_t hdslave_inner_clap_entry;
 namespace hdslave_desktop
 {
 
+#ifdef REVERIE_VST3
+constexpr bool kVst3 = true; // this shell is inside the VST3 adapter
+#else
+constexpr bool kVst3 = false;
+#endif
+
 // The events the inner plug-in sees: the host's, plus the panel's edits and mapped CCs, in time order (CLAP's rule;
 // the plug-ins cut their blocks at each event). Lives in the DesktopPlugin; process and flush never overlap.
 struct MergedInputEvents
 {
-    static constexpr uint32_t kMaxInjected = DesktopPlugin::kControlQueueSize + DesktopPlugin::kNoteQueueSize;
+    // The panel's queues, the values that spilled past them (one per parameter), and the notes a zero-sample call
+    // held over.
+    static constexpr uint32_t kMaxInjected =
+        DesktopPlugin::kControlQueueSize + DesktopPlugin::kNoteQueueSize + DesktopPlugin::kHeldEvents + 256;
 
     union InjectedEvent
     {
         clap_event_header_t header;
         reverie::PanelParameter param;
         PanelNote panel;
+        DesktopPlugin::HeldEvent held;
     };
 
     const clap_input_events_t* hostIn = nullptr;
     uint32_t hostCount = 0;
     InjectedEvent injected[kMaxInjected] {};
     uint32_t injectedCount = 0;
+    uint32_t heldCount = 0; // the first injected events: held over from before this block
     uint32_t insertionIndex = 0;
+    // The host events kept when some are left out (VST3: a stale echo of a panel edit, a note a flush holds over).
+    std::vector<uint32_t> kept;
+    uint32_t keptCount = 0;
+    bool filtered = false;
+
+    MergedInputEvents() { if (kVst3) kept.resize (8192); }
+
+    // Main thread, inactive: room for a host block of this many events.
+    void reserve (size_t hostEvents)
+    {
+        if (kept.size() < hostEvents) kept.resize (hostEvents);
+    }
 
     void reset (const clap_input_events_t* in)
     {
         hostIn = in;
         hostCount = (in && in->size) ? in->size (in) : 0;
-        injectedCount = 0;
+        injectedCount = heldCount = 0;
+        filtered = false;
     }
+
+    bool full() const { return injectedCount >= kMaxInjected; }
 
     void addInjected (const UiParamEvent& control, const clap_plugin_t* owner)
     {
+        if (full()) return;
         auto& param = injected[injectedCount++].param;
         param = {};
         param.sequence = control.sequence;
@@ -59,6 +87,7 @@ struct MergedInputEvents
 
     void addInjectedNote (uint32_t time, bool on, int16_t key, double velocity, const clap_plugin_t* owner)
     {
+        if (full()) return;
         auto& panel = injected[injectedCount++].panel;
         panel = {};
         panel.owner = owner;
@@ -75,28 +104,55 @@ struct MergedInputEvents
         ev.velocity = velocity;
     }
 
-    // Panel events share frame zero. Keep their FIFO together after the host's frame-zero events.
-    void finish()
+    // Before any other injected event.
+    void addHeld (const DesktopPlugin::HeldEvent& event)
     {
+        if (full() || injectedCount != heldCount) return;
+        auto& copy = injected[injectedCount++].held;
+        copy = event;
+        copy.header.time = 0;
+        ++heldCount;
+    }
+
+    uint32_t hostSize() const { return filtered ? keptCount : hostCount; }
+    const clap_event_header_t* host (uint32_t i) const { return hostIn->get (hostIn, filtered ? kept[i] : i); }
+
+    // Held events come first: they are older than anything in this block. Panel events share frame zero; their FIFO
+    // stays together after the host's frame-zero events. `drop`, if given, leaves host events out (when the list has
+    // room to say which).
+    void finish (bool (*drop) (void*, const clap_event_header_t*) = nullptr, void* context = nullptr)
+    {
+        if (drop && hostCount <= kept.size())
+        {
+            keptCount = 0;
+            for (uint32_t h = 0; h < hostCount; ++h)
+            {
+                const auto* e = hostIn->get (hostIn, h);
+                if (e && !drop (context, e)) kept[keptCount++] = h;
+            }
+            filtered = keptCount != hostCount;
+        }
         insertionIndex = 0;
-        if (injectedCount)
-            while (insertionIndex < hostCount && hostIn->get (hostIn, insertionIndex)->time == 0) ++insertionIndex;
+        if (injectedCount > heldCount)
+            while (insertionIndex < hostSize() && host (insertionIndex)->time == 0) ++insertionIndex;
     }
 
     static uint32_t CLAP_ABI sizeCb (const clap_input_events_t* list)
     {
         const auto* self = static_cast<const MergedInputEvents*> (list->ctx);
-        return self->hostCount + self->injectedCount;
+        return self->hostSize() + self->injectedCount;
     }
 
     static const clap_event_header_t* CLAP_ABI getCb (const clap_input_events_t* list, uint32_t index)
     {
         const auto* self = static_cast<const MergedInputEvents*> (list->ctx);
-        if (index >= self->hostCount + self->injectedCount) return nullptr;
-        if (index < self->insertionIndex) return self->hostIn->get (self->hostIn, index);
-        if (index - self->insertionIndex < self->injectedCount)
-            return &self->injected[index - self->insertionIndex].header;
-        return self->hostIn->get (self->hostIn, index - self->injectedCount);
+        if (index >= self->hostSize() + self->injectedCount) return nullptr;
+        if (index < self->heldCount) return &self->injected[index].header;
+        index -= self->heldCount;
+        const uint32_t panel = self->injectedCount - self->heldCount;
+        if (index < self->insertionIndex) return self->host (index);
+        if (index - self->insertionIndex < panel) return &self->injected[self->heldCount + index - self->insertionIndex].header;
+        return self->host (index - panel);
     }
 
     clap_input_events_t asClapList() { return clap_input_events_t { this, sizeCb, getCb }; }
@@ -175,7 +231,7 @@ const clap_host_params_t kProxyHostParams { tParamsRescan, tParamsClear, tParams
 void CLAP_ABI tPresetOnError (const clap_host_t* h, uint32_t kind, const char* location, const char* key, int32_t err, const char* msg)
 {
     auto* dp = fromHost (h);
-    if (!dp || dp->inInternalPresetLoad) return;
+    if (!dp || (dp->inInternalPresetLoad && !kVst3)) return;
     if (dp->hostPresetLoad && dp->hostPresetLoad->on_error)
         dp->hostPresetLoad->on_error (dp->realHost, kind, location ? location : "", key ? key : "", err, msg ? msg : "");
 }
@@ -184,7 +240,8 @@ void CLAP_ABI tPresetLoaded (const clap_host_t* h, uint32_t kind, const char* lo
     auto* dp = fromHost (h);
     // Never call host->loaded(..., nullptr, ...) during an internal GUI preset change: FL Studio did not initiate
     // the load and can crash dereferencing a null location pointer. rescan(VALUES) + mark_dirty already sync the host.
-    if (!dp || dp->inInternalPresetLoad) return;
+    // The VST3 adapter is no such host: told, it moves the host's program list to the panel's preset.
+    if (!dp || (dp->inInternalPresetLoad && !kVst3)) return;
     if (dp->hostPresetLoad && dp->hostPresetLoad->loaded)
         dp->hostPresetLoad->loaded (dp->realHost, kind, location ? location : "", key ? key : "");
 }
@@ -415,10 +472,35 @@ struct SafeOutputEvents
         ev.key = -1;
         ev.value = value;
         const bool ok = pushRaw (&ev.header);
+        if (ok && kVst3 && size_t (idx) < dp->echoPending.size())
+        {
+            if (!dp->echoPending[size_t (idx)]) ++dp->echoes;
+            dp->echoPending[size_t (idx)] = 1;
+            dp->echoValue[size_t (idx)] = value;
+            dp->echoUntilMs[size_t (idx)] = dp->echoSweepMs = nowMs() + 1000;
+        }
 
         if (!alreadyOpen)
             pushGesture (t, id, false);
         return ok;
+    }
+
+    // A value the plug-in reports by itself (a CC mapped by MIDI Learn, a value the synth set). VST3: a plain output
+    // value, no gesture. A gesture would make the host take it for a user edit and hand it back to the processor
+    // blocks later, over newer values. CLAP: bracketed as one edit, as FL Studio needs to record it.
+    bool pushReported (uint32_t time, clap_id id, double value)
+    {
+        if (!kVst3) return pushParamValue (time, id, value);
+        if (!dp || !hostOut || !hostOut->try_push) return false;
+        const int idx = dp->findParamIndex (id);
+        if (idx < 0) return false;
+        const auto& p = dp->params[size_t (idx)];
+        clap_event_param_value_t ev {};
+        ev.header = { sizeof (ev), clampTime (time), CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 };
+        ev.param_id = id;
+        ev.note_id = ev.port_index = ev.channel = ev.key = -1;
+        ev.value = std::clamp (std::isfinite (value) ? value : p.defVal, p.minVal, p.maxVal);
+        return pushRaw (&ev.header);
     }
 
     static bool CLAP_ABI tryPushCb (const clap_output_events_t* list, const clap_event_header_t* h)
@@ -430,7 +512,7 @@ struct SafeOutputEvents
             if (h->type == CLAP_EVENT_PARAM_VALUE)
             {
                 const auto* pv = reinterpret_cast<const clap_event_param_value_t*> (h);
-                return self->pushParamValue (h->time, pv->param_id, pv->value);
+                return self->pushReported (h->time, pv->param_id, pv->value);
             }
             if (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN)
             {
@@ -449,11 +531,70 @@ struct SafeOutputEvents
     clap_output_events_t asClapList() { return clap_output_events_t { this, tryPushCb }; }
 };
 
+// The host events a block or flush leaves out (VST3): the stale echoes of panel edits, and, in a flush, the notes
+// and MIDI it holds over for the next block's start.
+struct Filter
+{
+    DesktopPlugin* dp;
+    bool holdNotes;
+    uint64_t now;
+    static bool drop (void* context, const clap_event_header_t* e)
+    {
+        auto& f = *static_cast<Filter*> (context);
+        auto& dp = *f.dp;
+        reverie::Vst3ExpandedEvent expanded;
+        const auto* decoded = e->space_id == reverie::vst3InputSpace ? expanded.decode (e) : e;
+        if (decoded->space_id != CLAP_CORE_EVENT_SPACE_ID) return false;
+        if (decoded->type == CLAP_EVENT_PARAM_VALUE && dp.echoes)
+        {
+            const auto* pv = reinterpret_cast<const clap_event_param_value_t*> (decoded);
+            return dp.isStaleEcho (pv->param_id, pv->value, f.now);
+        }
+        if (!f.holdNotes) return false;
+        const bool note = decoded->type == CLAP_EVENT_NOTE_ON || decoded->type == CLAP_EVENT_NOTE_OFF
+                       || decoded->type == CLAP_EVENT_NOTE_CHOKE;
+        if (!note && decoded->type != CLAP_EVENT_MIDI) return false;
+        // Held only while processing, for the block that follows; not processing, the flush has them, as before.
+        if (!dp.processing.load (std::memory_order_acquire)) return false;
+        if (decoded->type != CLAP_EVENT_NOTE_ON && note)
+        {
+            // The end of a note held since the last block: it never sounded, so neither is played (a block with no
+            // output bus, which the adapter flushes, plays nothing, as before).
+            const auto& off = *reinterpret_cast<const clap_event_note_t*> (decoded);
+            for (size_t i = dp.heldCount; i-- > 0;)
+            {
+                const auto& h = dp.held[i];
+                if (h.header.type == CLAP_EVENT_NOTE_ON && h.note.key == off.key && h.note.channel == off.channel
+                    && h.note.port_index == off.port_index && (off.note_id < 0 || h.note.note_id == off.note_id))
+                {
+                    std::move (dp.held + i + 1, dp.held + dp.heldCount, dp.held + i);
+                    --dp.heldCount;
+                    return true;
+                }
+            }
+        }
+        if (dp.heldCount >= DesktopPlugin::kHeldEvents) return false;
+        auto& copy = dp.held[dp.heldCount++];
+        copy = {};
+        if (note) copy.note = *reinterpret_cast<const clap_event_note_t*> (decoded);
+        else copy.midi = *reinterpret_cast<const clap_event_midi_t*> (decoded);
+        return true;
+    }
+};
+
 void drainUiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_input_events_t* in, SafeOutputEvents& out,
                            bool processingAudio)
 {
     out.retryEnds();
     merged.reset (in);
+
+    // 0. Notes and MIDI a zero-sample VST3 call held over: at this block's start.
+    if (processingAudio)
+    {
+        for (size_t i = 0; i < dp.heldCount; ++i)
+            merged.addHeld (dp.held[i]);
+        dp.heldCount = 0;
+    }
 
     // 1. The panel's edits: to the inner plug-in, and to the host with their gestures (automation, Last Tweaked).
     const uint64_t sequence = dp.publishedUiSequence.load (std::memory_order_acquire);
@@ -467,7 +608,7 @@ void drainUiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_inp
             dp.uiNotes.pop();
             continue;
         }
-        if (!control) break;
+        if (!control || merged.full()) break;
         const auto uev = *control;
         dp.uiToAudio.pop();
         if (uev.kind == UiEventKind::GestureBegin)
@@ -481,7 +622,42 @@ void drainUiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_inp
         }
     }
 
-    merged.finish();
+    // 2. What the queue had no room for, once it is empty: each parameter's begin, latest value and end, in order.
+    if (dp.uiSpilled.load (std::memory_order_acquire) && !dp.uiToAudio.frontThrough (~uint64_t (0)))
+    {
+        dp.uiSpilled.store (false, std::memory_order_release);
+        for (size_t i = 0; i < dp.params.size(); ++i)
+        {
+            const uint8_t flags = dp.spillFlags[i].exchange (0, std::memory_order_acq_rel);
+            if (!flags) continue;
+            const clap_id id = dp.params[i].id;
+            if (flags & 1) out.pushGesture (0, id, true);
+            if (flags & 2)
+            {
+                const UiParamEvent value { UiEventKind::Value, id, dp.spillValues[i].load (std::memory_order_relaxed),
+                                           dp.spillSequences[i].load (std::memory_order_relaxed) };
+                if (reverie::currentPanelEdit (dp.inner, value.sequence))
+                {
+                    merged.addInjected (value, dp.inner);
+                    out.pushParamValue (0, id, value.value);
+                }
+            }
+            if (flags & 4) out.pushGesture (0, id, false);
+        }
+    }
+
+    const uint64_t now = dp.echoes ? nowMs() : 0;
+    if (dp.echoes && now > dp.echoSweepMs)
+    {
+        // Every wait has run out, with no value for its parameter since: the filter stops running.
+        std::fill (dp.echoPending.begin(), dp.echoPending.end(), uint8_t (0));
+        dp.echoes = 0;
+    }
+    Filter filter { &dp, kVst3 && !processingAudio, now };
+    if (kVst3 && (dp.echoes || filter.holdNotes))
+        merged.finish (Filter::drop, &filter);
+    else
+        merged.finish();
 }
 
 // All channel-mode numbers are reserved for new Learn assignments. Older saved maps
@@ -526,7 +702,7 @@ bool mapMidiCc (void* context, const clap_event_midi_t& midi, clap_event_param_v
     event.param_id = id;
     event.note_id = event.port_index = event.channel = event.key = -1;
     event.value = v;
-    out.pushParamValue (midi.header.time, id, v);
+    out.pushReported (midi.header.time, id, v);
     return true;
 }
 
@@ -923,6 +1099,14 @@ bool CLAP_ABI wrapInit (const clap_plugin_t* p)
         }
     }
     dp.openGestures.assign (dp.params.size(), GestureState::Closed);
+    dp.spillFlags.reset (new std::atomic<uint8_t>[dp.params.size()]);
+    dp.spillValues.reset (new std::atomic<double>[dp.params.size()]);
+    dp.spillSequences.reset (new std::atomic<uint64_t>[dp.params.size()]);
+    for (size_t i = 0; i < dp.params.size(); ++i)
+        dp.spillFlags[i].store (0), dp.spillValues[i].store (0.0), dp.spillSequences[i].store (0);
+    dp.echoPending.assign (dp.params.size(), 0);
+    dp.echoValue.assign (dp.params.size(), 0.0);
+    dp.echoUntilMs.assign (dp.params.size(), 0);
     dp.uiValue.assign (dp.params.size(), 0.0);
     dp.uiHoldUntil.assign (dp.params.size(), 0);
     for (size_t i = 0; i < dp.params.size(); ++i)
@@ -984,7 +1168,12 @@ void CLAP_ABI wrapDestroy (const clap_plugin_t* p)
 bool CLAP_ABI wrapActivate (const clap_plugin_t* p, double sr, uint32_t minF, uint32_t maxF)
 {
     auto& dp = of (p);
-    return dp.inner && dp.inner->activate (dp.inner, sr, minF, maxF);
+    // Room to filter a block holding a point at every sample for every parameter and a few controllers (the VST3
+    // adapter sends that much automation); a larger block passes through unfiltered.
+    if (kVst3) dp.mergedProcess->reserve (8192 + size_t (std::min<uint32_t> (maxF, 4096)) * (dp.params.size() + 4));
+    const bool ok = dp.inner && dp.inner->activate (dp.inner, sr, minF, maxF);
+    dp.heldCount = 0;
+    return ok;
 }
 
 void CLAP_ABI wrapDeactivate (const clap_plugin_t* p)
@@ -998,6 +1187,7 @@ bool CLAP_ABI wrapStartProcessing (const clap_plugin_t* p)
 {
     auto& dp = of (p);
     const bool ok = dp.inner && dp.inner->start_processing (dp.inner);
+    dp.heldCount = 0; // nothing from before this run of processing
     dp.processing.store (ok, std::memory_order_release);
     return ok;
 }
@@ -1012,6 +1202,7 @@ void CLAP_ABI wrapStopProcessing (const clap_plugin_t* p)
 void CLAP_ABI wrapReset (const clap_plugin_t* p)
 {
     auto& dp = of (p);
+    dp.heldCount = 0;
     if (dp.inner) dp.inner->reset (dp.inner);
 }
 
@@ -1341,23 +1532,65 @@ std::string DesktopPlugin::formatParamValue (clap_id id, double value) const
 void DesktopPlugin::enqueue (UiEventKind kind, clap_id id, double value)
 {
     const uint64_t sequence = publishedUiSequence.load (std::memory_order_relaxed) + 1;
-    if (uiToAudio.push ({ kind, id, value, sequence }))
-    {
-        if (kind == UiEventKind::Value)
-            reverie::publishPanelValue (inner, id, value, sequence);
-        publishedUiSequence.store (sequence, std::memory_order_release);
-    }
+    // Published before the audio thread can take it, so its acknowledgement always finds the ticket.
+    if (kind == UiEventKind::Value)
+        reverie::publishPanelValue (inner, id, value, sequence);
+    if (uiSpilled.load (std::memory_order_acquire) || !uiToAudio.push ({ kind, id, value, sequence }))
+        spill (kind, id, value, sequence);
+    publishedUiSequence.store (sequence, std::memory_order_release);
     // When the audio thread is actively running process(), it drains uiToAudio on the very next audio block;
     // avoid spamming request_flush() mid-stream (which can trigger concurrent main-thread flush in some hosts).
+    // The VST3 adapter only sets a flag, and flushes from its idle tick when the host stops calling process.
     const bool audioTicking = processing.load (std::memory_order_acquire)
                            && (nowMs() - lastProcessMs.load (std::memory_order_relaxed)) <= 40;
-    if (!audioTicking)
+    if (kVst3 || !audioTicking)
     {
         if (hostParams && hostParams->request_flush)
             hostParams->request_flush (realHost);
         else if (realHost && realHost->request_process)
             realHost->request_process (realHost);
     }
+}
+
+void DesktopPlugin::spill (UiEventKind kind, clap_id id, double value, uint64_t sequence)
+{
+    const int index = findParamIndex (id);
+    if (index < 0 || !spillFlags) return;
+    auto& flags = spillFlags[size_t (index)];
+    switch (kind)
+    {
+        case UiEventKind::GestureBegin:
+            // A begin right after a spilled end continues that gesture.
+            if ((flags.fetch_and (uint8_t (~4u), std::memory_order_acq_rel) & 4u) == 0)
+                flags.fetch_or (1, std::memory_order_acq_rel);
+            break;
+        case UiEventKind::Value:
+            spillValues[size_t (index)].store (value, std::memory_order_relaxed);
+            spillSequences[size_t (index)].store (sequence, std::memory_order_relaxed);
+            flags.fetch_or (2, std::memory_order_acq_rel);
+            break;
+        case UiEventKind::GestureEnd:
+            flags.fetch_or (4, std::memory_order_acq_rel);
+            break;
+        default:
+            break;
+    }
+    uiSpilled.store (true, std::memory_order_release);
+}
+
+bool DesktopPlugin::isStaleEcho (clap_id id, double value, uint64_t now)
+{
+    const int index = findParamIndex (id);
+    if (index < 0 || size_t (index) >= echoPending.size() || !echoPending[size_t (index)]) return false;
+    auto clear = [&] { echoPending[size_t (index)] = 0, --echoes; };
+    if (now > echoUntilMs[size_t (index)])
+    {
+        clear();
+        return false;
+    }
+    // The echo of the last edit ends the wait; it is dropped too, the plug-in has that value.
+    if (std::fabs (value - echoValue[size_t (index)]) <= 1.0e-5 * params[size_t (index)].range()) clear();
+    return true;
 }
 
 void DesktopPlugin::beginEdit (int index)

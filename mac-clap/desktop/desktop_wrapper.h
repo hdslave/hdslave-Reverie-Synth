@@ -3,6 +3,7 @@
 #include <clap/clap.h>
 
 #include <atomic>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -159,6 +160,37 @@ struct DesktopPlugin
     SpscQueue<kControlQueueSize> uiToAudio;
     SpscQueue<kNoteQueueSize> uiNotes; // Only process consumes notes. A parameter flush cannot play one.
     std::atomic<uint64_t> publishedUiSequence { 0 }; // single producer, both queues
+
+    // Edits the control queue had no room for (the host processing nothing for a while): each parameter's
+    // gesture edges and latest value, delivered in order after the queue, so a gesture end is never lost.
+    // spillFlags: 1 begin, 2 value, 4 end. Once anything spills, everything after it spills until it is taken.
+    std::atomic<bool> uiSpilled { false };
+    std::unique_ptr<std::atomic<uint8_t>[]> spillFlags;
+    std::unique_ptr<std::atomic<double>[]> spillValues;
+    std::unique_ptr<std::atomic<uint64_t>[]> spillSequences;
+    void spill (UiEventKind kind, clap_id id, double value, uint64_t sequence);
+
+    // VST3 (audio thread, or whichever thread flushes; the adapter never runs both at once).
+    // A panel edit goes to the host as a user edit, and the host hands each one back to the processor some blocks
+    // later. Until the last one comes back (or a second passes), the host's older values for that parameter are not
+    // applied over the newer one the plug-in already has.
+    std::vector<uint8_t> echoPending;
+    std::vector<double> echoValue;
+    std::vector<uint64_t> echoUntilMs;
+    uint32_t echoes = 0;
+    uint64_t echoSweepMs = 0; // when the last wait runs out
+    bool isStaleEcho (clap_id id, double value, uint64_t now);
+    // Notes and MIDI a zero-sample VST3 call brought while processing, held for the next block's start (ahead of
+    // that block's own events), as a CLAP host sends them. Cleared when processing starts again and on reset.
+    union HeldEvent
+    {
+        clap_event_header_t header;
+        clap_event_note_t note;
+        clap_event_midi_t midi;
+    };
+    static constexpr size_t kHeldEvents = 1024;
+    HeldEvent held[kHeldEvents] {};
+    size_t heldCount = 0;
     int admittedPad = -1; // the panel has one mouse audition at a time
 
     // What the panel shows while the user drags: the value it sent, until the plug-in has caught up. Main thread.

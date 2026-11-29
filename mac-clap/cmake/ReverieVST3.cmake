@@ -1,5 +1,20 @@
 include(FetchContent)
 
+if(CMAKE_VERSION VERSION_LESS 3.27)
+    message(FATAL_ERROR "The VST3 build needs CMake 3.27 or later (clap-wrapper 0.18 sets policy CMP0149)")
+endif()
+
+# A guarded replacement in an adapter source: the configure fails when the text is missing, so a new clap-wrapper
+# is reviewed rather than silently built.
+function(reverie_patch text old new what)
+    string(FIND "${${text}}" "${old}" offset)
+    if(offset EQUAL -1)
+        message(FATAL_ERROR "Review ${what} for this version of clap-wrapper")
+    endif()
+    string(REPLACE "${old}" "${new}" patched "${${text}}")
+    set(${text} "${patched}" PARENT_SCOPE)
+endfunction()
+
 # The adapter uses CLAP 1.2.10 headers. The instrument uses its vendored ABI.
 FetchContent_Declare(reverie_adapter_clap
     GIT_REPOSITORY https://github.com/free-audio/clap.git
@@ -20,14 +35,25 @@ FetchContent_Declare(reverie_clap_wrapper
     GIT_TAG c3a2531a5e66572b4246fc64271e2103d0de37bb)
 FetchContent_MakeAvailable(reverie_clap_wrapper)
 target_compile_definitions(clap-wrapper-shared-detail PRIVATE STATICALLY_LINKED_CLAP_ENTRY=1)
+# clap-wrapper asks MSVC for the static runtime in its own folder only; every other part of the module uses the
+# default DLL runtime, and MSVC refuses to link the two.
+set_property(TARGET clap-wrapper-shared-detail PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 add_reverie_editor(ReverieVST3 HdslavePanelView_reverie_vst3)
 target_add_vst3_wrapper(TARGET ReverieVST3 OUTPUT_NAME Reverie
     BUNDLE_IDENTIFIER com.hdslave.desktop.reverie.vst3
-    BUNDLE_VERSION 0.3.7
+    BUNDLE_VERSION 0.3.8
     WINDOWS_FOLDER_VST3 TRUE
     ASSET_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/vst3")
 set_target_properties(ReverieVST3 PROPERTIES PREFIX "")
+# The shell's editor knows which format carries it (desktop_wrapper.cpp, REVERIE_VST3).
+target_compile_definitions(ReverieVST3 PRIVATE REVERIE_VST3=1)
+if(APPLE)
+    # Export the VST3 entry points alone. The SDK and fmt code linked in has weak symbols, which dyld would
+    # otherwise share with another plug-in's copies in the same host.
+    target_link_options(ReverieVST3 PRIVATE "LINKER:-exported_symbol,_GetPluginFactory"
+        "LINKER:-exported_symbol,_bundleEntry" "LINKER:-exported_symbol,_bundleExit")
+endif()
 
 # The adapter accepts any sample rate at setup and only discovers an unsupported
 # rate when the host activates the synth. Report the engine's limit during setup.
@@ -59,8 +85,208 @@ string(REPLACE "${old_check}"
     "if (!reverie::supportsSampleRate(newSetup.sampleRate) || newSetup.symbolicSampleSize != Vst::kSample32)"
     processor "${processor}")
 string(REPLACE "\"detail/vst3/process.h\"" "\"reverie_vst3_process.h\"" processor "${processor}")
+
+# The main-thread idle tick runs for the instance's whole life, not only while it is active: the editor's edits,
+# a preset loaded on the panel and the deferred host notifications reach the plug-in and the host while the host
+# keeps it inactive.
+reverie_patch(processor [=[    if (result == kResultOk && !_plugin->_ext._params) setupParameters(_plugin->_plugin, nullptr);
+  }
+]=]
+    [=[    if (result == kResultOk && !_plugin->_ext._params) setupParameters(_plugin->_plugin, nullptr);
+  }
+  if (result == kResultOk) _os_attached.on();
+]=]
+    "the VST3 idle attachment")
+reverie_patch(processor [=[  if (!state)
+  {
+    _os_attached.off();
+]=]
+    [=[  if (!state)
+  {
+]=]
+    "the VST3 idle attachment")
+
+# A host may leave processing on but stop calling process (a suspended track): when no block has come for 100 ms,
+# the idle tick flushes the editor's edits on the main thread. While blocks come it takes no lock: each block drains
+# the editor's edits itself, and a flush between them would hold the audio thread up. A zero-sample process call
+# while not processing, the SDK's way of handing over parameter changes then, is a flush rather than refused.
+reverie_patch(processor [=[  if (_requestedFlush)
+  {
+    // Lock against ::process with a spin lock
+    ClapWrapper::detail::shared::SpinLockGuard everLock(_processOrFlushLock);
+    // Lock against setProcess with a mutex
+    std::lock_guard lock(_processingLock);
+
+    _requestedFlush = false;
+    if (!_processing || !_processEverCalled)
+    {]=]
+    [=[  if (_requestedFlush && (!_processing || !_processEverCalled || blocksStopped()))
+  {
+    // Lock against ::process with a spin lock
+    ClapWrapper::detail::shared::SpinLockGuard everLock(_processOrFlushLock);
+    // Lock against setProcess with a mutex
+    std::lock_guard lock(_processingLock);
+
+    _requestedFlush = false;
+    if (!_processing || !_processEverCalled || blocksStopped())
+    {]=]
+    "the VST3 idle flush")
+reverie_patch(processor "  _processEverCalled = true;\n"
+    "  _processEverCalled = true;\n  _lastProcessMs.store(os::getTickInMS());\n  _requestedFlush = false;  // this block drains the editor's edits\n"
+    "the VST3 idle flush")
+reverie_patch(processor [=[  if (!_active || !_processing)
+  {
+    silenceOutputBuffers(data);
+    return kNotInitialized;
+  }
+
+  ClapWrapper::detail::shared::SpinLockGuard spinLock(_processOrFlushLock);
+
+  auto thisFn = _plugin->AlwaysAudioThread();
+]=]
+    [=[  if (_active && !_processing && data.numSamples == 0 && _processAdapter)
+  {
+    ClapWrapper::detail::shared::SpinLockGuard spinLock(_processOrFlushLock);
+    auto thisFn = _plugin->AlwaysAudioThread();
+    this->_processAdapter->process(data);
+    return kResultOk;
+  }
+  if (!_active || !_processing)
+  {
+    silenceOutputBuffers(data);
+    return kNotInitialized;
+  }
+
+  ClapWrapper::detail::shared::SpinLockGuard spinLock(_processOrFlushLock);
+
+  auto thisFn = _plugin->AlwaysAudioThread();
+]=]
+    "the VST3 process entry")
+
+# After a state load the host's next preset selector value is where its selector stands, not a preset to load. The
+# guard lasts the first two seconds of audio the host processes after the load, at any block size and sample rate
+# (the host may set the rate after the load): a host that sends the selector only when the user picks no longer loses
+# the first pick after a project opens.
+reverie_patch(processor "    _presetLoadRequest.store(kAdoptNextPresetValue);"
+    "    _adoptNanosLeft.store(2000000000);\n    _presetLoadRequest.store(kAdoptNextPresetValue);"
+    "the VST3 preset adoption")
+reverie_patch(processor "  _plugin->setSampleRate(newSetup.sampleRate);"
+    "  _plugin->setSampleRate(newSetup.sampleRate);\n  _adoptRate.store(newSetup.sampleRate);" "the VST3 preset adoption")
+reverie_patch(processor [=[    if (current == kAdoptNextPresetValue)
+    {]=]
+    [=[    if (current == kAdoptNextPresetValue && _adoptNanosLeft.load() > 0)
+    {]=]
+    "the VST3 preset adoption")
+# The window is counted after each block, so the block that uses it up still adopts and a block of any length
+# adopts when the window was open at its start. It is left armed when it closes: the next value, finding it closed,
+# is an ordinary pick and replaces it.
+reverie_patch(processor [=[  this->_processAdapter->process(data);
+  return kResultOk;
+}]=]
+    [=[  this->_processAdapter->process(data);
+  if (data.numSamples > 0 && _presetLoadRequest.load() == kAdoptNextPresetValue)
+    _adoptNanosLeft.fetch_sub(static_cast<int64_t>(data.numSamples * 1.0e9 / _adoptRate.load()));
+  return kResultOk;
+}]=]
+    "the VST3 preset adoption")
+
+# A preset picked on the plug-in's own panel moves the host's selector, and the host takes some blocks to follow. A
+# host that sends the selector in every block meanwhile still sends the programs it showed before, the panel's earlier
+# picks among them: none is a new pick, and none is loaded over the panel's. Values other than the one moved to are
+# passed over until the host sends that one, or for a second. A host value that is the preset in effect withdraws an
+# older request still waiting to load.
+reverie_patch(processor [=[  auto *param = presetSelector();
+  if (!param) return;
+
+  _presetIndexInEffect.store(static_cast<int64_t>(index), std::memory_order_relaxed);]=]
+    [=[  auto *param = presetSelector();
+  if (!param) return;
+
+  _presetIndexInEffect.store(static_cast<int64_t>(index), std::memory_order_relaxed);
+  // Not for the preset the host itself asked for: the host's selector is already there.
+  if (_hostPick.exchange(-1) != static_cast<int64_t>(index))
+  {
+    _selectorSettleUntil.store(os::getTickInMS() + 1000);
+    _selectorMovedTo.store(static_cast<int64_t>(index));
+  }]=]
+    "the VST3 preset selector")
+reverie_patch(processor [=[  const auto requested = static_cast<int64_t>(presetIndex);
+  auto current = _presetLoadRequest.load();]=]
+    [=[  const auto requested = static_cast<int64_t>(presetIndex);
+  if (auto moved = _selectorMovedTo.load(); moved >= 0)
+  {
+    if (requested != moved && os::getTickInMS() < _selectorSettleUntil.load()) return;
+    _selectorMovedTo.compare_exchange_strong(moved, -1);
+  }
+  auto current = _presetLoadRequest.load();]=]
+    "the VST3 preset selector")
+reverie_patch(processor [=[        if (_presetIndex->presetAt(index, entry))
+        {
+          _plugin->loadPresetFromLocation(]=]
+    [=[        if (_presetIndex->presetAt(index, entry))
+        {
+          _hostPick.store(static_cast<int64_t>(index));
+          _plugin->loadPresetFromLocation(]=]
+    "the VST3 preset selector")
+reverie_patch(processor [=[    if (requested == _presetIndexInEffect.load(std::memory_order_relaxed))
+    {
+      return;
+    }]=]
+    [=[    if (requested == _presetIndexInEffect.load(std::memory_order_relaxed))
+    {
+      // The host's latest value is the preset in effect: an older request it sent is withdrawn.
+      if (current >= 0 && !_presetLoadRequest.compare_exchange_weak(current, kNoPresetRequest)) continue;
+      return;
+    }]=]
+    "the VST3 preset selector")
+
+# A second createView while the first view lives returns that view with a reference for the caller, as COM
+# requires; the adapter handed it over without one, so the host's two releases freed it under the first.
+reverie_patch(processor [=[    clearContextMenu();
+    if (_wrappedview == nullptr)
+    {]=]
+    [=[    if (_wrappedview != nullptr)
+    {
+      _wrappedview->addRef();
+      return _wrappedview;
+    }
+    clearContextMenu();
+    if (_wrappedview == nullptr)
+    {]=]
+    "the VST3 view creation")
+
+# A MIDI controller's channel is checked: a host asking about a channel past 16 is told there is no mapping, rather
+# than reading past the table.
+reverie_patch(processor "  if (busIndex == 0)  // && channel == 0) // && midiControllerNumber == Vst::kCtrlVolume)"
+    "  if (busIndex == 0 && channel >= 0 && channel < _numMidiChannels && channel < 16)"
+    "the VST3 MIDI controller lookup")
+
+# The members those patches use. Both files that see the class's layout (the processor, and the entry that constructs
+# it) are compiled from copies beside this header, so they include it rather than the original.
+set(class_src "${adapter_src}/wrapasvst3.h")
+file(READ "${class_src}" class)
+reverie_patch(class "  std::atomic<int64_t> _presetIndexInEffect{-1};"
+    [=[  std::atomic<int64_t> _presetIndexInEffect{-1};
+
+  // Reverie: when the host's last block came, and whether blocks have stopped coming; the audio after a state load
+  // in which the selector is adopted (in nanoseconds of audio) and the rate it is counted at; the preset the host
+  // asked for last; the selector index the plug-in's own pick moved to, and until when other values are not a pick.
+  std::atomic<uint64_t> _lastProcessMs{0};
+  bool blocksStopped() const { return os::getTickInMS() >= _lastProcessMs.load() + 100; }
+  std::atomic<int64_t> _adoptNanosLeft{0};
+  std::atomic<double> _adoptRate{48000.0};
+  std::atomic<int64_t> _hostPick{-1};
+  std::atomic<int64_t> _selectorMovedTo{-1};
+  std::atomic<uint64_t> _selectorSettleUntil{0};]=]
+    "the VST3 wrapper's members")
+set(entry_src "${adapter_src}/wrapasvst3_entry.cpp")
+file(READ "${entry_src}" entry)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/wrapasvst3.h" CONTENT "${class}" @ONLY)
+set(adapted_entry "${CMAKE_CURRENT_BINARY_DIR}/reverie_vst3_entry.cpp")
+file(CONFIGURE OUTPUT "${adapted_entry}" CONTENT "${entry}" @ONLY)
+
 set(adapted_processor "${CMAKE_CURRENT_BINARY_DIR}/reverie_vst3_processor.cpp")
-file(CONFIGURE OUTPUT "${adapted_processor}" CONTENT "#include \"sample_rate.h\"\n${processor}" @ONLY)
+file(CONFIGURE OUTPUT "${adapted_processor}" CONTENT "#include <algorithm>\n#include \"sample_rate.h\"\n${processor}" @ONLY)
 
 # Reverie does not consume per-note expression events. The adapter's lookup
 # table for them otherwise grows on every note-on until it receives NOTE_END.
@@ -97,7 +323,7 @@ string(REPLACE "${last_parameter_point}" "${all_parameter_points}" events "${eve
 set(old_event_reserve [=[  _events.reserve(8192);
   _eventindices.clear();
   _eventindices.reserve(_events.capacity());]=])
-set(new_event_reserve [=[  const size_t points = size_t(numSamples) * (ext_params ? ext_params->count(plugin) : 0);
+set(new_event_reserve [=[  const size_t points = size_t(std::min<uint32_t>(numSamples, 4096)) * ((ext_params ? ext_params->count(plugin) : 0) + 4);
   _events.prepare(8192, points);
   _eventindices.clear();
   _eventindices.reserve(8192 + points);]=])
@@ -112,16 +338,133 @@ string(REPLACE "self->_events.size()" "self->_eventindices.size()" events "${eve
 string(REPLACE "&(self->_events[realindex].header)" "self->_events.at(realindex)" events "${events}")
 string(REPLACE "_events[a].header.time" "_events.at(a)->time" events "${events}")
 string(REPLACE "_events[b].header.time" "_events.at(b)->time" events "${events}")
+# The MIDI controllers the host maps to parameters (mod wheel, sustain, pitch bend, CC 120 - 127): each point is one
+# MIDI message, and the CLAP build hears every message.
+reverie_patch(events [=[          if (k->getPoint(nums - 1, offset, value) == kResultOk)
+          {
+            // create MIDI event]=]
+    [=[          for (int32 point = 0; point < nums; ++point)
+          {
+            if (k->getPoint(point, offset, value) != kResultOk) continue;
+            // create MIDI event]=]
+    "the VST3 MIDI controller conversion")
+
+# A controller's normalized value is rounded to its MIDI value, not truncated: a host whose values pass through
+# single precision (127 / 127 as 0.99999994) sent every CC one low, and a centred bend as 8191.
+foreach(old IN ITEMS "n.midi.data[1] = param->asClapValue(value);" "auto val = (uint16_t)param->asClapValue(value);"
+               "n.midi.data[2] = param->asClapValue(value);")
+    string(REPLACE "param->asClapValue(value)"
+        "std::lround(std::clamp(param->asClapValue(value), 0.0, double(param->getInfo().stepCount)))" new "${old}")
+    reverie_patch(events "${old}" "${new}" "the VST3 controller values")
+endforeach()
+
+# On one sample, parameter and controller points come before notes, as a DAW means them: automation drawn at a
+# note's start shapes that note, and an All Notes Off sent with a note-on at a loop's start does not silence it.
+reverie_patch(events [=[  processInputEvents(_vstdata->inputEvents);
+
+  if (_vstdata->inputParameterChanges)]=]
+    [=[  if (_vstdata->inputParameterChanges)]=]
+    "the VST3 event order")
+reverie_patch(events [=[  sortEventIndices();
+
+  bool doProcess = true;]=]
+    [=[  processInputEvents(_vstdata->inputEvents);
+
+  sortEventIndices();
+
+  bool doProcess = true;]=]
+    "the VST3 event order")
+
+# A host's bar position alone is no song position: CLAP's beat timeline means song_pos_beats is valid.
+reverie_patch(events [=[        ((_vstdata->processContext->state & Vst::ProcessContext::kBarPositionValid)
+             ? CLAP_TRANSPORT_HAS_BEATS_TIMELINE
+             : 0) |]=]
+    "" "the VST3 transport conversion")
+
+# The output is never flagged silent. The adapter marks the host's buffers silent while it is inactive and never
+# cleared the flags again, so a host that keeps its buffer records could go on muting the instrument.
+reverie_patch(events [=[    if (doProcess)
+      _plugin->process(_plugin, &_processData);]=]
+    [=[    if (doProcess)
+    {
+      _plugin->process(_plugin, &_processData);
+      for (auto i = 0U; i < outbusses; ++i) _vstdata->outputs[i].silenceFlags = 0;
+    }]=]
+    "the VST3 output silence flags")
+
 # Preserve upstream relative includes without putting its process.h ahead of the Windows SDK.
 string(REPLACE "#include \"" "#include \"detail/vst3/" events "${events}")
 string(REPLACE "\"detail/vst3/process.h\"" "\"reverie_vst3_process.h\"" events "${events}")
 set(adapted_events "${CMAKE_CURRENT_BINARY_DIR}/reverie_vst3_events.cpp")
 file(CONFIGURE OUTPUT "${adapted_events}" CONTENT "${events}" @ONLY)
+# IPlugView::removed() means the host's window is going: the plug-in must take its view out of it. The adapter left
+# the panel in that window, drawing, until the host released the view object; it is destroyed there now, and
+# attached() makes a new one at the size the old one had. A host that attaches without asking the size first gets
+# the panel at its own size, and the view's rectangle no longer grows by a pixel.
+set(view_src "${adapter_src}/detail/vst3/plugview.cpp")
+file(READ "${view_src}" view)
+reverie_patch(view [=[  releaseAdditionalReferences();
+  _attached = false;
+  _window.ptr = nullptr;
+  return kResultOk;]=]
+    [=[  releaseAdditionalReferences();
+  if (_created)
+  {
+    _extgui->destroy(_plugin);
+    _created = false;
+  }
+  _attached = false;
+  _window.ptr = nullptr;
+  return kResultOk;]=]
+    "the VST3 view removal")
+reverie_patch(view [=[    uint32_t w = _rect.getWidth();
+    uint32_t h = _rect.getHeight();
+    if (_extgui->adjust_size(_plugin, &w, &h))
+    {
+      _rect.right = _rect.left + w + 1;
+      _rect.bottom = _rect.top + h + 1;
+    }]=]
+    [=[    uint32_t w = _rect.getWidth();
+    uint32_t h = _rect.getHeight();
+    if ((w == 0 || h == 0) && !_extgui->get_size(_plugin, &w, &h)) w = h = 0;
+    if (_extgui->adjust_size(_plugin, &w, &h))
+    {
+      _rect.right = _rect.left + w;
+      _rect.bottom = _rect.top + h;
+    }]=]
+    "the VST3 view attachment")
+string(REPLACE "#include \"" "#include \"detail/vst3/" view "${view}")
+set(adapted_view "${CMAKE_CURRENT_BINARY_DIR}/reverie_vst3_view.cpp")
+file(CONFIGURE OUTPUT "${adapted_view}" CONTENT "${view}" @ONLY)
+
+# The pitch-bend controller rests at the centre, so a host that resets controllers to their defaults leaves the
+# pitch alone rather than bending it a whole range down.
+set(parameter_src "${adapter_src}/detail/vst3/parameter.cpp")
+file(READ "${parameter_src}" parameter)
+reverie_patch(parameter [=[    v.stepCount = 16383;]=]
+    [=[    v.stepCount = 16383;
+    v.defaultNormalizedValue = 8192.0 / 16383.0;]=]
+    "the VST3 pitch-bend default")
+string(REPLACE "#include \"" "#include \"detail/vst3/" parameter "${parameter}")
+set(adapted_parameter "${CMAKE_CURRENT_BINARY_DIR}/reverie_vst3_parameter.cpp")
+file(CONFIGURE OUTPUT "${adapted_parameter}" CONTENT "${parameter}" @ONLY)
+
 get_target_property(adapter_sources ${adapter_target} SOURCES)
-list(REMOVE_ITEM adapter_sources "${processor_src}" "${events_src}")
-set_property(TARGET ${adapter_target} PROPERTY SOURCES ${adapter_sources} "${adapted_processor}" "${adapted_events}")
+list(REMOVE_ITEM adapter_sources "${processor_src}" "${events_src}" "${view_src}" "${parameter_src}" "${entry_src}")
+set_property(TARGET ${adapter_target} PROPERTY SOURCES ${adapter_sources} "${adapted_processor}" "${adapted_events}"
+    "${adapted_view}" "${adapted_parameter}" "${adapted_entry}")
 target_include_directories(${adapter_target} PRIVATE "${adapter_src}" "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake" "${DESKTOP_DIR}")
+
+# The VST3 against the CLAP, sample for sample at many block sizes, and both editors under a host's events.
+add_executable(vst3_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/vst3_test.cpp" "${VST3_SDK_ROOT}/pluginterfaces/base/funknown.cpp")
+target_include_directories(vst3_test PRIVATE "${VST3_SDK_ROOT}" "${CLAP_INCLUDE_DIR}")
+if(APPLE)
+    target_sources(vst3_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/vst3_view_macos.mm")
+    target_link_libraries(vst3_test PRIVATE "-framework CoreFoundation" "-framework Cocoa")
+elseif(MINGW)
+    target_link_options(vst3_test PRIVATE -static -static-libgcc -static-libstdc++)
+endif()
 
 add_executable(vst3_automation_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/vst3_automation.cpp")
 target_include_directories(vst3_automation_test PRIVATE "${VST3_SDK_ROOT}")
