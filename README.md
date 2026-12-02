@@ -1,5 +1,7 @@
 # hdslave Reverie
 
+> **Work in progress.**
+
 **A chord-progression and X/Y Motion pad synthesizer as a CLAP plug-in for the Akai MPC Sample.**
 
 <table>
