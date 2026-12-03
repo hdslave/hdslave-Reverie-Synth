@@ -19,16 +19,16 @@
 
 | Platform | Published download | Setup and source |
 | --- | --- | --- |
-| MPC Sample | [0.6.7](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.7/Reverie-0.6.7-MPC-Sample.zip) | [MPC install](#install) · `main` |
-| SP-16 | [0.4.4-sp16.22](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.22/Reverie-0.4.4-sp16.22-SP-16.zip) | [SP-16 install and build](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-v0.4.4-sp16.22#sp-16) · `sp16-screen` |
-| macOS Universal | [0.3.10 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.7/Reverie-0.3.10-macOS-universal.zip) | [Desktop guide](mac-clap/README.md) · `main` |
-| Windows x64 | [0.3.10 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.7/Reverie-0.3.10-Windows-x64.zip) | [Desktop guide](mac-clap/README.md) · `main` |
+| MPC Sample | [0.6.8](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.8/Reverie-0.6.8-MPC-Sample.zip) | [MPC install](#install) · `main` |
+| SP-16 | [0.4.4-sp16.23](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.23/Reverie-0.4.4-sp16.23-SP-16.zip) | [SP-16 install and build](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-v0.4.4-sp16.23#sp-16) · `sp16-screen` |
+| macOS Universal | [0.3.11 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.8/Reverie-0.3.11-macOS-universal.zip) | [Desktop guide](mac-clap/README.md) · `main` |
+| Windows x64 | [0.3.11 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.8/Reverie-0.3.11-Windows-x64.zip) | [Desktop guide](mac-clap/README.md) · `main` |
 
 Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melodee-sample) / [hdslaveOS](https://github.com/hdslave/hdslaveOS) (64-bit ARM Linux, Cortex-A55). New MPC tracks open on Velvet Night, the first of Reverie’s 46 original progressions. Each has six voicings and plays in any key. The 208 factory progressions remain available for saved projects. A Mood can override either bank with sixteen individually voiced chords. Built for huge, lush, evolving pads: dual morphing wavetable oscillators with unison, drift, and air, a per-note X/Y **Motion** path, an envelope-controlled stereo phaser, ensemble chorus, tempo-synced delay, and a big modulated shimmer reverb across six Frutiger Aero screen pages.
 
 Inspired by Korg's M3 workstation (its X/Y MOTION pad, dual-oscillator programs, and chord-trigger pads), Reverie is an original design, not a model of the M3. Korg and M3 are trademarks of their owner; this plug-in is not made or endorsed by Korg. The Factory bank uses the chords of the M3's factory pad chord sets and of the chord sets of Pioneer DJ's TORAIZ SQUID sequencer (below); their names are Reverie's own. Pioneer DJ, TORAIZ and SQUID are trademarks of their owner, who does not make or endorse this plug-in either.
 
-Hosts list it as **hdslave Reverie** (id `com.hdslave.reverie`, version 0.6.7). Physical MPC Sample testing of this build remains open.
+Hosts list it as **hdslave Reverie** (id `com.hdslave.reverie`, version 0.6.8). Physical MPC Sample testing of this build remains open.
 
 ## hdslave plug-in license
 
@@ -513,7 +513,7 @@ Undertow Wah layers a low Choir oscillator with Hollow Pulse. A 315 ms filter en
 
 In the MPC 0.6.7 plug-in, a 24-voice chord stack with both oscillators at four-way unison, LP24 and wet effects averaged **780,740 instructions per callback**, down from 1,026,450 in 0.6.6 (23.9%). Replacing five chords on one sample reduced the peak from 1,225,537 to 935,582 (23.7%). Sending an automation event every sample reduced the peak from 1,985,064 to 1,425,876 (28.2%). These counts come from the shipped Cortex-A55 binaries in AArch64 QEMU at 48 kHz with 128-frame blocks. Hardware timing and underruns still need an MPC comparison.
 
-The development build keeps the shared wavetable address from activation. Against the published 0.6.7 binary, the 24-voice chord stack now averages 773,230 guest instructions per 128-frame callback, and the default chord falls from 198,473 to 197,228. The same-sample chord replacement peaks at 928,002. Mean and peak counts fell in all twelve measured scenes.
+The MPC 0.6.8 release keeps the shared wavetable address from activation. Against the published 0.6.7 binary, the 24-voice chord stack now averages 773,230 guest instructions per 128-frame callback, and the default chord falls from 198,473 to 197,228. The same-sample chord replacement peaks at 928,002. Mean and peak counts fell in all twelve measured scenes.
 
 The 0.6.6 Callgrind counts below use six-second AArch64 renders at 48 kHz with 128-frame blocks. The estimated core share assumes one instruction per cycle on a 1.8 GHz Cortex-A55. During sleep the engine skips voice rendering and avoids publishing the same empty voice display again. Version 0.6.6 used 2,471 instructions per silent block, compared with 2,861 in the 0.6.5 release.
 
