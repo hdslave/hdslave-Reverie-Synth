@@ -22,6 +22,8 @@
 #include <cstring>
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__GNUC__) && !defined(__clang__) && defined(__SSE2__) && !defined(__FMA__)
+#include <emmintrin.h>
 #endif
 
 namespace reverie
@@ -616,6 +618,29 @@ private:
         float volume = 0.7f, ensHz = 0.35f, decay = 5.0f, damp = 5500.0f, predelay = 20.0f;
     } sh;
 
+    struct MotionPoint { float x, y; };
+    MotionPoint motionPoints[maxChordNotes * (maxChordNotes + 1) / 2] {};
+    static_assert (sizeof (motionPoints) / sizeof (MotionPoint) <= 64, "one bit per chord position");
+    uint64_t motionPointsReady = 0;
+    float motionTickPhase = 0.0f;
+
+    const MotionPoint& sharedMotionPoint (int size, int index)
+    {
+        // Free-running Motion has one point for each position in a chord of a given size.
+        const int slot = index == 0 || sh.spreadPath == 0.0f ? 0 : size * (size - 1) / 2 + index;
+        const uint64_t bit = uint64_t (1) << slot;
+        MotionPoint& point = motionPoints[slot];
+        if ((motionPointsReady & bit) == 0)
+        {
+            if (motionPointsReady == 0)
+                motionTickPhase = (float) (motionPhase - std::floor (motionPhase));
+            const float place = slot == 0 ? 0.0f : sh.spreadPath * (float) index / (float) size;
+            motionPoint (sh.motion, motionTickPhase + place, point.x, point.y);
+            motionPointsReady |= bit;
+        }
+        return point;
+    }
+
     void replaceKey (int key, int channel)
     {
         for (auto& v : voices)
@@ -805,7 +830,8 @@ private:
         advanceClocks();
         {
             float px = 0.0f, py = 0.0f; // the path's own point, for the page
-            motionPoint (sh.motion, (float) (motionPhase - std::floor (motionPhase)), px, py);
+            const MotionPoint& point = sharedMotionPoint (1, 0);
+            px = point.x, py = point.y;
             tel->pathX.store (std::clamp (sh.mx + sh.depth * px, -1.0f, 1.0f), std::memory_order_relaxed);
             tel->pathY.store (std::clamp (sh.my + sh.depth * py, -1.0f, 1.0f), std::memory_order_relaxed);
         }
@@ -891,10 +917,12 @@ private:
             motionPhase += (double) (motionHzFor / tickRate);
         }
         if (motionPhase > 1e6) motionPhase -= std::floor (motionPhase);
+        motionPointsReady = 0;
     }
 
     void derive()
     {
+        motionPointsReady = 0; // A note may wake between ticks with a new shape or spread.
         using namespace ParamId;
         const float* p = smooth;
         for (int o = 0; o < 2; ++o)
@@ -948,6 +976,29 @@ private:
         sh.predelay = predelayMs (p[ParamId::revPredelay]);
     }
 
+#if defined(__aarch64__)
+    // The right pan angle is already in [0, pi/2], the reduced range of fast::sin.
+    static float32x4_t panPolynomial (float32x4_t x)
+    {
+        const auto& c = fast::sineCoefficients;
+        const float32x4_t x2 = vmulq_f32 (x, x);
+        const float32x4_t inner = vfmaq_n_f32 (vdupq_n_f32 (c[1]), x2, c[2]);
+        return vmulq_f32 (x, vfmaq_f32 (vdupq_n_f32 (c[0]), x2, inner));
+    }
+
+    static float32x4_t panCosine (float32x4_t angle)
+    {
+        // Use the same offset and reduction as fast::cos, including the wrap near pi.
+        const float32x4_t pi = vdupq_n_f32 (3.14159265f), halfPi = vmulq_n_f32 (pi, 0.5f);
+        angle = vaddq_f32 (angle, vdupq_n_f32 (1.5707963f));
+        const float32x4_t turns = vfmaq_n_f32 (vdupq_n_f32 (0.5f), angle, 0.15915494f);
+        float32x4_t x = vfmsq_n_f32 (angle, vcvtq_f32_s32 (vcvtq_s32_f32 (turns)), 6.2831853f);
+        x = vbslq_f32 (vcgtq_f32 (x, halfPi), vsubq_f32 (pi, x), x);
+        x = vbslq_f32 (vcltq_f32 (x, vnegq_f32 (halfPi)), vsubq_f32 (vnegq_f32 (pi), x), x);
+        return panPolynomial (x);
+    }
+#endif
+
     // A voice's controls for the coming tick (or, `starting`, the rest of this one).
     void control (Voice& v, bool starting)
     {
@@ -998,14 +1049,18 @@ private:
         float mx = sh.mx, my = sh.my;
         if (sh.depth > 0.0f)
         {
-            double t;
-            if (sh.retrig)
-                t = sh.sync ? (beatClock - v.startBeat) / sh.divBeats : (double) v.ticks * (double) sh.motionRate / (double) tickRate;
-            else
-                t = motionPhase;
-            const float place = v.size > 1 ? sh.spreadPath * (float) v.index / (float) v.size : 0.0f;
             float px, py;
-            motionPoint (sh.motion, (float) (t - std::floor (t)) + place, px, py);
+            if (!sh.retrig)
+            {
+                const MotionPoint& point = sharedMotionPoint (v.size, v.index);
+                px = point.x, py = point.y;
+            }
+            else
+            {
+                const double t = sh.sync ? (beatClock - v.startBeat) / sh.divBeats : (double) v.ticks * (double) sh.motionRate / (double) tickRate;
+                const float place = v.size > 1 ? sh.spreadPath * (float) v.index / (float) v.size : 0.0f;
+                motionPoint (sh.motion, (float) (t - std::floor (t)) + place, px, py);
+            }
             mx = std::clamp (mx + sh.depth * px, -1.0f, 1.0f);
             my = std::clamp (my + sh.depth * py, -1.0f, 1.0f);
         }
@@ -1029,14 +1084,32 @@ private:
             // the voice's own place (upper notes alternate sides), then its unison across the width
             const float home = v.isBass ? 0.0f : 0.3f * width * ((v.index & 1) ? 1.0f : -1.0f);
             for (int o = 0; o < 2; ++o)
-                for (int s = 0; s < maxUnison; ++s)
+            {
+                const int n = sh.unison[o], stream = o * maxUnison;
+#if defined(__aarch64__)
+                const float32x4_t spread = vmulq_n_f32 (vld1q_f32 (sh.at[n - 1]), width);
+                float32x4_t pan = vfmaq_n_f32 (vdupq_n_f32 (home), spread, o == 0 ? 0.8f : -0.8f);
+                pan = vminq_f32 (vmaxq_f32 (pan, vdupq_n_f32 (-1.0f)), vdupq_n_f32 (1.0f));
+                const float32x4_t angle = vmulq_n_f32 (vaddq_f32 (pan, vdupq_n_f32 (1.0f)), 0.78539816f);
+                vst1q_f32 (v.panL + stream, panCosine (angle));
+                vst1q_f32 (v.panR + stream, panPolynomial (angle));
+#else
+                for (int s = 0; s < n; ++s)
                 {
-                    const float at = sh.at[sh.unison[o] - 1][std::min (s, sh.unison[o] - 1)];
+                    const float at = sh.at[n - 1][s];
                     const float pan = std::clamp (home + width * at * (o == 0 ? 0.8f : -0.8f), -1.0f, 1.0f);
                     const float angle = (pan + 1.0f) * 0.78539816f;
-                    v.panL[o * maxUnison + s] = fast::cos (angle);
-                    v.panR[o * maxUnison + s] = fast::sin (angle);
+                    v.panL[stream + s] = fast::cos (angle);
+                    v.panR[stream + s] = fast::sin (angle);
                 }
+#endif
+                // A stolen voice can still read these lanes if unison changes during its fade.
+                for (int s = n; s < maxUnison; ++s)
+                {
+                    v.panL[stream + s] = v.panL[stream + n - 1];
+                    v.panR[stream + s] = v.panR[stream + n - 1];
+                }
+            }
         }
         for (int o = 0; o < 2; ++o)
         {
@@ -1057,6 +1130,37 @@ private:
             const float base = noteHz / rate;
             const float spread = sh.detune[o] * detuneScale;
             float top = base;
+#if defined(__aarch64__)
+            static_assert (maxUnison == 4, "one vector per oscillator");
+            if (n >= 2)
+            {
+                const float32x4_t wobble = vld1q_f32 (v.wobble + o * maxUnison);
+                const float32x4_t positions = vfmaq_n_f32 (vld1q_f32 (sh.at[n - 1]), wobble, 0.08f);
+                const float32x4_t semis = vmulq_n_f32 (positions, spread);
+                const float32x4_t ratio = fast::exp2Small (vmulq_n_f32 (semis, 1.0f / 12.0f));
+                const float32x4_t cycles = vminq_f32 (vmulq_n_f32 (ratio, base), vdupq_n_f32 (0.49f));
+                const uint32x4_t increments = vcvtq_n_u32_f32 (cycles, 32);
+                uint32_t* dst = v.inc + o * maxUnison;
+                float32x2_t pairs = vget_low_f32 (cycles);
+                if (n == maxUnison)
+                {
+                    vst1q_u32 (dst, increments);
+                    pairs = vmax_f32 (pairs, vget_high_f32 (cycles));
+                }
+                else
+                {
+                    // Inactive increments belong to the old sound if a steal overlaps a unison change.
+                    vst1_u32 (dst, vget_low_u32 (increments));
+                    if (n == 3)
+                    {
+                        vst1q_lane_u32 (dst + 2, increments, 2);
+                        pairs = vmax_f32 (pairs, vdup_lane_f32 (vget_high_f32 (cycles), 0));
+                    }
+                }
+                top = std::max (top, vget_lane_f32 (vpmax_f32 (pairs, pairs), 0));
+            }
+            else
+#endif
             for (int s = 0; s < n; ++s)
             {
                 const float at = sh.at[n - 1][s];
@@ -1156,6 +1260,22 @@ private:
     // air envelope into `air` (one noise for every voice: Engine::render).
     void renderVoice (Voice& v, float* outL, float* outR, float* air, int n)
     {
+        // The regular tick and common event fragments have fixed loop bounds.
+        switch (n)
+        {
+            case tickSize: return renderVoiceSpan<tickSize> (v, outL, outR, air, n);
+            case 1: return renderVoiceSpan<1> (v, outL, outR, air, n);
+            case 2: return renderVoiceSpan<2> (v, outL, outR, air, n);
+            case 3: return renderVoiceSpan<3> (v, outL, outR, air, n);
+            case 4: return renderVoiceSpan<4> (v, outL, outR, air, n);
+        }
+        renderVoiceSpan<0> (v, outL, outR, air, n);
+    }
+
+    template <int fixedFrames>
+    void renderVoiceSpan (Voice& v, float* outL, float* outR, float* air, int frames)
+    {
+        const int n = fixedFrames != 0 ? fixedFrames : frames;
         alignas (16) float lr[2 * tickSize] {};
         for (int o = 0; o < 2; ++o)
         {
@@ -1176,8 +1296,30 @@ private:
                 const float gl = v.panL[i] * v.oscGain[o], gr = v.panR[i] * v.oscGain[o];
                 uint32_t ph = v.phase[i];
 #if defined(__aarch64__)
+                const uint32x4_t offsets = { 0u, inc, 2u * inc, 3u * inc };
+                uint32x4_t fraction = vshlq_u32 (vaddq_u32 (vdupq_n_u32 (ph), offsets), vdupq_n_s32 ((int) fracShift));
+                const uint32x4_t stride = vdupq_n_u32 ((4u * inc) << fracShift);
+                const int vectorFrames = n & ~3;
+                for (int j = 0; j < vectorFrames; j += 4)
+                {
+                    // Gather adjacent wavetable points for four consecutive output samples.
+                    float32x4x4_t points {};
+                    points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 0); ph += inc;
+                    points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 1); ph += inc;
+                    points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 2); ph += inc;
+                    points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 3); ph += inc;
+                    const float32x4_t f = vcvtq_n_f32_u32 (fraction, 32);
+                    fraction = vaddq_u32 (fraction, stride);
+                    const float32x4_t value = vfmaq_f32 (points.val[0], vsubq_f32 (points.val[2], points.val[0]), f);
+                    const float32x4_t diff = vfmaq_f32 (points.val[1], vsubq_f32 (points.val[3], points.val[1]), f);
+                    const float32x4_t sample = vfmaq_f32 (value, vld1q_f32 (morph + j), diff);
+                    float32x4x2_t pair = vld2q_f32 (lr + 2 * j);
+                    pair.val[0] = vfmaq_n_f32 (pair.val[0], sample, gl);
+                    pair.val[1] = vfmaq_n_f32 (pair.val[1], sample, gr);
+                    vst2q_f32 (lr + 2 * j, pair);
+                }
                 const float32x2_t pan = { gl, gr };
-                for (int j = 0; j < n; ++j)
+                for (int j = vectorFrames; j < n; ++j)
                 {
                     const uint32_t idx = ph >> shift;
                     const float fr = (float) (ph << fracShift) * 2.3283064e-10f;
@@ -1186,6 +1328,22 @@ private:
                     const float32x2_t vd = vfma_n_f32 (lo, vsub_f32 (vget_high_f32 (q), lo), fr);
                     const float x = vget_lane_f32 (vd, 0) + morph[j] * vget_lane_f32 (vd, 1);
                     vst1_f32 (lr + 2 * j, vfma_n_f32 (vld1_f32 (lr + 2 * j), pan, x));
+                    ph += inc;
+                }
+#elif defined(__GNUC__) && !defined(__clang__) && defined(__SSE2__) && !defined(__FMA__)
+                // GCC on x64 mixes the stereo pair together; each multiply and add rounds separately.
+                const __m128 gain = _mm_setr_ps (gl, gr, gl, gr);
+                for (int j = 0; j < n; ++j)
+                {
+                    const __m128 points = _mm_loadu_ps (seg + 2 * (ph >> shift));
+                    const __m128 next = _mm_movehl_ps (points, points);
+                    const float fr = (float) (ph << fracShift) * 2.3283064e-10f;
+                    const __m128 vd = _mm_add_ps (points, _mm_mul_ps (_mm_sub_ps (next, points), _mm_set1_ps (fr)));
+                    const __m128 diff = _mm_shuffle_ps (vd, vd, _MM_SHUFFLE (1, 1, 1, 1));
+                    const __m128 value = _mm_shuffle_ps (vd, vd, _MM_SHUFFLE (0, 0, 0, 0));
+                    const __m128 sample = _mm_add_ps (value, _mm_mul_ps (_mm_set1_ps (morph[j]), diff));
+                    const __m128 pair = _mm_castsi128_ps (_mm_loadl_epi64 ((const __m128i*) (lr + 2 * j)));
+                    _mm_storel_epi64 ((__m128i*) (lr + 2 * j), _mm_castps_si128 (_mm_add_ps (pair, _mm_mul_ps (sample, gain))));
                     ph += inc;
                 }
 #else
@@ -1207,8 +1365,12 @@ private:
         // the filter (two in series for LP 24: the first without resonance)
         if (v.filterMode == Filter::lp24)
         {
+#if defined(__aarch64__)
+            filterLp24 (v, lr, n);
+#else
             filter (v, 0, lr, n, Filter::lp12, true);
             filter (v, 1, lr, n, Filter::lp12, false);
+#endif
         }
         else
             filter (v, 0, lr, n, v.filterMode, false);
@@ -1229,6 +1391,45 @@ private:
         }
     }
 
+#if defined(__aarch64__)
+    struct StereoSvf
+    {
+        float32x2_t s1, s2;
+
+        StereoSvf (const Svf& l, const Svf& r) : s1 { l.s1, r.s1 }, s2 { l.s2, r.s2 } {}
+
+        void step (float32x2_t x, float a1, float a2, float a3, float32x2_t& v1, float32x2_t& v2)
+        {
+            const float32x2_t v3 = vsub_f32 (x, s2);
+            v1 = vfma_n_f32 (vmul_n_f32 (s1, a1), v3, a2);
+            v2 = vfma_n_f32 (vfma_n_f32 (s2, s1, a2), v3, a3);
+            s1 = vsub_f32 (vadd_f32 (v1, v1), s1);
+            s2 = vsub_f32 (vadd_f32 (v2, v2), s2);
+        }
+
+        void store (Svf& l, Svf& r) const
+        {
+            l.s1 = vget_lane_f32 (s1, 0), r.s1 = vget_lane_f32 (s1, 1);
+            l.s2 = vget_lane_f32 (s2, 0), r.s2 = vget_lane_f32 (s2, 1);
+        }
+    };
+
+    static void filterLp24 (Voice& v, float* lr, int n)
+    {
+        const float a1 = 1.0f / (1.0f + v.g * (v.g + 1.4142136f)); // the first stage's Butterworth damping
+        const float a2 = v.g * a1, a3 = v.g * a2;
+        StereoSvf first (v.fl[0], v.fr[0]), second (v.fl[1], v.fr[1]);
+        for (int j = 0; j < n; ++j)
+        {
+            float32x2_t v1, v2;
+            first.step (vld1_f32 (lr + 2 * j), a1, a2, a3, v1, v2);
+            second.step (v2, v.a1, v.a2, v.a3, v1, v2);
+            vst1_f32 (lr + 2 * j, v2);
+        }
+        first.store (v.fl[0], v.fr[0]), second.store (v.fl[1], v.fr[1]);
+    }
+#endif
+
     // The TPT state-variable filter over a stereo buffer (pairs): mode LP 12, BP or HP; `firstOfTwo` makes LP 24's
     // first stage (Butterworth's damping, no resonance).
     void filter (Voice& v, int stage, float* lr, int n, int mode, bool firstOfTwo)
@@ -1244,23 +1445,17 @@ private:
         Svf& L = v.fl[stage];
         Svf& R = v.fr[stage];
 #if defined(__aarch64__)
-        float32x2_t s1 = { L.s1, R.s1 }, s2 = { L.s2, R.s2 };
+        StereoSvf state (L, R);
         for (int j = 0; j < n; ++j)
         {
             const float32x2_t x = vld1_f32 (lr + 2 * j);
-            const float32x2_t v3 = vsub_f32 (x, s2);
-            const float32x2_t v1 = vfma_n_f32 (vmul_n_f32 (s1, a1), v3, a2);
-            const float32x2_t v2 = vfma_n_f32 (vfma_n_f32 (s2, s1, a2), v3, a3);
-            s1 = vsub_f32 (vadd_f32 (v1, v1), s1);
-            s2 = vsub_f32 (vadd_f32 (v2, v2), s2);
-            float32x2_t y;
-            if (mode == Filter::bp) y = vmul_n_f32 (v1, k);
-            else if (mode == Filter::hp) y = vsub_f32 (vsub_f32 (x, vmul_n_f32 (v1, k)), v2);
-            else y = v2;
-            vst1_f32 (lr + 2 * j, y);
+            float32x2_t v1, v2;
+            state.step (x, a1, a2, a3, v1, v2);
+            if (mode == Filter::bp) v2 = vmul_n_f32 (v1, k);
+            else if (mode == Filter::hp) v2 = vsub_f32 (vsub_f32 (x, vmul_n_f32 (v1, k)), v2);
+            vst1_f32 (lr + 2 * j, v2);
         }
-        L.s1 = vget_lane_f32 (s1, 0), R.s1 = vget_lane_f32 (s1, 1);
-        L.s2 = vget_lane_f32 (s2, 0), R.s2 = vget_lane_f32 (s2, 1);
+        state.store (L, R);
 #else
         for (int c = 0; c < 2; ++c)
         {

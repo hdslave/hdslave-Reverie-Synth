@@ -15,6 +15,9 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace reverie
 {
@@ -22,6 +25,7 @@ constexpr int tickSize = 16;
 
 namespace fast
 {
+constexpr float sineCoefficients[] = { 0.99997f, -0.16649f, 0.0080665f };
 // sin (x) for any x (5th-order odd polynomial on the reduced range; error under 2e-4).
 inline float sin (float x)
 {
@@ -30,7 +34,8 @@ inline float sin (float x)
     if (x > pi * 0.5f) x = pi - x;
     else if (x < -pi * 0.5f) x = -pi - x;
     const float x2 = x * x;
-    return x * (0.99997f + x2 * (-0.16649f + x2 * 0.0080665f));
+    const auto& c = sineCoefficients;
+    return x * (c[0] + x2 * (c[1] + x2 * c[2]));
 }
 inline float cos (float x) { return sin (x + 1.5707963f); }
 // 2^x for any x a pitch needs (an error under 1e-6, 0.002 cent): the fraction by a polynomial, the rest in the
@@ -48,7 +53,23 @@ inline float exp2 (float x)
     return out;
 }
 // 2^x for |x| up to about 0.5 (detune, drift: an error under 0.1 cent).
-inline float exp2Small (float x) { return 1.0f + x * (0.6931472f + x * (0.2402265f + x * (0.0555041f + x * 0.0096181f))); }
+constexpr float exp2SmallCoefficients[] = { 0.6931472f, 0.2402265f, 0.0555041f, 0.0096181f };
+inline float exp2Small (float x)
+{
+    const auto& c = exp2SmallCoefficients;
+    return 1.0f + x * (c[0] + x * (c[1] + x * (c[2] + x * c[3])));
+}
+
+#if defined(__aarch64__)
+inline float32x4_t exp2Small (float32x4_t x)
+{
+    const auto& c = exp2SmallCoefficients;
+    const float32x4_t cubic = vfmaq_n_f32 (vdupq_n_f32 (c[2]), x, c[3]);
+    const float32x4_t quadratic = vfmaq_f32 (vdupq_n_f32 (c[1]), x, cubic);
+    const float32x4_t linear = vfmaq_f32 (vdupq_n_f32 (c[0]), x, quadratic);
+    return vfmaq_f32 (vdupq_n_f32 (1.0f), x, linear);
+}
+#endif
 // tan (x) for 0 <= x < 1.5 (a Pade approximant; the filters' prewarping).
 inline float tan (float x)
 {
@@ -97,6 +118,18 @@ struct DelayLine
         const uint32_t from = back >= 1.0f ? (uint32_t) back - 1u : 0u;
         for (uint32_t d = std::max (from, written); d <= from + 3u; ++d)
             buffer[(at + pushed - 1u - d) & mask] = 0.0f;
+    }
+    // A fixed tap's successive read windows cover one run of stale slots, possibly across the wrap.
+    void silenceStaleFixed (uint32_t back, uint32_t firstPush, uint32_t n)
+    {
+        const uint32_t from = back > 0 ? back - 1u : 0u;
+        const uint32_t written = fill + firstPush;
+        if (n == 0 || written >= from + 4u) return;
+        const uint32_t count = std::min (n + 3u, from + 4u - written);
+        const uint32_t begin = (at + firstPush - 4u - from) & mask;
+        const uint32_t first = std::min (count, mask + 1u - begin);
+        std::fill_n (buffer.data() + begin, first, 0.0f);
+        if (first < count) std::fill_n (buffer.data(), count - first, 0.0f);
     }
     void push (float x) { buffer[at] = x; at = (at + 1) & mask; }
     // `d` samples before the newest (0 = the newest).
@@ -346,7 +379,11 @@ public:
         clean = false;
         if (! filled)
         {
-            if (wet > 0.0f) // both lines tapped at the time, before each push
+            if (wet > 0.0f && step == 0.0f)
+            {
+                for (auto& d : line) d.silenceStaleFixed ((uint32_t) time, 0u, (uint32_t) n);
+            }
+            else if (wet > 0.0f) // both lines tapped at the time, before each push
             {
                 float d = time;
                 for (int i = 0; i < n; ++i) line[0].silenceStale (d, (uint32_t) i), line[1].silenceStale (d, (uint32_t) i), d += step;
@@ -509,17 +546,20 @@ private:
     // since the clear, set to silence.
     void silenceStale (int n)
     {
-        float m[lines];
-        std::memcpy (m, mod, sizeof (m));
-        for (int i = 0; i < n; ++i)
+        for (int c = 0; c < 2; ++c)
         {
-            const uint32_t before = (uint32_t) i, after = (uint32_t) i + 1;
-            for (int c = 0; c < 2; ++c)
+            if (predelay >= 1.0f) pre[c].silenceStaleFixed ((uint32_t) predelay, 1u, (uint32_t) n);
+            for (int k = 0; k < diffusers; ++k)
+                diff[c][k].silenceStaleFixed (diffLength[c][k] - 1u, 0u, (uint32_t) n);
+        }
+        for (int j = 0; j < lines; ++j)
+        {
+            float m = mod[j];
+            for (int i = 0; i < n; ++i)
             {
-                if (predelay >= 1.0f) pre[c].silenceStale (predelay, after);
-                for (int k = 0; k < diffusers; ++k) diff[c][k].silenceStale ((float) (diffLength[c][k] - 1), before);
+                fdn[j].silenceStale (m, (uint32_t) i);
+                m += modStep[j];
             }
-            for (int j = 0; j < lines; ++j) fdn[j].silenceStale (m[j], before), m[j] += modStep[j];
         }
         filled = true;
         for (auto& d : fdn) d.wrote ((uint32_t) n), filled &= d.full();

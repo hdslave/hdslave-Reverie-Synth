@@ -192,6 +192,65 @@ std::vector<Scenario> scenarios()
         for (int c = 0; c < 12; ++c) e.push_back (On (24064 + 12000 * (uint64_t) c + (c & 1) * 8, 36 + c % 8)), e.push_back (Off (30000 + 12000 * (uint64_t) c, 36 + c % 8));
         list.push_back ({ "steals", "", e });
     }
+    // Full polyphony at the MPC's 128-frame period, both sustained and stealing voices.
+    for (const std::string mode : { "pad", "layered", "worst", "storm", "burst", "automation" })
+    {
+        std::vector<Event> events;
+        if (mode == "worst" || mode == "storm" || mode == "burst" || mode == "automation")
+            events = { P (0, voicing, Voicing::open), P (0, osc1Unison, 4), P (0, osc2Unison, 4), P (0, filterType, Filter::lp24),
+                       P (0, resonance, 0.5), P (0, air, 0.4), P (0, ensMix, 1.0), P (0, dlyMix, 0.5), P (0, dlyFeedback, 0.7),
+                       P (0, revMix, 0.8), P (0, shimmer, 0.8), P (0, revDecay, 1.0), P (0, strum, 0.0),
+                       P (0, xDest1, Dest::waves), P (0, xDest2, Dest::detune), P (0, yDest1, Dest::cutoff), P (0, yDest2, Dest::width) };
+        if (mode == "pad")
+            events.push_back (On (0, 36));
+        else
+            for (int k : { 44, 45, 46, 47, 48 }) events.push_back (On (0, k));
+        if (mode == "storm")
+            for (int i = 0; i < 40; ++i)
+            {
+                events.push_back (Off (3200 + i * 192 + (i & 15), 44 + i % 8));
+                events.push_back (On (3200 + i * 192 + (i & 15), 44 + (i + 5) % 8));
+            }
+        if (mode == "burst")
+        {
+            for (int k : { 44, 45, 46, 47, 48 }) events.push_back (Off (8192, k));
+            for (int k : { 36, 37, 49, 50, 51 }) events.push_back (On (8192, k));
+        }
+        if (mode == "automation")
+        {
+            events.insert (events.end(), { P (4097, osc1Level, 0.0), P (5183, osc2Unison, 1), P (6144, filterType, Filter::bp),
+                                           P (8003, osc1Level, 0.9), P (8867, filterType, Filter::hp), P (11009, filterType, Filter::lp24),
+                                           P (14119, width, 0.1), P (16001, cutoff, 0.3), P (19000, resonance, 0.1) });
+        }
+        if (mode == "worst")
+        {
+            // Keep the same sound while forcing event boundaries inside each control tick.
+            for (int spacing : { 1, 2, 3, 4, 7, 15 })
+            {
+                auto split = events;
+                for (uint64_t frame = 3008; frame < 6656; frame += spacing)
+                    split.push_back (P (frame, resonance, 0.5));
+                list.push_back ({ "poly-split-" + std::to_string (spacing) + "f", "", split, 48000.0, 0.15, 128 });
+            }
+        }
+        list.push_back ({ "poly-" + mode, "", events, 48000.0, 0.5, 128 });
+    }
+    // Change the number of streams while stolen voices are fading, at every offset within a tick.
+    // Short host buffers exercise the event-fragment render path.
+    std::vector<Event> transitions { P (0, voicing, Voicing::open), P (0, strum, 0.0), P (0, ampRelease, 0.9),
+                                     P (0, width, 1.0), P (0, osc1Unison, 4), P (0, osc2Unison, 4) };
+    for (int key : { 44, 45, 46, 47, 48 }) transitions.push_back (On (0, key));
+    for (int i = 0; i < 16; ++i)
+    {
+        const uint64_t frame = 2048 + i * 129;
+        transitions.push_back (P (frame, osc1Unison, 1 + i % 4));
+        transitions.push_back (P (frame, osc2Unison, 4 - i % 4));
+        transitions.push_back (P (frame, width, (i & 1) ? 1.0 : 0.0));
+        transitions.push_back (On (frame, 44 + i % 8));
+        transitions.push_back (On (frame + 1, 44 + (i + 1) % 8));
+    }
+    for (uint32_t block : { 1u, 2u, 3u, 7u, 64u })
+        list.push_back ({ "poly-unison-" + std::to_string (block), "", transitions, 44100.0, 0.14, block });
     // the same scene in other blocks must hash as in blocks of 128 (fingerprint.txt has one line for all four)
     const std::vector<Event> scene = { P (0, motionShape, Motion::star), P (0, strum, 0.4), On (100, 36), On (7777, 44, 0.6), P (9000, cutoff, 0.4),
                                        Off (30000, 36), On (30001, 37), P (31000, glide, 0.4), On (40000, 38), Off (50000, 44), Off (60000, 37), Off (61000, 38) };
@@ -228,13 +287,25 @@ int main (int argc, char** argv)
             std::fclose (f);
         }
     int failures = 0;
+    int selected = 0;
     std::string blocks128;
+    std::string unisonHash;
     const char* only = std::getenv ("FINGERPRINT_ONLY"); // a part of the names to render (debugging)
     for (const auto& s : scenarios())
     {
         if (only != nullptr && s.name.find (only) == std::string::npos) continue;
+        ++selected;
         char hash[32];
         std::snprintf (hash, sizeof (hash), "%016llx", (unsigned long long) render (s));
+        if (s.name.rfind ("poly-unison-", 0) == 0)
+        {
+            if (unisonHash.empty()) unisonHash = hash;
+            else if (unisonHash != hash)
+            {
+                std::fprintf (stderr, "FAIL %s hashes %s, other unison block sizes %s\n", s.name.c_str(), hash, unisonHash.c_str());
+                ++failures;
+            }
+        }
         if (s.name.rfind ("blocks-", 0) == 0)
         {
             if (s.name == "blocks-128") blocks128 = hash;
@@ -249,6 +320,11 @@ int main (int argc, char** argv)
         }
     }
     entry->deinit();
+    if (! selected)
+    {
+        std::fprintf (stderr, "No fingerprint scenes matched %s\n", only ? only : "(all)");
+        return 1;
+    }
     if (failures) std::fprintf (stderr, "%d fingerprint failures\n", failures);
     return failures == 0 ? 0 : 1;
 }
