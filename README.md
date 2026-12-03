@@ -513,6 +513,8 @@ Undertow Wah layers a low Choir oscillator with Hollow Pulse. A 315 ms filter en
 
 In the MPC 0.6.7 plug-in, a 24-voice chord stack with both oscillators at four-way unison, LP24 and wet effects averaged **780,740 instructions per callback**, down from 1,026,450 in 0.6.6 (23.9%). Replacing five chords on one sample reduced the peak from 1,225,537 to 935,582 (23.7%). Sending an automation event every sample reduced the peak from 1,985,064 to 1,425,876 (28.2%). These counts come from the shipped Cortex-A55 binaries in AArch64 QEMU at 48 kHz with 128-frame blocks. Hardware timing and underruns still need an MPC comparison.
 
+The development build keeps the shared wavetable address from activation. Against the published 0.6.7 binary, the 24-voice chord stack now averages 773,230 guest instructions per 128-frame callback, and the default chord falls from 198,473 to 197,228. The same-sample chord replacement peaks at 928,002. Mean and peak counts fell in all twelve measured scenes.
+
 The 0.6.6 Callgrind counts below use six-second AArch64 renders at 48 kHz with 128-frame blocks. The estimated core share assumes one instruction per cycle on a 1.8 GHz Cortex-A55. During sleep the engine skips voice rendering and avoids publishing the same empty voice display again. Version 0.6.6 used 2,471 instructions per silent block, compared with 2,861 in the 0.6.5 release.
 
 | Scene | Instructions | Estimated share of one core |

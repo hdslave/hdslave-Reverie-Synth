@@ -43,6 +43,8 @@ Desktop 0.3.10 shares free-running Motion calculations between voices at the sam
 
 With 24 sustained voices, four-way unison on both oscillators, LP24 and wet effects, the median time for 128 frames fell from 64.3 to 46.6 µs on Apple Silicon, 87.8 to 68.3 µs for the Intel Mac build under Rosetta, and 104.7 to 95.2 µs for Windows x64 under CrossOver. Each result compares four 1,500-block engine runs with 0.3.9. On a single default chord the Intel build measured 1.9% slower in this run and even in an earlier comparison. DAW load and physical Windows and Intel Mac timing remain unmeasured.
 
+The development build keeps the shared wavetable address from activation. The Intel Mac and Windows renderers also interpolate four consecutive oscillator samples together using SSE2. Against the published 0.3.10 CLAP, the sustained 24-voice chord measured 39.64 to 38.48 µs on Apple Silicon, 61.53 to 51.23 µs under Rosetta, and 87.89 to 72.81 µs under CrossOver. The default single chord under Rosetta measured 17.37 to 16.21 µs. Each run averaged the time spent in 1,500 callbacks at 48 kHz and 128 frames. The figures give the median of eight runs per build.
+
 ## Build CLAP on macOS
 
 Requires Xcode Command Line Tools and CMake 3.20+ (Ninja optional):

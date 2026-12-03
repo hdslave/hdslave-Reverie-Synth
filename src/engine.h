@@ -182,7 +182,7 @@ public:
         rate = (float) sampleRate;
         tickRate = rate / (float) tickSize;
         smoothCoef = 1.0f - std::exp (-1.0f / (0.02f * tickRate)); // about 20 ms
-        (void) WaveBank::get();
+        waveBank = &WaveBank::get(); // resolve the shared table before the audio thread reads it
         phaser.prepare (rate);
         ensemble.prepare (rate);
         delay.prepare (rate);
@@ -566,6 +566,7 @@ private:
     };
 
     Telemetry* tel;
+    const WaveBank* waveBank = nullptr;
     Voice voices[maxVoices];
     Phaser phaser;
     Ensemble ensemble;
@@ -1194,7 +1195,7 @@ private:
             }
             // one band limit for the unison: the highest of them
             const int level = WaveBank::levelFor (top);
-            v.seg[o] = WaveBank::get().segment (sh.wave[o], frame, level);
+            v.seg[o] = waveBank->segment (sh.wave[o], frame, level);
             v.shift[o] = WaveBank::shiftAt (level);
             v.oscGain[o] = oscGain[o] * sh.unisonGain[o];
         }

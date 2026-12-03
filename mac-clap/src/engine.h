@@ -22,7 +22,7 @@
 #include <cstring>
 #if defined(__aarch64__)
 #include <arm_neon.h>
-#elif defined(__GNUC__) && !defined(__clang__) && defined(__SSE2__) && !defined(__FMA__)
+#elif defined(__SSE2__) && !defined(__FMA__)
 #include <emmintrin.h>
 #endif
 
@@ -184,7 +184,7 @@ public:
         rate = (float) sampleRate;
         tickRate = rate / (float) tickSize;
         smoothCoef = 1.0f - std::exp (-1.0f / (0.02f * tickRate)); // about 20 ms
-        (void) WaveBank::get();
+        waveBank = &WaveBank::get(); // resolve the shared table before the audio thread reads it
         phaser.prepare (rate);
         ensemble.prepare (rate);
         delay.prepare (rate);
@@ -552,6 +552,7 @@ private:
     };
 
     Telemetry* tel;
+    const WaveBank* waveBank = nullptr;
     Voice voices[maxVoices];
     Phaser phaser;
     Ensemble ensemble;
@@ -1171,7 +1172,7 @@ private:
             }
             // one band limit for the unison: the highest of them
             const int level = WaveBank::levelFor (top);
-            v.seg[o] = WaveBank::get().segment (sh.wave[o], frame, level);
+            v.seg[o] = waveBank->segment (sh.wave[o], frame, level);
             v.shift[o] = WaveBank::shiftAt (level);
             v.oscGain[o] = oscGain[o] * sh.unisonGain[o];
         }
@@ -1330,10 +1331,40 @@ private:
                     vst1_f32 (lr + 2 * j, vfma_n_f32 (vld1_f32 (lr + 2 * j), pan, x));
                     ph += inc;
                 }
-#elif defined(__GNUC__) && !defined(__clang__) && defined(__SSE2__) && !defined(__FMA__)
+#else
+#if defined(__SSE2__) && !defined(__FMA__)
+                const __m128 gl4 = _mm_set1_ps (gl), gr4 = _mm_set1_ps (gr);
+                const __m128i offsets = _mm_setr_epi32 (0, inc, 2u * inc, 3u * inc);
+                const __m128i fracShiftCount = _mm_cvtsi32_si128 (fracShift);
+                __m128i fraction = _mm_sll_epi32 (_mm_add_epi32 (_mm_set1_epi32 (ph), offsets), fracShiftCount);
+                const __m128i stride = _mm_set1_epi32 ((4u * inc) << fracShift);
+                const int first = n & ~3;
+                for (int j = 0; j < first; j += 4)
+                {
+                    __m128 a = _mm_loadu_ps (seg + 2 * (ph >> shift)); ph += inc;
+                    __m128 b = _mm_loadu_ps (seg + 2 * (ph >> shift)); ph += inc;
+                    __m128 c = _mm_loadu_ps (seg + 2 * (ph >> shift)); ph += inc;
+                    __m128 d = _mm_loadu_ps (seg + 2 * (ph >> shift)); ph += inc;
+                    _MM_TRANSPOSE4_PS (a, b, c, d);
+                    // The phase shift clears at least one bit. Scale the halved fraction by 2^-31
+                    // to reproduce the unsigned conversion using SSE2's signed conversion instruction.
+                    const __m128 f = _mm_mul_ps (_mm_cvtepi32_ps (_mm_srli_epi32 (fraction, 1)), _mm_set1_ps (0x1p-31f));
+                    fraction = _mm_add_epi32 (fraction, stride);
+                    const __m128 value = _mm_add_ps (a, _mm_mul_ps (_mm_sub_ps (c, a), f));
+                    const __m128 diff = _mm_add_ps (b, _mm_mul_ps (_mm_sub_ps (d, b), f));
+                    const __m128 sample = _mm_add_ps (value, _mm_mul_ps (_mm_loadu_ps (morph + j), diff));
+                    const __m128 left = _mm_mul_ps (sample, gl4), right = _mm_mul_ps (sample, gr4);
+                    float* destination = lr + 2 * j;
+                    _mm_storeu_ps (destination, _mm_add_ps (_mm_loadu_ps (destination), _mm_unpacklo_ps (left, right)));
+                    _mm_storeu_ps (destination + 4, _mm_add_ps (_mm_loadu_ps (destination + 4), _mm_unpackhi_ps (left, right)));
+                }
+#else
+                constexpr int first = 0;
+#endif
+#if defined(__GNUC__) && !defined(__clang__) && defined(__SSE2__) && !defined(__FMA__)
                 // GCC on x64 mixes the stereo pair together; each multiply and add rounds separately.
                 const __m128 gain = _mm_setr_ps (gl, gr, gl, gr);
-                for (int j = 0; j < n; ++j)
+                for (int j = first; j < n; ++j)
                 {
                     const __m128 points = _mm_loadu_ps (seg + 2 * (ph >> shift));
                     const __m128 next = _mm_movehl_ps (points, points);
@@ -1347,7 +1378,7 @@ private:
                     ph += inc;
                 }
 #else
-                for (int j = 0; j < n; ++j)
+                for (int j = first; j < n; ++j)
                 {
                     const uint32_t idx = ph >> shift;
                     const float fr = (float) (ph << fracShift) * 2.3283064e-10f;
@@ -1358,6 +1389,7 @@ private:
                     lr[2 * j + 1] += x * gr;
                     ph += inc;
                 }
+#endif
 #endif
                 v.phase[i] = ph;
             }
