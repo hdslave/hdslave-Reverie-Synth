@@ -14,7 +14,8 @@ repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
-mkdir -p "$stage/docs/licenses"
+mkdir -p "$stage/docs/licenses" "$stage/docs/docs"
+cp "$repo/docs/sp16-software-map.md" "$repo/docs/reverie-pages.gif" "$stage/docs/docs/"
 
 cp "$2" "$stage/Reverie.clap"
 cp "$repo/README.md" "$stage/docs/"
