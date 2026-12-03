@@ -104,6 +104,24 @@ A separate stress test held the 4+4 patch and sent an unchanged resonance value 
 
 The final ARM binary matched all 74 audio hashes generated from sp16.20, ten captured screens and 240 animated panel frames across the six sections. The frame comparison checked pixels and v2 dirty rectangles while voices were playing, retriggering and changing unison. The standalone ARM host probe confirmed the new version, the existing plug-in ID and the same ports. The AArch64 host suite, its 52 reference hashes, and ASan/UBSan checks also passed. Physical-unit timing remains unmeasured.
 
+### Further reductions against sp16.22
+
+The current source was compared with the published sp16.22 ARM binary in the same 44.1 kHz, 64-frame Cortex-A9 fixture. Both the mean and maximum instruction counts fell in all twelve workloads. The measurements cover Reverie’s process call. The unit’s real audio deadline also depends on the sampler and other tracks.
+
+| Scene | sp16.22 mean | Current mean | sp16.22 max | Current max |
+|---|---:|---:|---:|---:|
+| One default pad | 124,162 | 114,066 | 124,365 | 114,252 |
+| Five layered default pads | 370,998 | 344,095 | 371,641 | 344,696 |
+| Sustained 24 voices with 4+4 unison, LP24 and wet effects | 474,234 | 442,429 | 478,913 | 447,144 |
+| Repeated mid-tick steals | 482,145 | 452,145 | 550,531 | 528,010 |
+| Five chords replaced on one sample | 478,009 | 450,236 | 653,595 | 620,535 |
+| Oscillator, filter and width automation | 522,727 | 495,382 | 609,761 | 582,950 |
+| One parameter event per sample | 981,885 | 915,504 | 996,933 | 929,872 |
+
+The ARMv7 renderer loads four successive wavetable positions in pairs. Event fragments reuse each stream’s stereo gain until the next voice control update. Voices at the same position on a free-running Motion path reuse the four modulation route sums. Reverb advances its feedback lines and diffusers with one cursor, and processes four feedback lanes together when the audio thread uses round-to-nearest and flushes subnormal values. The scalar path handles the other floating-point modes.
+
+The ARM comparison covers all 74 reference audio hashes, ten panel captures and 240 animated frames with dirty rectangles. Run `make test-sp16-reverb` in the unit toolchain image to check the first reflections of a very quiet impulse with gradual underflow and with subnormal flushing. The reference release and candidate SHA-256 values are `5c2cb7b00a5a6d961e0a667e9ca14d64f70f0cc191457817d1bf3637da99a39a` and `94b0cf855e761ca899fcfb5ef996087c6be39d9bac78df91e445c9d8a0e74663`.
+
 ### Reproduce the comparison
 
 Run these commands inside the unit toolchain image after generating the artwork as described in the [build instructions](../README.md#build-and-check-the-sp-16-clap). `tests/fingerprint-sp16.txt` was generated from the exact bundled binary, SHA-256 `18bf21a66f12e5f8d268a213ff180598735171fd0b467ec486bb4a2f41d40893`. The sp16.21 binary measured above has SHA-256 `94b90b2ee797bb89007ffa8755a27a87705ba7d69ff31a6f3a7b749bf0c76c8c`.

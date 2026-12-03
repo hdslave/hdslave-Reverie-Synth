@@ -182,7 +182,12 @@ public:
         rate = (float) sampleRate;
         tickRate = rate / (float) tickSize;
         smoothCoef = 1.0f - std::exp (-1.0f / (0.02f * tickRate)); // about 20 ms
+#if defined(REVERIE_SP16) && defined(__arm__)
+        // Avoid the ARMv7 singleton guard and its memory barrier on every oscillator control tick.
+        waveBank = &WaveBank::get();
+#else
         (void) WaveBank::get();
+#endif
 #ifdef REVERIE_SP16
         phaser.prepare (rate);
 #endif
@@ -524,6 +529,11 @@ private:
         const float* seg[2] {}; // each oscillator's segment (waves.h): its unison share it
         uint32_t shift[2] {};
         float wobble[maxStreams] {}, panL[maxStreams] {}, panR[maxStreams] {}, oscGain[2] {};
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        // Consecutive short event spans share the stereo stream gains until control() runs again.
+        float shortPan[2 * maxStreams] {};
+        unsigned shortPanReady = 0;
+#endif
         float panAt = -9.0f;
         int panUnison[2] {};
         float morphNow[2] {}, morphStep[2] {};
@@ -655,8 +665,29 @@ private:
         float volume = 0.7f, ensHz = 0.35f, decay = 5.0f, damp = 5500.0f, predelay = 20.0f;
     } sh;
 
+    struct MotionRoutes
+    {
+        float x, y;
+        float amount[Dest::count];
+    };
+
+    void routeMotion (MotionRoutes& routes, float px, float py) const
+    {
+        routes.x = sh.mx;
+        routes.y = sh.my;
+        if (sh.depth > 0.0f)
+        {
+            routes.x = std::clamp (sh.mx + sh.depth * px, -1.0f, 1.0f);
+            routes.y = std::clamp (sh.my + sh.depth * py, -1.0f, 1.0f);
+        }
+        std::fill_n (routes.amount, Dest::count, 0.0f);
+        for (int i = 0; i < 4; ++i)
+            routes.amount[sh.dest[i]] += sh.amt[i] * (i < 2 ? routes.x : routes.y);
+    }
+
 #if defined(REVERIE_SP16) && defined(__arm__)
-    struct MotionPoint { float x, y; };
+    const WaveBank* waveBank = nullptr;
+    struct MotionPoint { float x, y; MotionRoutes routes; };
     MotionPoint motionPoints[maxChordNotes * (maxChordNotes + 1) / 2] {};
     static_assert (sizeof (motionPoints) / sizeof (MotionPoint) <= 64, "one bit per chord position");
     uint64_t motionPointsReady = 0;
@@ -674,6 +705,7 @@ private:
                 motionTickPhase = (float) (motionPhase - std::floor (motionPhase));
             const float place = slot == 0 ? 0.0f : sh.spreadPath * (float) index / (float) size;
             motionPoint (sh.motion, motionTickPhase + place, point.x, point.y);
+            routeMotion (point.routes, point.x, point.y);
             motionPointsReady |= bit;
         }
         return point;
@@ -1039,9 +1071,32 @@ private:
     }
 #endif
 
+    const MotionRoutes& voiceMotion (const Voice& v, MotionRoutes& local)
+    {
+#if defined(REVERIE_SP16) && defined(__arm__)
+        // Free-running voices at the same chord position share all four route sums.
+        if (sh.depth == 0.0f) return sharedMotionPoint (1, 0).routes;
+        if (!sh.retrig) return sharedMotionPoint (v.size, v.index).routes;
+#endif
+        float px = 0.0f, py = 0.0f;
+        if (sh.depth > 0.0f)
+        {
+            const double t = sh.retrig
+                ? (sh.sync ? (beatClock - v.startBeat) / sh.divBeats : (double) v.ticks * (double) sh.motionRate / (double) tickRate)
+                : motionPhase;
+            const float place = v.size > 1 ? sh.spreadPath * (float) v.index / (float) v.size : 0.0f;
+            motionPoint (sh.motion, (float) (t - std::floor (t)) + place, px, py);
+        }
+        routeMotion (local, px, py);
+        return local;
+    }
+
     // A voice's controls for the coming tick (or, `starting`, the rest of this one).
     void control (Voice& v, bool starting)
     {
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        v.shortPanReady = 0;
+#endif
         const int left = starting ? tickSize - tickPos : tickSize; // samples until the next tick
         const float amp = v.amp.step (sh.amp);
         const float flt = v.flt.step (sh.flt);
@@ -1087,34 +1142,12 @@ private:
         // Drift: each oscillator's own slow wander (an Ornstein-Uhlenbeck walk, about half a hertz)
         for (int o = 0; o < 2; ++o) v.drift[o] += 0.0775f * rng.bipolar() - 0.001f * v.drift[o];
 
-        // Motion
-        float mx = sh.mx, my = sh.my;
-        if (sh.depth > 0.0f)
-        {
-            float px, py;
-#if defined(REVERIE_SP16) && defined(__arm__)
-            if (!sh.retrig)
-            {
-                const MotionPoint& point = sharedMotionPoint (v.size, v.index);
-                px = point.x, py = point.y;
-            }
-            else
-#endif
-            {
-                const double t = sh.retrig
-                    ? (sh.sync ? (beatClock - v.startBeat) / sh.divBeats : (double) v.ticks * (double) sh.motionRate / (double) tickRate)
-                    : motionPhase;
-                const float place = v.size > 1 ? sh.spreadPath * (float) v.index / (float) v.size : 0.0f;
-                motionPoint (sh.motion, (float) (t - std::floor (t)) + place, px, py);
-            }
-            mx = std::clamp (mx + sh.depth * px, -1.0f, 1.0f);
-            my = std::clamp (my + sh.depth * py, -1.0f, 1.0f);
-        }
+        MotionRoutes localRoutes;
+        const MotionRoutes& routes = voiceMotion (v, localRoutes);
         const int slot = (int) (&v - voices);
-        tel->x[slot].store (mx, std::memory_order_relaxed);
-        tel->y[slot].store (my, std::memory_order_relaxed);
-        float mod[Dest::count] {};
-        for (int i = 0; i < 4; ++i) mod[sh.dest[i]] += sh.amt[i] * (i < 2 ? mx : my);
+        tel->x[slot].store (routes.x, std::memory_order_relaxed);
+        tel->y[slot].store (routes.y, std::memory_order_relaxed);
+        const float* mod = routes.amount;
         const float lfoDepth = std::clamp (1.0f + mod[Dest::lfoDepth], 0.0f, 2.0f);
         lfo *= lfoDepth;
 
@@ -1217,7 +1250,12 @@ private:
             }
             // one band limit for the unison: the highest of them
             const int level = WaveBank::levelFor (top);
-            v.seg[o] = WaveBank::get().segment (sh.wave[o], frame, level);
+#if defined(REVERIE_SP16) && defined(__arm__)
+            const WaveBank& bank = *waveBank;
+#else
+            const WaveBank& bank = WaveBank::get();
+#endif
+            v.seg[o] = bank.segment (sh.wave[o], frame, level);
             v.shift[o] = WaveBank::shiftAt (level);
             v.oscGain[o] = oscGain[o] * sh.unisonGain[o];
         }
@@ -1317,15 +1355,24 @@ private:
     {
         const float* seg = v.seg[o];
         const uint32_t shift = v.shift[o], fracShift = 32u - shift;
+        if ((v.shortPanReady & (1u << o)) == 0)
+        {
+            const int first = o * maxUnison;
+            for (int i = first; i < first + maxUnison; ++i)
+            {
+                v.shortPan[2 * i] = v.panL[i] * v.oscGain[o];
+                v.shortPan[2 * i + 1] = v.panR[i] * v.oscGain[o];
+            }
+            v.shortPanReady |= 1u << o;
+        }
         int s = 0;
         // Two streams can share the morph and mix loads. Add them in the original order.
         for (; s + 1 < u; s += 2)
         {
             const int i = o * maxUnison + s;
             const uint32_t incA = v.inc[i], incB = v.inc[i + 1];
-            const float gain = v.oscGain[o];
-            const float32x2_t panA = { v.panL[i] * gain, v.panR[i] * gain };
-            const float32x2_t panB = { v.panL[i + 1] * gain, v.panR[i + 1] * gain };
+            const float32x2_t panA = vld1_f32 (v.shortPan + 2 * i);
+            const float32x2_t panB = vld1_f32 (v.shortPan + 2 * (i + 1));
             uint32_t phaseA = v.phase[i], phaseB = v.phase[i + 1];
             for (int j = 0; j < n; ++j)
             {
@@ -1343,8 +1390,7 @@ private:
         {
             const int i = o * maxUnison + s;
             uint32_t ph = v.phase[i];
-            const float gain = v.oscGain[o];
-            const float32x2_t pan = { v.panL[i] * gain, v.panR[i] * gain };
+            const float32x2_t pan = vld1_f32 (v.shortPan + 2 * i);
             for (int j = 0; j < n; ++j)
             {
                 const float32x2_t x = oscillatorSample (seg, ph, shift, fracShift, vld1_dup_f32 (morph + j));
@@ -1411,12 +1457,16 @@ private:
                 const int vectorFrames = n & ~3;
                 for (int j = 0; j < vectorFrames; j += 4)
                 {
-                    // Gather adjacent wavetable points for four consecutive output samples.
-                    float32x4x4_t points {};
-                    points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 0); ph += inc;
-                    points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 1); ph += inc;
-                    points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 2); ph += inc;
-                    points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 3); ph += inc;
+                    // Gather four samples in two pairs. The first tap fills both lanes of each pair,
+                    // so the second lane can be replaced without first clearing a four-vector tuple.
+                    float32x2x4_t first = vld4_dup_f32 (seg + 2 * (ph >> shift)); ph += inc;
+                    first = vld4_lane_f32 (seg + 2 * (ph >> shift), first, 1); ph += inc;
+                    float32x2x4_t second = vld4_dup_f32 (seg + 2 * (ph >> shift)); ph += inc;
+                    second = vld4_lane_f32 (seg + 2 * (ph >> shift), second, 1); ph += inc;
+                    const float32x4x4_t points {
+                        vcombine_f32 (first.val[0], second.val[0]), vcombine_f32 (first.val[1], second.val[1]),
+                        vcombine_f32 (first.val[2], second.val[2]), vcombine_f32 (first.val[3], second.val[3])
+                    };
                     const float32x4_t f = vcvtq_n_f32_u32 (fraction, 32);
                     fraction = vaddq_u32 (fraction, stride);
                     const float32x4_t value = vmlaq_f32 (points.val[0], vsubq_f32 (points.val[2], points.val[0]), f);

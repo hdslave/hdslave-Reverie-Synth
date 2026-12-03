@@ -484,6 +484,7 @@ public:
     void clearLines()
     {
         filled = shiftFilled = false;
+        writePosition = 0;
         for (auto& d : fdn) d.clear();
         for (int c = 0; c < 2; ++c)
         {
@@ -608,15 +609,33 @@ private:
                 for (int i = 0; i < lines; ++i) mod[i] += modStep[i];
             return;
         }
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        // ARMv7 NEON rounds to nearest and flushes subnormals. Use it only when
+        // the host has selected matching scalar behavior on this audio thread.
+        uint32_t fpscr;
+        asm volatile ("vmrs %0, fpscr" : "=r" (fpscr));
+        if ((fpscr & (7u << 22)) == (1u << 24))
+            return runWet<true> (l, r, n);
+#endif
+        runWet<false> (l, r, n);
+    }
+
+    template <bool vectorFeedback>
+    void runWet (float* l, float* r, int n)
+    {
         // Local copies: the compiler keeps them in registers (the buffers cannot be seen to move).
         float* line[lines];
-        uint32_t lineMask[lines], lineAt[lines];
-        for (int j = 0; j < lines; ++j) line[j] = fdn[j].buffer.data(), lineMask[j] = fdn[j].mask, lineAt[j] = fdn[j].at;
+        uint32_t lineMask[lines];
+        uint32_t at = writePosition;
+        for (int j = 0; j < lines; ++j) line[j] = fdn[j].buffer.data(), lineMask[j] = fdn[j].mask;
         float* dbuf[2][diffusers];
-        uint32_t dmask[2][diffusers], dat[2][diffusers];
+        uint32_t dmask[2][diffusers];
         for (int c = 0; c < 2; ++c)
             for (int k = 0; k < diffusers; ++k)
-                dbuf[c][k] = diff[c][k].buffer.data(), dmask[c][k] = diff[c][k].mask, dat[c][k] = diff[c][k].at;
+                dbuf[c][k] = diff[c][k].buffer.data(), dmask[c][k] = diff[c][k].mask;
+        const bool tapPre = predelay >= 1.0f;
+        const uint32_t preOffset = (uint32_t) predelay;
+        const float preFraction = predelay - (float) preOffset;
         float m[lines];
         for (int j = 0; j < lines; ++j) m[j] = mod[j];
         for (int i = 0; i < n; ++i)
@@ -627,48 +646,102 @@ private:
             {
                 hp[c] += (in[c] - hp[c]) * highCoef;
                 pre[c].push (in[c] - hp[c] + shimFeed);
-                float x = predelay < 1.0f ? pre[c].tap (0) : pre[c].tapFrac (predelay);
+                float x = pre[c].tap (tapPre ? preOffset : 0);
+                if (tapPre) x += (pre[c].tap (preOffset + 1) - x) * preFraction;
                 for (int k = 0; k < diffusers; ++k)
                 {
                     float* b = dbuf[c][k];
-                    const uint32_t mk = dmask[c][k], at = dat[c][k];
+                    const uint32_t mk = dmask[c][k];
                     const float delayed = b[(at - diffLength[c][k]) & mk];
                     const float v = x + 0.62f * delayed;
-                    b[at] = v;
-                    dat[c][k] = (at + 1) & mk;
+                    b[at & mk] = v;
                     x = delayed - 0.62f * v;
                 }
                 in[c] = x * inputGain;
             }
             float y[lines];
-            for (int j = 0; j < lines; ++j)
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            if constexpr (vectorFeedback)
             {
-                const float d = m[j];
-                const uint32_t k = (uint32_t) d;
-                const float f = d - (float) k;
-                const float a = line[j][(lineAt[j] - 1u - k) & lineMask[j]], b = line[j][(lineAt[j] - 2u - k) & lineMask[j]];
-                y[j] = a + (b - a) * f;
-                m[j] += modStep[j];
+                for (int j = 0; j < lines; j += 4)
+                {
+                    const float32x4_t d = vld1q_f32 (m + j);
+                    const uint32x4_t k = vcvtq_u32_f32 (d);
+                    const float32x4_t f = vsubq_f32 (d, vcvtq_f32_u32 (k));
+                    const uint32x4_t mask = vld1q_u32 (lineMask + j);
+                    const uint32x4_t raw = vsubq_u32 (vdupq_n_u32 (at - 1u), k);
+                    const uint32x4_t first = vandq_u32 (raw, mask);
+                    const uint32x4_t second = vandq_u32 (vsubq_u32 (raw, vdupq_n_u32 (1)), mask);
+                    float32x4_t a = { line[j][vgetq_lane_u32 (first, 0)], line[j + 1][vgetq_lane_u32 (first, 1)],
+                                      line[j + 2][vgetq_lane_u32 (first, 2)], line[j + 3][vgetq_lane_u32 (first, 3)] };
+                    float32x4_t b = { line[j][vgetq_lane_u32 (second, 0)], line[j + 1][vgetq_lane_u32 (second, 1)],
+                                      line[j + 2][vgetq_lane_u32 (second, 2)], line[j + 3][vgetq_lane_u32 (second, 3)] };
+                    vst1q_f32 (y + j, vmlaq_f32 (a, vsubq_f32 (b, a), f));
+                    vst1q_f32 (m + j, vaddq_f32 (d, vld1q_f32 (modStep + j)));
+                }
+            }
+            else
+#endif
+            {
+                for (int j = 0; j < lines; ++j)
+                {
+                    const float d = m[j];
+                    const uint32_t k = (uint32_t) d;
+                    const float f = d - (float) k;
+                    const float a = line[j][(at - 1u - k) & lineMask[j]], b = line[j][(at - 2u - k) & lineMask[j]];
+                    y[j] = a + (b - a) * f;
+                    m[j] += modStep[j];
+                }
             }
             const float outL = (y[0] - y[1] + y[2] - y[3] + y[4] - y[5] + y[6] - y[7]) * 0.5f;
             const float outR = (y[0] + y[1] - y[2] - y[3] + y[4] + y[5] - y[6] - y[7]) * 0.5f;
-            float z[lines];
-            for (int j = 0; j < lines; ++j)
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            if constexpr (vectorFeedback)
             {
-                damp[j] += (y[j] - damp[j]) * dampCoef;
-                z[j] = damp[j] * gain[j];
+                float32x4_t z[2];
+                for (int g = 0; g < 2; ++g)
+                {
+                    const int j = 4 * g;
+                    const float32x4_t previous = vld1q_f32 (damp + j);
+                    const float32x4_t current = vmlaq_n_f32 (previous, vsubq_f32 (vld1q_f32 (y + j), previous), dampCoef);
+                    vst1q_f32 (damp + j, current);
+                    z[g] = vmulq_f32 (current, vld1q_f32 (gain + j));
+                }
+                const float32x4x2_t partners = vuzpq_f32 (z[0], z[1]);
+                const float32x4x2_t a = vzipq_f32 (vaddq_f32 (partners.val[0], partners.val[1]), vsubq_f32 (partners.val[0], partners.val[1]));
+                float32x4_t b[2];
+                for (int g = 0; g < 2; ++g)
+                {
+                    const float32x2_t lo = vget_low_f32 (a.val[g]), hi = vget_high_f32 (a.val[g]);
+                    b[g] = vcombine_f32 (vadd_f32 (lo, hi), vsub_f32 (lo, hi));
+                }
+                const float32x4_t input = vcombine_f32 (vld1_f32 (in), vld1_f32 (in));
+                const float32x4_t h0 = vmlaq_n_f32 (input, vaddq_f32 (b[0], b[1]), 0.35355339f);
+                const float32x4_t h1 = vmlaq_n_f32 (input, vsubq_f32 (b[0], b[1]), 0.35355339f);
+                float h[lines];
+                vst1q_f32 (h, h0);
+                vst1q_f32 (h + 4, h1);
+                for (int j = 0; j < lines; ++j) line[j][at & lineMask[j]] = h[j];
             }
-            // Hadamard (8), three butterflies; the 1 / sqrt (8) keeps the energy
-            const float a0 = z[0] + z[1], a1 = z[0] - z[1], a2 = z[2] + z[3], a3 = z[2] - z[3];
-            const float a4 = z[4] + z[5], a5 = z[4] - z[5], a6 = z[6] + z[7], a7 = z[6] - z[7];
-            const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
-            const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
-            const float h[lines] = { b0 + b4, b1 + b5, b2 + b6, b3 + b7, b0 - b4, b1 - b5, b2 - b6, b3 - b7 };
-            for (int j = 0; j < lines; ++j)
+            else
+#endif
             {
-                line[j][lineAt[j]] = h[j] * 0.35355339f + in[j & 1];
-                lineAt[j] = (lineAt[j] + 1) & lineMask[j];
+                float z[lines];
+                for (int j = 0; j < lines; ++j)
+                {
+                    damp[j] += (y[j] - damp[j]) * dampCoef;
+                    z[j] = damp[j] * gain[j];
+                }
+                // Hadamard (8), three butterflies; the 1 / sqrt (8) keeps the energy
+                const float a0 = z[0] + z[1], a1 = z[0] - z[1], a2 = z[2] + z[3], a3 = z[2] - z[3];
+                const float a4 = z[4] + z[5], a5 = z[4] - z[5], a6 = z[6] + z[7], a7 = z[6] - z[7];
+                const float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+                const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+                const float h[lines] = { b0 + b4, b1 + b5, b2 + b6, b3 + b7, b0 - b4, b1 - b5, b2 - b6, b3 - b7 };
+                for (int j = 0; j < lines; ++j)
+                    line[j][at & lineMask[j]] = h[j] * 0.35355339f + in[j & 1];
             }
+            ++at;
             // Shimmer: the reverb an octave up (two heads sliding through a short line, crossfaded), filtered
             if (shimmerGain > 0.0f)
             {
@@ -690,9 +763,10 @@ private:
             l[i] = l[i] * dryGain + outL * wetGain;
             r[i] = r[i] * dryGain + outR * wetGain;
         }
-        for (int j = 0; j < lines; ++j) fdn[j].at = lineAt[j], mod[j] = m[j];
+        writePosition = at;
+        for (int j = 0; j < lines; ++j) fdn[j].at = at & lineMask[j], mod[j] = m[j];
         for (int c = 0; c < 2; ++c)
-            for (int k = 0; k < diffusers; ++k) diff[c][k].at = dat[c][k];
+            for (int k = 0; k < diffusers; ++k) diff[c][k].at = at & dmask[c][k];
     }
 
     static constexpr int diffusers = 3;
@@ -703,6 +777,7 @@ private:
     float rate = 48000.0f;
     DelayLine fdn[lines], pre[2], diff[2][diffusers], shift;
     uint32_t diffLength[2][diffusers] {};
+    uint32_t writePosition = 0; // feedback lines and diffusers advance together while the reverb runs
     float length[lines] {}, phase[lines] { 0.0f, 0.9f, 1.7f, 2.6f, 3.3f, 4.1f, 4.9f, 5.6f }, mod[lines] {}, modStep[lines] {};
     float gain[lines] {}, damp[lines] {};
     float hp[2] {}, highCoef = 0.0f, dampCoef = 0.5f, predelay = 0.0f, inputGain = 0.4f;

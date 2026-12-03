@@ -503,6 +503,8 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
+Against the published sp16.22 build, the current source used 6.7% fewer ARM instructions on a sustained 24-voice chord and 5.1% fewer in the peak callback when replacing five chords at once. The comparisons used 64-frame callbacks under Cortex-A9 emulation. [Benchmark and audio comparison](docs/sp16-software-map.md#further-reductions-against-sp1622)
+
 The SP-16 polyphony benchmark runs at 44.1 kHz in 64-frame callbacks. Against sp16.20, sp16.21 used 41% fewer Cortex-A9 guest instructions with 24 sustained voices and 41% fewer in the peak callback when five chords were replaced together. Hardware underrun rates for this release still need a unit comparison. [Measurements and reproduction steps](docs/sp16-software-map.md#measured-polyphony-cost)
 
 Moving Perform frames in the Cortex-A9 renderer fixture averaged 842,629 guest instructions in 0.4.4-sp16.16, down from 1,616,041. All 421 reference frames matched pixel for pixel.

@@ -104,3 +104,12 @@ $(OUT)/sp16-test-arm: tests/sp16.cpp tests/png.h tests/mood_notes.h $(HEADERS) M
 
 $(OUT)/sp16-fingerprint-arm: tests/fingerprint.cpp $(HEADERS) Makefile
 	$(SP16_CXX) -std=c++17 -O2 $(WARN) -march=armv7-a -Ithird_party/clap/include -I$(OUT) -DREVERIE_SP16 $< -static-libstdc++ -static-libgcc -ldl -o $@
+
+# The unit's vector reverb and scalar fallback must follow the audio thread's FP mode.
+$(OUT)/sp16-reverb-test-arm: tests/sp16-reverb.cpp src/fx.h Makefile
+	@mkdir -p $(OUT)
+	$(SP16_CXX) $(BASE) $(SP16_OPT) $(WARN) -DREVERIE_SP16 $< -static-libstdc++ -static-libgcc -o $@
+
+.PHONY: test-sp16-reverb
+test-sp16-reverb: $(OUT)/sp16-reverb-test-arm
+	qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot $<
