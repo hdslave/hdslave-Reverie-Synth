@@ -1285,28 +1285,25 @@ void testNotes()
         b.run (480);
         CHECK (b.tel.padsHeld.load() == 0);
     }
-    {   // The first pad's strike address survives a glide or a full voice steal on its sample.
-        // A stale ID cannot unlock it; its own identified release does, including an ID-only off.
+    {   // Distinct IDs can strike the same key on one sample, even with chord glide.
         for (bool gliding : { false, true })
-        {
-            for (int releaseKey : { -1, 36 })
+            for (int firstOff : { 100, 101 })
             {
                 Bench b;
                 b.e.set (ParamId::glide, gliding ? 0.35f : 0.0f);
                 b.e.set (ParamId::strum, 0.0f), b.e.set (ParamId::humanize, 0.0f);
-                const int strikes = gliding ? 2 : 12;
-                for (int i = 0; i < strikes; ++i) b.e.noteOn (36 + i, 0.8f, 2, 100 + i);
-                b.e.noteOff (releaseKey, 1, 100); // wrong channel
-                b.e.noteOff (releaseKey, 2, 999); // stale ID
-                b.e.noteOn (36, 0.8f, 2, 200);
-                CHECK (b.tel.strikes.load() == (uint32_t) strikes);
-                b.e.noteOff (releaseKey, 2, 200);
-                b.e.noteOn (36, 0.8f, 2, 201);
+                b.e.noteOn (36, 0.8f, 2, 100);
+                b.e.noteOn (36, 0.8f, 2, 101);
+                CHECK (b.tel.strikes.load() == 2);
                 b.run (128);
-                CHECK (b.tel.strikes.load() == (uint32_t) strikes + 1);
-                CHECK (b.tel.lastSlot.load() == 0 && (b.tel.padsHeld.load() & 1u));
+                b.e.noteOff (-1, 1, firstOff); // wrong channel
+                b.e.noteOff (-1, 2, firstOff);
+                b.run (128);
+                CHECK ((b.tel.padsHeld.load() & 1u) != 0);
+                b.e.choke (36, 2, 201 - firstOff);
+                b.run (128);
+                CHECK (b.tel.padsHeld.load() == 0);
             }
-        }
     }
     {   // A louder duplicate arriving after another pad must have the same attack and later
         // random modulation as a single loud hit, including between two control ticks.
@@ -1338,11 +1335,11 @@ void testNotes()
         CHECK (same (d.render (36000, chord + std::vector<Cue> { Off (12000, 36, 11, 0), Choke (16000, -1, 10, 1) }),
                      e.render (36000, chord)));
     }
-    {   // A release from the first strike can follow a new strike of the same key.
+    {   // Releasing the newer strike leaves the earlier one sounding until its own release.
         const std::vector<Cue> chord { On (0, 36, 0.8, 10), On (8000, 36, 0.8, 11) };
         Instance a, b;
-        CHECK (same (a.render (36000, chord + std::vector<Cue> { Off (12000, 36, 10), Choke (16000, 36, 10) }),
-                     b.render (36000, chord)));
+        CHECK (! same (a.render (36000, chord + std::vector<Cue> { Off (12000, 36, 11), Choke (16000, 36, 10) }),
+                       b.render (36000, chord + std::vector<Cue> { Off (12000, 36, 11) })));
     }
     {   // Real gain at zero velocity depends on the velocity knob. CLAP still strikes;
         // MIDI's zero-velocity note-on releases the preceding note.

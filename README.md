@@ -416,7 +416,7 @@ The page draws nothing while nothing changes; while notes sound it moves at 25 f
 
 The [SP-16 software map](docs/sp16-software-map.md) traces a pad strike through the host, voices, effects and panel, and gives the ARM audio comparison commands.
 
-The SP-16 build, version **0.4.4-sp16.21**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. The 780 × 285 Reverie panel sits between the
+The SP-16 source build, version **0.4.4-sp16.22**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. The 780 × 285 Reverie panel sits between the
 host's track header and its six-encoder strip on the 800 × 480 display.
 
 In the track menu, choose **TRACK TYPE → PLUGIN → SELECT PLUGIN → hdslave
@@ -483,6 +483,15 @@ candidate passed the screen and audio smoke test under QEMU and the glibc
 2.13 check. freesp16's Linux host opened the native preview build on
 `40747ce` and exercised the touchscreen, encoders and sound selection. Unit
 playback and real-time CPU load remain unverified.
+
+The 0.4.4-sp16.22 source build tracks overlapping strikes of the same pad by CLAP note ID, so either strike can be released or choked independently.
+
+To create a stick ZIP after building, use a local [sp16plugins checkout](https://github.com/hdslave/sp16plugins).
+The ZIP contains `Plugins/Reverie.clap` and `PluginDocs/hdslave Reverie-docs/`.
+
+```sh
+tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.22-SP-16.zip
+```
 
 ## Sounds
 

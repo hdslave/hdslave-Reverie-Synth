@@ -595,20 +595,21 @@ int main (int argc, char** argv)
     f.frame();
     assert (f.heldPads (first) == 0u);
 
-    // A late off or choke for the first strike must not end a retrigger of the same key.
+    // A release or choke for either strike leaves the other ID of the same key held.
     bool retriggerKept = true;
-    for (int staleEvent : { CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_CHOKE })
-    {
-        plugin->reset (plugin);
-        f.block (CLAP_EVENT_NOTE_ON, 60, 301);
-        f.block (CLAP_EVENT_NOTE_ON, 60, 302);
-        f.block (staleEvent, 60, 301);
-        f.frame();
-        retriggerKept &= f.heldPads (first) == 1u;
-        f.block (CLAP_EVENT_NOTE_OFF, 60, 302);
-        f.frame();
-        assert (f.heldPads (first) == 0u);
-    }
+    for (int firstEvent : { CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_CHOKE })
+        for (int firstId : { 301, 302 })
+        {
+            plugin->reset (plugin);
+            f.block (CLAP_EVENT_NOTE_ON, 60, 301);
+            f.block (CLAP_EVENT_NOTE_ON, 60, 302);
+            f.block (firstEvent, 60, firstId);
+            f.frame();
+            retriggerKept &= f.heldPads (first) == 1u;
+            f.block (CLAP_EVENT_NOTE_OFF, 60, 603 - firstId);
+            f.frame();
+            assert (f.heldPads (first) == 0u);
+        }
 
     // Change sounds mid-waveform. The first new sample must meet the old one.
     Fixture transition;

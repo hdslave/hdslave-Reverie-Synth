@@ -258,20 +258,18 @@ public:
             volumeNow = target[ParamId::volume], volumeStep = 0.0f;
         }
         if (stale) derive(), stale = false; // asleep, the ticks only kept the knobs
-        // Events at one sample can interleave several pads. Only an intervening release permits
-        // a second strike of this key. The louder velocity uses the original chord's jitter.
+        // Coalesce legacy, unaddressed retriggers on the same sample. Explicit CLAP IDs each own a strike.
+        // The louder legacy velocity uses the original chord's jitter.
         if (input.strikeSample != now)
         {
             input.struck.reset();
             input.strikeSample = now;
         }
-        if (input.struck.test (key))
+        if (noteId < 0 && input.struck.test (key))
         {
-            input.strikeIds[key] = noteId;
             for (auto& v : voices)
-                if (v.active && v.pressed && v.key == key && v.channel == channel)
+                if (v.active && v.pressed && v.key == key && v.channel == channel && v.noteId < 0)
                 {
-                    v.noteId = noteId;
                     if (velocity <= v.strikeVelocity) continue;
                     v.strikeVelocity = velocity;
                     v.velocity = std::clamp (velocity * v.jitter, 0.02f, 1.0f);
@@ -296,13 +294,18 @@ public:
         const bool latching = chordSet[ParamId::latch] >= 0.5f;
         const float glideTime = glideMs (chordSet[ParamId::glide]);
 
-        // A key struck again while it holds a chord: that chord lets go first (a fresh strike, never a slide) --
-        // unless this strike is a tie on that very pad, whose sounding chord is the slide's source below.
+        // An unaddressed key retriggers its old chord. Explicit IDs on the same key
+        // keep their own voices, even if chord glide could reuse one of them.
+        auto separateStrike = [key, channel, noteId] (const Voice& v) {
+            return v.key == key && (noteId >= 0 || v.noteId >= 0)
+                && (v.channel != channel || v.noteId != noteId);
+        };
         bool slideHeld = false;
         if (slideFrom >= 0)
             for (auto& v : voices)
-                slideHeld |= v.active && v.gated && v.waitTicks == 0 && v.releaseIn < 0 && v.channel == channel && v.key == slideFrom;
-        if (! (slideHeld && slideFrom == key)) replaceKey (key, channel);
+                slideHeld |= v.active && v.gated && v.waitTicks == 0 && v.releaseIn < 0 && v.channel == channel
+                    && v.key == slideFrom && ! separateStrike (v);
+        if (noteId < 0 && ! (slideHeld && slideFrom == key)) replaceKey (key, channel);
 
         int notes[maxChordNotes], count = 0;
         const int shift = 12 * (int) chordSet[ParamId::octave] + pad.shift;
@@ -328,10 +331,10 @@ public:
             uint32_t held = 0;
             if (slideHeld) // a tie or slide takes the pad CC 84 named, at Chord Glide's pace even when it is off
                 for (auto& v : voices)
-                    if (v.active && v.gated && v.waitTicks == 0 && v.releaseIn < 0 && v.channel == channel && v.key == slideFrom && v.group > held) held = v.group;
+                    if (v.active && v.gated && v.waitTicks == 0 && v.releaseIn < 0 && v.channel == channel && v.key == slideFrom && ! separateStrike (v) && v.group > held) held = v.group;
             if (held == 0)
                 for (auto& v : voices)
-                    if (v.active && v.gated && v.waitTicks == 0 && v.releaseIn < 0 && v.group > held) held = v.group;
+                    if (v.active && v.gated && v.waitTicks == 0 && v.releaseIn < 0 && ! separateStrike (v) && v.group > held) held = v.group;
             if (held != 0)
             {
                 int n = 0;
@@ -345,10 +348,12 @@ public:
                     for (int j = i; j > 0 && glideFrom[j - 1]->target > glideFrom[j]->target; --j) std::swap (glideFrom[j - 1], glideFrom[j]);
                 reused = std::min (n, count);
                 for (int i = reused; i < n; ++i) glideFrom[i]->letGoNow(); // replaced, as the rest
-                for (int i = 0; i < reused; ++i) glideFrom[i]->group = group; // spared by releaseLatched below
+                for (int i = 0; i < reused; ++i) glideFrom[i]->group = group; // kept when the older latched chords are released
             }
         }
-        if (latching) releaseLatched (group);
+        if (latching)
+            for (auto& v : voices)
+                if (v.active && v.gated && v.latched && v.group != group && ! separateStrike (v)) v.replaceNow();
 
         const float strumTicks = strumMs (chordSet[ParamId::strum]) * 0.001f * tickRate;
         const float human = chordSet[ParamId::humanize];
@@ -379,8 +384,7 @@ public:
             v.jitter = jitter, v.level = level;
             v.pressed = true, v.channel = channel, v.noteId = noteId, v.strikeVelocity = velocity;
         }
-        input.struck.set (key);
-        input.strikeIds[key] = noteId;
+        if (noteId < 0) input.struck.set (key);
         fxChannels |= 1u << channel;
         tel->lastSlot.store (pad.slot, std::memory_order_relaxed);
         tel->strikes.fetch_add (1, std::memory_order_relaxed);
@@ -602,7 +606,6 @@ private:
     {
         uint64_t strikeSample = ~0ull;
         std::bitset<noteKeyCount> struck;
-        int32_t strikeIds[noteKeyCount] {}; // valid for the keys in struck, even after their voices move
         bool sustain = false;
         bool legato = false;
         int portamentoFrom = -1;
@@ -680,7 +683,7 @@ private:
     void replaceKey (int key, int channel)
     {
         for (auto& v : voices)
-            if (v.active && v.key == key && v.channel == channel)
+            if (v.active && v.key == key && v.channel == channel && (v.noteId < 0 || ! v.pressed))
             {
                 v.pressed = false;
                 v.noteId = -1;
@@ -704,22 +707,16 @@ private:
                 else v.releaseNow();
             }
         }
-        // A glide or voice steal can move every voice before this release. Match the
-        // strike's own address so a genuine restrike can play and a stale ID cannot unlock it.
+        // An identified release cannot clear the same-frame marker for an unaddressed strike.
+        if (noteId >= 0) return;
         for (int i = 0; i < 16; ++i)
         {
             auto& input = channels[i];
             if ((channel >= 0 && channel != i) || input.strikeSample != now) continue;
-            if (key >= 0)
-            {
-                if (key < int (input.struck.size()) && (noteId == -1 || input.strikeIds[key] == noteId))
-                    input.struck.reset (key);
-            }
-            else if (noteId == -1)
+            if (key < 0)
                 input.struck.reset();
-            else
-                for (int k = 0; k < int (input.struck.size()); ++k)
-                    if (input.struck.test (k) && input.strikeIds[k] == noteId) input.struck.reset (k);
+            else if (key < int (input.struck.size()))
+                input.struck.reset (key);
         }
     }
 
@@ -728,13 +725,6 @@ private:
         channels[channel].sustain = false;
         for (auto& v : voices)
             if (v.active && v.channel == channel && v.sustained) v.releaseNow();
-    }
-
-    // A new chord replaces the latched ones (but `keep`, the chord now sounding).
-    void releaseLatched (uint32_t keep = 0)
-    {
-        for (auto& v : voices)
-            if (v.active && v.gated && v.latched && v.group != keep) v.replaceNow();
     }
 
     // A voice for a note of chord `group`: a free one, else the quietest letting go, else the oldest held, each
