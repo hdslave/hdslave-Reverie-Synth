@@ -4,7 +4,7 @@
 
 ![Dawn chords and the X/Y Motion control on SP-16](https://raw.githubusercontent.com/hdslave/hdslave-Reverie-Synth/main/docs/reverie-sp16.webp)
 
-[Download Reverie 0.4.4-sp16.22 for freesp16.](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.22/Reverie-0.4.4-sp16.22-SP-16.zip) [MPC and desktop downloads and instructions.](https://github.com/hdslave/hdslave-Reverie-Synth/tree/main)
+[Download Reverie 0.4.4-sp16.23 for SP-16.](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.23/Reverie-0.4.4-sp16.23-SP-16.zip) [MPC and desktop downloads and instructions.](https://github.com/hdslave/hdslave-Reverie-Synth/tree/main)
 
 New tracks start on Velvet Night, the first of 46 Original progressions. The Factory bank adds 208 progressions. Both banks support six voicings and can be transposed to any key. Mood sets replace either bank with sixteen individually voiced chords. The synth layers dual morphing wavetable oscillators with per-note X/Y Motion, a stereo phaser, ensemble chorus, tempo-synced delay and shimmer reverb.
 
@@ -416,7 +416,7 @@ The page draws nothing while nothing changes; while notes sound it moves at 25 f
 
 The [SP-16 software map](docs/sp16-software-map.md) traces a pad strike through the host, voices, effects and panel, and gives the ARM audio comparison commands.
 
-The SP-16 source build, version **0.4.4-sp16.22**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. The 780 × 285 Reverie panel sits between the
+The SP-16 source build, version **0.4.4-sp16.23**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. The 780 × 285 Reverie panel sits between the
 host's track header and its six-encoder strip on the 800 × 480 display.
 
 In the track menu, choose **TRACK TYPE → PLUGIN → SELECT PLUGIN → hdslave
@@ -490,7 +490,7 @@ To create a stick ZIP after building, use a local [sp16plugins checkout](https:/
 The ZIP contains `Plugins/Reverie.clap` and `PluginDocs/hdslave Reverie-docs/`.
 
 ```sh
-tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.22-SP-16.zip
+tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.23-SP-16.zip
 ```
 
 ## Sounds
@@ -503,7 +503,7 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
-Against the published sp16.22 build, the current source used 6.7% fewer ARM instructions on a sustained 24-voice chord and 5.1% fewer in the peak callback when replacing five chords at once. The comparisons used 64-frame callbacks under Cortex-A9 emulation. [Benchmark and audio comparison](docs/sp16-software-map.md#further-reductions-against-sp1622)
+Against the published sp16.22 build, sp16.23 used 6.7% fewer ARM instructions on a sustained 24-voice chord and 5.1% fewer in the peak callback when replacing five chords at once. The comparisons used 64-frame callbacks under Cortex-A9 emulation. [Benchmark and audio comparison](docs/sp16-software-map.md#further-reductions-against-sp1622)
 
 The SP-16 polyphony benchmark runs at 44.1 kHz in 64-frame callbacks. Against sp16.20, sp16.21 used 41% fewer Cortex-A9 guest instructions with 24 sustained voices and 41% fewer in the peak callback when five chords were replaced together. Hardware underrun rates for this release still need a unit comparison. [Measurements and reproduction steps](docs/sp16-software-map.md#measured-polyphony-cost)
 

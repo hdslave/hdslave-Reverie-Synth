@@ -106,9 +106,9 @@ The final ARM binary matched all 74 audio hashes generated from sp16.20, ten cap
 
 ### Further reductions against sp16.22
 
-The current source was compared with the published sp16.22 ARM binary in the same 44.1 kHz, 64-frame Cortex-A9 fixture. Both the mean and maximum instruction counts fell in all twelve workloads. The measurements cover Reverie’s process call. The unit’s real audio deadline also depends on the sampler and other tracks.
+The sp16.23 release binary was compared with the published sp16.22 ARM binary in the same 44.1 kHz, 64-frame Cortex-A9 fixture. Both the mean and maximum instruction counts fell in all twelve workloads. The measurements cover Reverie’s process call. The unit’s real audio deadline also depends on the sampler and other tracks.
 
-| Scene | sp16.22 mean | Current mean | sp16.22 max | Current max |
+| Scene | sp16.22 mean | sp16.23 mean | sp16.22 max | sp16.23 max |
 |---|---:|---:|---:|---:|
 | One default pad | 124,162 | 114,066 | 124,365 | 114,252 |
 | Five layered default pads | 370,998 | 344,095 | 371,641 | 344,696 |
@@ -120,7 +120,7 @@ The current source was compared with the published sp16.22 ARM binary in the sam
 
 The ARMv7 renderer loads four successive wavetable positions in pairs. Event fragments reuse each stream’s stereo gain until the next voice control update. Voices at the same position on a free-running Motion path reuse the four modulation route sums. Reverb advances its feedback lines and diffusers with one cursor, and processes four feedback lanes together when the audio thread uses round-to-nearest and flushes subnormal values. The scalar path handles the other floating-point modes.
 
-The ARM comparison covers all 74 reference audio hashes, ten panel captures and 240 animated frames with dirty rectangles. Run `make test-sp16-reverb` in the unit toolchain image to check the first reflections of a very quiet impulse with gradual underflow and with subnormal flushing. The reference release and candidate SHA-256 values are `5c2cb7b00a5a6d961e0a667e9ca14d64f70f0cc191457817d1bf3637da99a39a` and `94b0cf855e761ca899fcfb5ef996087c6be39d9bac78df91e445c9d8a0e74663`.
+The ARM comparison covers all 74 reference audio hashes, ten panel captures and 240 animated frames with dirty rectangles. Run `make test-sp16-reverb` in the unit toolchain image to check the first reflections of a very quiet impulse with gradual underflow and with subnormal flushing. The sp16.22 and sp16.23 plug-in SHA-256 values are `5c2cb7b00a5a6d961e0a667e9ca14d64f70f0cc191457817d1bf3637da99a39a` and `334db341025a13235e75bc294024fe49a2bc9adbb3a66b7d4789ad4d2dc27bc3`.
 
 ### Reproduce the comparison
 
@@ -136,7 +136,7 @@ qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot build/sp16-fingerprint-arm \
 
 For a quick polyphony-only audio check, prefix the last command with `FINGERPRINT_ONLY=unit-`. It covers the six table scenes, the six event spacings and the five block sizes for unison changes during voice stealing. The complete run prints 74 reference hashes, including all 25 factory sounds. It also checks block-size equivalence within the run. [Fixture source](../tests/fingerprint.cpp) · [ARM reference](../tests/fingerprint-sp16.txt)
 
-To reproduce the mean and maximum counts, supply a directory containing the matching QEMU 7.x `qemu-plugin.h` and the sp16.20 CLAP as the first file. The script checks for 297 measured calls per table scene and 56 per event-spacing scene. The counter runs on the build machine and brackets the guest callback. Audio hashing, event-list construction and painting are outside the counted region. [Benchmark driver](../tools/bench-sp16.sh) · [Instruction counter](../tools/qemu-callback-count.c)
+To reproduce the mean and maximum counts, supply a directory containing the matching QEMU 7.x `qemu-plugin.h` and the baseline CLAP as the first file (sp16.22 for the latest comparison). The script checks for 297 measured calls per table scene and 56 per event-spacing scene. The counter runs on the build machine and brackets the guest callback. Audio hashing, event-list construction and painting are outside the counted region. [Benchmark driver](../tools/bench-sp16.sh) · [Instruction counter](../tools/qemu-callback-count.c)
 
 ```sh
 QEMU_PLUGIN_INCLUDE=/path/to/qemu/include/qemu \
