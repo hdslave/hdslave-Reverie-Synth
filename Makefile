@@ -101,3 +101,6 @@ $(OUT)/sp16-test: tests/sp16.cpp tests/png.h tests/mood_notes.h $(HEADERS) Makef
 
 $(OUT)/sp16-test-arm: tests/sp16.cpp tests/png.h tests/mood_notes.h $(HEADERS) Makefile
 	$(SP16_CXX) -std=c++17 -O2 $(WARN) -march=armv7-a -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc -I$(OUT) -DREVERIE_SP16 $< -static-libstdc++ -static-libgcc -ldl -o $@
+
+$(OUT)/sp16-fingerprint-arm: tests/fingerprint.cpp $(HEADERS) Makefile
+	$(SP16_CXX) -std=c++17 -O2 $(WARN) -march=armv7-a -Ithird_party/clap/include -I$(OUT) -DREVERIE_SP16 $< -static-libstdc++ -static-libgcc -ldl -o $@
