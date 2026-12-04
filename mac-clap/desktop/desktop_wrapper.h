@@ -101,7 +101,8 @@ class PanelUI;
 struct PlatformGui;
 struct MergedInputEvents;
 
-enum class GestureState : uint8_t { Closed, Open, Ending };
+// Lapsed: the VST3 adapter ended this gesture when the host deactivated, while a drag still holds it.
+enum class GestureState : uint8_t { Closed, Open, Ending, Lapsed };
 
 struct DesktopPlugin
 {
@@ -268,7 +269,7 @@ typedef struct hdslave_desktop_debug_api
     void (*ui_close) (const clap_plugin_t* plugin);
     // Renders the whole panel at logical w x h and device scale; returns the physical pixels (owned by the panel).
     const uint32_t* (*ui_render) (const clap_plugin_t* plugin, int w, int h, int scale, int* physW, int* physH);
-    // kind: 0 down, 1 move/drag, 2 up, 3 wheel, 4 cancel (lost capture). mods: bit0 shift, bit1 alt/cmd (fine / reset).
+    // kind: 0 down, 1 move/drag, 2 up, 3 wheel, 4 cancel (lost capture), 5 key (delta = PanelUI::key code). mods: bit0 shift, bit1 alt/cmd (fine / reset).
     void (*ui_mouse) (const clap_plugin_t* plugin, int kind, float x, float y, int button, uint32_t mods, float delta, int clicks);
     int (*preset_count) (const clap_plugin_t* plugin);
     bool (*preset_load) (const clap_plugin_t* plugin, int index);

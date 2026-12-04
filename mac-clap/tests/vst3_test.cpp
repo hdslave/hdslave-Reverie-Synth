@@ -1940,6 +1940,41 @@ int main (int argc, char** argv)
         });
         std::printf ("ok  panel edits go out with the next block while the host processes\n");
     }
+    if (section ("8k"))
+    {
+        // The host deactivates and reactivates while a drag is held (a device change). The adapter ends the drag's
+        // edits at the deactivate. The drag's next value opens one new edit per axis, and the release ends it.
+        VstSynth vst;
+        for (int k = 0; k < 4; ++k) processVst (vst, 256, {}, {}, nullptr);
+        withPanel (vst, [&] {
+            const int begins = vst.handler.begins, ends = vst.handler.ends;
+            auto blocks = [&] (const std::function<bool()>& done) {
+                for (int b = 0; b < 100 && !done(); ++b) processVst (vst, 256, {}, {}, nullptr), pumpMainThread (0.01);
+            };
+            vstMouse (0, motionPad.x, motionPad.y);
+            vstMouse (1, motionPad.x + 20, motionPad.y - 20);
+            blocks ([&] { return vst.handler.begins == begins + 2; });
+            CHECK (vst.handler.begins == begins + 2 && vst.handler.ends == ends);
+            vst.processor->setProcessing (false);
+            vst.component->setActive (false);
+            pumpMainThread (0.05); // the adapter hands its ends to the host on the main thread
+            CHECK (vst.handler.ends == ends + 2);
+            vst.start();
+            vst.handler.edits.clear();
+            vstMouse (1, motionPad.x + 54, motionPad.y - 54);
+            blocks ([&] { return !vst.handler.edits.empty(); });
+            bool told = false;
+            for (const auto& [id, value] : vst.handler.edits) told |= id == motionXId;
+            if (!told || vst.handler.begins != begins + 4 || vst.handler.ends != ends + 2)
+                std::fprintf (stderr, "8k: after the reactivate %d begins, %d ends, Motion X %s\n", vst.handler.begins - begins,
+                              vst.handler.ends - ends, told ? "told" : "not told");
+            CHECK (told && vst.handler.begins == begins + 4 && vst.handler.ends == ends + 2);
+            vstMouse (2, motionPad.x + 54, motionPad.y - 54);
+            blocks ([&] { return vst.handler.ends == ends + 4; });
+            CHECK (vst.handler.begins == begins + 4 && vst.handler.ends == ends + 4);
+        });
+        std::printf ("ok  a drag held while the host deactivates goes on as one edit per axis and ends\n");
+    }
 #endif
 
     // 9. Both formats: a CC learned on the panel sets its parameter alone (a learned CC 1 no longer moves Motion's

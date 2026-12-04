@@ -2,12 +2,14 @@
 #include "panel_scaling.h"
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -18,6 +20,9 @@
 #include <dlfcn.h>
 #endif
 
+#ifdef _WIN32
+bool checkEditorCapture (const clap_plugin_t* plugin, const clap_plugin_gui_t* gui);
+#endif
 #if defined(__APPLE__) || defined(_WIN32)
 bool checkEditorFocus (const clap_plugin_t* plugin, const clap_plugin_gui_t* gui);
 #else
@@ -424,6 +429,13 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, boo
         std::fprintf (stderr, "FAIL: panel click changed host keyboard focus\n");
         return false;
     }
+#ifdef _WIN32
+    if (!checkEditorCapture (plug, gui))
+    {
+        std::fprintf (stderr, "FAIL: Win32 capture or arrow-key routing\n");
+        return false;
+    }
+#endif
 
     // 2. Verify CLAP_EXT_PARAMS
     const auto* params = static_cast<const clap_plugin_params_t*> (plug->get_extension (plug, CLAP_EXT_PARAMS));
@@ -730,6 +742,48 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, boo
         process (&inEv);
         if (value (57) != 0 || value (58) != 0) return false;
 
+        // The wheel and the arrow keys leave a dragged control alone, and its gesture stays whole past the wheel's
+        // 240 ms timeout. Cutoff (31) and resonance (32) share the filter response spot.
+        ctx.edited.clear();
+        mouse (1, 398, 243);
+        mouse (0, 398, 243);
+        mouse (1, 404, 240);
+        process (&inEv);
+        const double cutoff = value (31), resonance = value (32);
+        dbg->ui_mouse (plug, 3, 404 * 1.5f, 240 * 1.5f, 0, 0, 1.0f, 1); // wheel
+        dbg->ui_mouse (plug, 5, 0, 0, 0, 0, 1.0f, 1);                    // arrow key
+        process (&inEv);
+        std::this_thread::sleep_for (std::chrono::milliseconds (300));
+        dbg->ui_render (plug, 960, 648, 1, &w, &h); // the editor's tick ends wheel gestures
+        process (&inEv);
+        if (ctx.edited != std::set<clap_id> {31, 32} || value (31) != cutoff || value (32) != resonance
+            || ctx.openGestures != std::set<clap_id> {31, 32})
+        {
+            std::fprintf (stderr, "FAIL: the wheel or a key edited a dragged control (cutoff %g to %g, %zu edited, %zu open)\n",
+                          cutoff, value (31), ctx.edited.size(), ctx.openGestures.size());
+            return false;
+        }
+        // The host deactivates mid-drag (an audio device change). The drag keeps its gestures, and the release ends them.
+        plug->stop_processing (plug);
+        plug->deactivate (plug);
+        if (!plug->activate (plug, 48000.0, 32, 512) || !plug->start_processing (plug)) return false;
+        mouse (1, 410, 236);
+        process (&inEv);
+        if (ctx.openGestures != std::set<clap_id> {31, 32} || value (31) == cutoff)
+        {
+            std::fprintf (stderr, "FAIL: a deactivate split the filter drag's gestures\n");
+            return false;
+        }
+        mouse (2, 410, 236);
+        process (&inEv);
+        if (!ctx.openGestures.empty())
+        {
+            std::fprintf (stderr, "FAIL: the filter drag's release after a deactivate left gestures open\n");
+            return false;
+        }
+        click (398, 243, 2);
+        process (&inEv);
+
         // A save can arrive between mouse-up and the next process or flush.
         auto centered = MemStream::save (plug, state);
         mouse (0, 384, 136);
@@ -743,6 +797,22 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, boo
             !centered.load (plug, state))
         {
             std::fprintf (stderr, "FAIL: pending panel edits crossed a state boundary\n");
+            return false;
+        }
+
+        // Picking a control for MIDI Learn only picks it, by a click or a double-click: Key keeps its value. Learn again
+        // cancels the pick.
+        ctx.edited.clear();
+        const double key = value (1);
+        click (465, 33);
+        click (205, 112);
+        dbg->ui_mouse (plug, 0, 205 * 1.5f, 112 * 1.5f, 0, 0, 0, 2); // a double-click's second press
+        dbg->ui_mouse (plug, 2, 205 * 1.5f, 112 * 1.5f, 0, 0, 0, 2);
+        click (465, 33);
+        process (&inEv);
+        if (!ctx.edited.empty() || value (1) != key)
+        {
+            std::fprintf (stderr, "FAIL: picking Key for MIDI Learn changed it (%g to %g)\n", key, value (1));
             return false;
         }
 

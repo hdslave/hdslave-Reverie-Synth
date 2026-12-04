@@ -132,6 +132,8 @@ private:
     uint32_t downMods_ = 0;
     bool bitPaintValue_ = true;
     int activeNote_ = -1;
+    // The drag holds this parameter's host gesture: a wheel or key step there would split it.
+    bool dragHolds (int param) const { return param >= 0 && drag_ != Drag::None && (param == dragParam_ || param == dragParamY_); }
 
     // Hover state
     Item hoverItem_ = Item::Count;

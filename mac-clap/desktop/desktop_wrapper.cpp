@@ -419,7 +419,16 @@ struct SafeOutputEvents
         if (index < 0) return false;
         auto& state = dp->openGestures[size_t (index)];
         if (begin && state == GestureState::Ending && !pushGesture (time, id, false)) return false;
-        if (begin == (state != GestureState::Closed)) return true;
+        if (state == GestureState::Lapsed)
+        {
+            // The adapter has ended it already. A begin opens it again for the rest of the drag.
+            if (!begin)
+            {
+                state = GestureState::Closed;
+                return true;
+            }
+        }
+        else if (begin == (state != GestureState::Closed)) return true;
         clap_event_param_gesture_t ev {};
         ev.header.size = sizeof (ev);
         ev.header.time = clampTime (time);
@@ -460,6 +469,7 @@ struct SafeOutputEvents
 
         const uint32_t t = clampTime (time);
         const bool alreadyOpen = dp->openGestures[size_t (idx)] == GestureState::Open;
+        const bool lapsed = dp->openGestures[size_t (idx)] == GestureState::Lapsed; // the drag's release ends it
         if (!alreadyOpen && !pushGesture (t, id, true)) return false;
 
         clap_event_param_value_t ev {};
@@ -484,7 +494,7 @@ struct SafeOutputEvents
             dp->echoUntilMs[size_t (idx)] = dp->echoSweepMs = nowMs() + 1000;
         }
 
-        if (!alreadyOpen)
+        if (!alreadyOpen && !lapsed)
             pushGesture (t, id, false);
         return ok;
     }
@@ -1194,8 +1204,15 @@ void CLAP_ABI wrapDeactivate (const clap_plugin_t* p)
 {
     auto& dp = of (p);
     dp.processing.store (false, std::memory_order_release);
-    std::fill (dp.openGestures.begin(), dp.openGestures.end(), GestureState::Closed);
-    dp.retryGestureEnds = false;
+    // A CLAP host keeps a drag's gestures open across a deactivate (a device change): the drag's own end closes them
+    // at the next flush or block, as it does an end the host refused. The VST3 adapter ends every edit itself, so a
+    // drag still held there opens one new gesture with its next value.
+    if (kVst3)
+    {
+        for (auto& g : dp.openGestures)
+            g = g == GestureState::Open || g == GestureState::Lapsed ? GestureState::Lapsed : GestureState::Closed;
+        dp.retryGestureEnds = false;
+    }
     if (dp.inner) dp.inner->deactivate (dp.inner);
 }
 
@@ -1279,6 +1296,7 @@ void debugUiMouse (const clap_plugin_t* p, int kind, float x, float y, int butto
     else if (kind == 2) dp.ui->mouseUp (x, y, button, mods);
     else if (kind == 3) dp.ui->wheel (x, y, 0.0f, delta, false, mods);
     else if (kind == 4) dp.ui->lostCapture();
+    else if (kind == 5) dp.ui->key (int (delta));
 }
 int debugPresetCount (const clap_plugin_t* p) { return int (of (p).presets.size()); }
 bool debugPresetLoad (const clap_plugin_t* p, int index) { return of (p).loadPresetByIndex (index); }

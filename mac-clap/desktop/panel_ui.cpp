@@ -783,9 +783,14 @@ void PanelUI::mouseDown (float x, float y, int button, uint32_t mods, int clicks
     if (pIdx >= 0)
     {
         lastTouched_ = pIdx;
-        // If MIDI Learn is armed waiting for a parameter pick, bind this parameter
-        if (p_->midiLearnTarget.load (std::memory_order_relaxed) == DesktopPlugin::kLearnArmedNoParam)
+        // If MIDI Learn is armed waiting for a parameter pick, bind this parameter. The pick leaves its value alone.
+        const uint32_t learning = p_->midiLearnTarget.load (std::memory_order_relaxed);
+        if (learning == DesktopPlugin::kLearnArmedNoParam)
+        {
             p_->midiLearnTarget.store (spot.param_id, std::memory_order_release);
+            return;
+        }
+        if (learning == spot.param_id && clicks >= 2) return; // the second press of a double-click that picked it
     }
 
     // A right click opens the menu on release. Dragging instead edits at fine resolution.
@@ -1068,6 +1073,8 @@ void PanelUI::wheel (float x, float y, float, float dy, bool precise, uint32_t m
     hdslave_tile_hotspot_t spot {};
     if (!hotspot (tileIdx, mx, my, &spot) || spot.kind == HDSLAVE_HOTSPOT_NONE)
         return;
+    if (spot.kind != HDSLAVE_HOTSPOT_ACTION && spot.param_id != CLAP_INVALID_ID && dragHolds (p_->findParamIndex (spot.param_id)))
+        return;
 
     wheelAccum_ += precise ? (dy * 0.15f) : dy;
     const int steps = (int) std::trunc (wheelAccum_);
@@ -1125,6 +1132,7 @@ bool PanelUI::key (int k)
         }
     }
     const int target = hoverParam_ >= 0 ? hoverParam_ : lastTouched_;
+    if (target >= 0 && dragHolds (target)) return k <= 3; // an arrow stays with the editor, but the drag owns the value
     if (target >= 0)
     {
         if (k == 0 || k == 3) { stepParam (target, -1); return true; }

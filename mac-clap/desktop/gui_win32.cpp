@@ -230,6 +230,8 @@ LRESULT CALLBACK wndProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_LBUTTONDBLCLK:
         if (gui && gui->plugin && gui->plugin->ui)
         {
+            // The second press of a double-click: without capture, a release outside the editor would hold a note.
+            SetCapture (hwnd);
             gui->movePending = false;
             const float lx = float (GET_X_LPARAM (lParam)) * gui->logicalPerPixelX;
             const float ly = float (GET_Y_LPARAM (lParam)) * gui->logicalPerPixelY;
@@ -239,6 +241,7 @@ LRESULT CALLBACK wndProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK: // a quick second right-click opens or closes the menu like the first
         if (gui && gui->plugin && gui->plugin->ui)
         {
             SetCapture (hwnd);
@@ -357,6 +360,13 @@ LRESULT CALLBACK wndProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             gui->movePending = false;
             gui->plugin->ui->lostCapture();
+            if (msg == WM_CANCELMODE && GetCapture() == hwnd)
+            {
+                // As DefWindowProc would: the cancelled drag gives the mouse back.
+                gui->releasingCapture = true;
+                ReleaseCapture();
+                gui->releasingCapture = false;
+            }
             syncAndPump (gui);
         }
         return 0;
