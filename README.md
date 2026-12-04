@@ -21,8 +21,8 @@
 | --- | --- | --- |
 | MPC Sample | [0.6.8](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.8/Reverie-0.6.8-MPC-Sample.zip) | [MPC install](#install) · `main` |
 | SP-16 | [0.4.4-sp16.23](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.23/Reverie-0.4.4-sp16.23-SP-16.zip) | [SP-16 install and build](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-v0.4.4-sp16.23#sp-16) · `sp16-screen` |
-| macOS Universal | [0.3.13 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.13/Reverie-0.3.13-macOS-universal.zip) | [Desktop guide](mac-clap/README.md) · `main` |
-| Windows x64 | [0.3.13 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.13/Reverie-0.3.13-Windows-x64.zip) | [Desktop guide](mac-clap/README.md) · `main` |
+| macOS Universal | [0.3.14 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.14/Reverie-0.3.14-macOS-universal.zip) | [Desktop guide](mac-clap/README.md) · `main` |
+| Windows x64 | [0.3.14 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.14/Reverie-0.3.14-Windows-x64.zip) | [Desktop guide](mac-clap/README.md) · `main` |
 
 Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melodee-sample) / [hdslaveOS](https://github.com/hdslave/hdslaveOS) (64-bit ARM Linux, Cortex-A55). New MPC tracks open on Velvet Night, the first of Reverie’s 46 original progressions. Each has six voicings and plays in any key. The 208 factory progressions remain available for saved projects. A Mood can override either bank with sixteen individually voiced chords. Built for huge, lush, evolving pads: dual morphing wavetable oscillators with unison, drift, and air, a per-note X/Y **Motion** path, an envelope-controlled stereo phaser, ensemble chorus, tempo-synced delay, and a big modulated shimmer reverb across six Frutiger Aero screen pages.
 

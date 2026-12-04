@@ -11,7 +11,7 @@
 //   vst3_test <Reverie.clap> <Reverie.vst3> [sections]
 //
 // `sections`, a comma-separated list such as 2,8d, runs only those checks (1 2 2b 3 4 4b 5 5b 5c 5d 6 7 8a 8c 8d 8f
-// 8g 8h 8i 8j 9 9b). On macOS both arguments are bundles. On Windows the first is Reverie.clap and the second the DLL inside
+// 8g 8h 8i 8j 8k 8l 8m 9 9b). On macOS both arguments are bundles. On Windows the first is Reverie.clap and the second the DLL inside
 // Reverie.vst3/Contents/x86_64-win (the editor checks are macOS only).
 
 #include <clap/clap.h>
@@ -40,6 +40,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -629,7 +630,12 @@ struct Host : Unknown<IHostApplication>
 struct Handler : IComponentHandler, IComponentHandler2
 {
     int restarts = 0, begins = 0, ends = 0, dirty = 0;
+    // The host's view of each edit: a begin for an edit already open, an end for none, or a value outside its edit
+    // breaks it. And where each end came: the edits the host had been told by then.
+    std::set<ParamID> open;
+    int nested = 0, stray = 0, outside = 0;
     std::vector<std::pair<ParamID, ParamValue>> edits;
+    std::vector<std::pair<ParamID, size_t>> endsAt;
     uint32 PLUGIN_API addRef() override { return 1; }
     uint32 PLUGIN_API release() override { return 1; }
     tresult PLUGIN_API queryInterface (const TUID id, void** object) override
@@ -641,19 +647,23 @@ struct Handler : IComponentHandler, IComponentHandler2
             *object = static_cast<IComponentHandler2*> (this);
         return *object ? kResultOk : kNoInterface;
     }
-    tresult PLUGIN_API beginEdit (ParamID) override
+    tresult PLUGIN_API beginEdit (ParamID id) override
     {
         ++begins;
+        nested += open.insert (id).second ? 0 : 1;
         return kResultOk;
     }
     tresult PLUGIN_API performEdit (ParamID id, ParamValue v) override
     {
+        outside += open.count (id) ? 0 : 1;
         edits.emplace_back (id, v);
         return kResultOk;
     }
-    tresult PLUGIN_API endEdit (ParamID) override
+    tresult PLUGIN_API endEdit (ParamID id) override
     {
         ++ends;
+        stray += open.erase (id) ? 0 : 1;
+        endsAt.emplace_back (id, edits.size());
         return kResultOk;
     }
     tresult PLUGIN_API restartComponent (int32) override
@@ -835,6 +845,12 @@ struct VstSynth
     {
         processor->setProcessing (false);
         component->setActive (false);
+        // Whatever a check did, the host never saw a begin for an edit already open, an end for none, or a value
+        // outside its edit.
+        if (handler.nested || handler.stray || handler.outside)
+            std::fprintf (stderr, "the host saw %d nested begins, %d stray ends and %d values outside an edit\n",
+                          handler.nested, handler.stray, handler.outside);
+        CHECK (!handler.nested && !handler.stray && !handler.outside);
         midi->release();
         controller->release();
         processor->release();
@@ -1627,6 +1643,41 @@ int main (int argc, char** argv)
         mouse (1, motionPad.x + 54, motionPad.y - 54);
         mouse (2, motionPad.x + 54, motionPad.y - 54);
     };
+    // A long drag on Motion while the host's idle tick does not run: more edits than the adapter's queue to the
+    // controller holds (8192 events; each move edits both axes).
+    auto fillControllerQueue = [&] (VstSynth& vst) {
+        for (int batch = 0; batch < 40; ++batch)
+        {
+            for (int move = 0; move < 128; ++move)
+            {
+                const float d = move % 2 ? 8.0f : 12.0f;
+                vstMouse (1, motionPad.x + d, motionPad.y - d);
+            }
+            processVst (vst, 128, {}, {}, nullptr);
+        }
+    };
+    // The drag's last move and its release, then blocks and idle ticks until all of it has reached the host.
+    auto settleDrag = [&] (VstSynth& vst, float x, float y) {
+        vstMouse (1, x, y);
+        vstMouse (2, x, y);
+        for (int i = 0; i < 10; ++i)
+        {
+            processVst (vst, 128, {}, {}, nullptr);
+            pumpMainThread (0.05);
+        }
+    };
+    // The host's last edit of each Motion axis is the value the plug-in holds (Motion runs from -1 to 1).
+    auto lastMotionHeld = [&] (VstSynth& vst) {
+        const auto state = saveVst (vst);
+        for (const clap_id id : { motionXId, motionYId })
+        {
+            const auto last = std::find_if (vst.handler.edits.rbegin(), vst.handler.edits.rend(),
+                                            [&] (const auto& edit) { return edit.first == ParamID (id); });
+            if (last == vst.handler.edits.rend() || std::fabs (last->second - (valueIn (state, id) + 1.0) / 2.0) > 1.0e-6)
+                return false;
+        }
+        return true;
+    };
     if (section ("8a"))
     {
         // Inactive (a host that keeps a plug-in inactive while its editor is open): the drag lands at once.
@@ -2000,8 +2051,277 @@ int main (int argc, char** argv)
             vstMouse (2, motionPad.x + 10, motionPad.y - 10);
             blocks ([&] { return vst.handler.ends == ends2 + 4; });
             CHECK (vst.handler.begins == begins2 + 4 && vst.handler.ends == ends2 + 4);
+
+            // The host deactivates after a long drag has filled the adapter's queue to the controller (its idle tick
+            // has not run), and the drag goes on before the next tick. The deactivate's ends follow the edits queued
+            // before them, and the rest of the drag is one new edit per axis after those ends.
+            const int begins3 = vst.handler.begins, ends3 = vst.handler.ends;
+            const size_t endsAt3 = vst.handler.endsAt.size();
+            vstMouse (0, motionPad.x, motionPad.y);
+            vstMouse (1, motionPad.x + 20, motionPad.y - 20);
+            blocks ([&] { return vst.handler.begins == begins3 + 2; });
+            const size_t queuedFrom = vst.handler.edits.size(); // the press has reached the host: the queue is empty
+            fillControllerQueue (vst);
+            vst.processor->setProcessing (false);
+            vst.component->setActive (false);
+            vst.start();
+            for (int b = 0; b < 4; ++b)
+            {
+                vstMouse (1, motionPad.x + 30 + b, motionPad.y - 30 - b);
+                processVst (vst, 128, {}, {}, nullptr);
+            }
+            settleDrag (vst, motionPad.x + 35, motionPad.y - 35);
+            const bool held = lastMotionHeld (vst);
+            if (vst.handler.nested || vst.handler.stray || !vst.handler.open.empty() || !held)
+                std::fprintf (stderr, "8k: with a full queue %d nested begins, %d stray ends, %d left open, %d begins, %d ends, last values %s\n",
+                              vst.handler.nested, vst.handler.stray, int (vst.handler.open.size()), vst.handler.begins - begins3,
+                              vst.handler.ends - ends3, held ? "held" : "lost");
+            CHECK (!vst.handler.nested && !vst.handler.stray && !vst.handler.outside && vst.handler.open.empty() && held);
+            CHECK (vst.handler.begins == begins3 + 4 && vst.handler.ends == ends3 + 4);
+            // The queue was full (it holds 8191 events, here all values) when the host deactivated, and all of them
+            // reached the host before the deactivation's ends.
+            CHECK (vst.handler.endsAt.size() > endsAt3 && vst.handler.endsAt[endsAt3].second - queuedFrom == 8191);
         });
-        std::printf ("ok  a drag held across host deactivations, even a repeated one, goes on as one edit per axis and ends\n");
+        std::printf ("ok  a drag held across host deactivations, even a repeated one or one with a full queue, goes on as one edit per axis and ends\n");
+    }
+    if (section ("8l"))
+    {
+        // A host whose idle tick does not run for a long drag: the adapter's queue to the controller fills. The drag
+        // keeps one edit per axis, and the host is told its last values, here one a learned CC set after the drag's
+        // last move. A second drag that starts while the queue is still full is one edit per parameter too.
+        auto mapped = initState;
+        setCc (mapped, 1, motionXId);
+        VstSynth vst;
+        loadVst (vst, mapped);
+        for (int k = 0; k < 4; ++k) processVst (vst, 256, {}, {}, nullptr);
+        withPanel (vst, [&] {
+            pumpMainThread (0.1);
+            const int begins = vst.handler.begins, ends = vst.handler.ends;
+            vst.handler.edits.clear();
+            vst.handler.endsAt.clear();
+            vstMouse (0, motionPad.x, motionPad.y);
+            fillControllerQueue (vst);
+            vstMouse (1, motionPad.x + 35, motionPad.y - 35);
+            vstMouse (2, motionPad.x + 35, motionPad.y - 35);
+            processVst (vst, 128, {}, {}, nullptr);
+            const float dragged = valueIn (saveVst (vst), motionXId);
+            processVst (vst, 128, { { vst.controllerId (1), 0, ccNormalized (100) } }, {}, nullptr);
+            const bool ccMoved = std::fabs (valueIn (saveVst (vst), motionXId) - dragged) > 0.05f;
+
+            // The filter's response spot edits cutoff (31) and resonance (32).
+            const float fx = 398 * 1.5f, fy = 243 * 1.5f;
+            vstMouse (1, fx, fy);
+            vstMouse (0, fx, fy);
+            vstMouse (1, fx + 6, fy - 3);
+            processVst (vst, 128, {}, {}, nullptr);
+            for (int i = 0; i < 6; ++i)
+            {
+                pumpMainThread (0.05);
+                vstMouse (1, fx + 8 + 2 * i, fy - 4 - i);
+                processVst (vst, 128, {}, {}, nullptr);
+            }
+            vstMouse (2, fx + 20, fy - 10);
+            for (int i = 0; i < 10; ++i)
+            {
+                processVst (vst, 128, {}, {}, nullptr);
+                pumpMainThread (0.05);
+            }
+            const auto state = saveVst (vst);
+            const bool held = lastMotionHeld (vst);
+            bool filterHeld = true;
+            for (const clap_id id : { clap_id (31), clap_id (32) })
+            {
+                const auto last = std::find_if (vst.handler.edits.rbegin(), vst.handler.edits.rend(),
+                                                [&] (const auto& edit) { return edit.first == ParamID (id); });
+                filterHeld &= last != vst.handler.edits.rend() &&
+                              std::fabs (last->second - vst.controller->plainParamToNormalized (id, valueIn (state, id))) < 1.0e-6;
+            }
+            // Fewer edits reached the host than the drag made: the queue filled and refused some.
+            const bool filled = vst.handler.edits.size() < size_t (2 * 40 * 128) && !vst.handler.endsAt.empty() &&
+                                vst.handler.endsAt[0].second >= 8191;
+            if (vst.handler.nested || vst.handler.stray || vst.handler.outside || !vst.handler.open.empty() || !held ||
+                !filterHeld || !ccMoved || !filled || vst.handler.begins != begins + 4 || vst.handler.ends != ends + 4)
+                std::fprintf (stderr, "8l: %d nested begins, %d stray ends, %d values outside, %d left open, %d begins, %d ends, "
+                              "Motion %s, the filter %s, the CC %s, the queue %s\n",
+                              vst.handler.nested, vst.handler.stray, vst.handler.outside, int (vst.handler.open.size()),
+                              vst.handler.begins - begins, vst.handler.ends - ends, held ? "held" : "lost",
+                              filterHeld ? "held" : "lost", ccMoved ? "moved Motion X" : "did nothing",
+                              filled ? "filled" : "never filled");
+            CHECK (!vst.handler.nested && !vst.handler.stray && !vst.handler.outside && vst.handler.open.empty());
+            CHECK (held && filterHeld && ccMoved && filled);
+            CHECK (vst.handler.begins == begins + 4 && vst.handler.ends == ends + 4);
+
+            // A state load while the drag's last value still waits: the loaded value wins, and the host is never
+            // told the waiting one.
+            vst.handler.edits.clear();
+            vstMouse (0, motionPad.x, motionPad.y);
+            fillControllerQueue (vst);
+            vstMouse (1, motionPad.x - 30, motionPad.y + 30);
+            vstMouse (2, motionPad.x - 30, motionPad.y + 30);
+            processVst (vst, 128, {}, {}, nullptr);
+            const double waiting = (valueIn (saveVst (vst), motionXId) + 1.0) / 2.0;
+            loadVst (vst, mapped);
+            for (int i = 0; i < 10; ++i)
+            {
+                processVst (vst, 128, {}, {}, nullptr);
+                pumpMainThread (0.05);
+            }
+            const bool told = std::any_of (vst.handler.edits.begin(), vst.handler.edits.end(), [&] (const auto& edit) {
+                return edit.first == ParamID (motionXId) && std::fabs (edit.second - waiting) < 1.0e-6;
+            });
+            if (told || !vst.handler.open.empty())
+                std::fprintf (stderr, "8l: after a load the host was %s the waiting value, %d edits left open\n",
+                              told ? "told" : "not told", int (vst.handler.open.size()));
+            CHECK (!told && vst.handler.open.empty() && valueIn (saveVst (vst), motionXId) == valueIn (mapped, motionXId));
+        });
+        std::printf ("ok  drags while the queue to the controller is full keep one edit per parameter and their last values\n");
+    }
+    if (section ("8m"))
+    {
+        // A learned CC moves a parameter the panel is dragging while the queue to the controller is full. The host's
+        // last edit of it is the CC's value, whether the drag's own value of it was waiting for room or not.
+        auto mapped = initState;
+        setCc (mapped, 1, motionXId);
+        auto lastEdit = [] (VstSynth& vst, clap_id id) {
+            for (size_t i = vst.handler.edits.size(); i-- > 0;)
+                if (vst.handler.edits[i].first == ParamID (id)) return int (i);
+            return -1;
+        };
+        auto normalizedX = [&] (VstSynth& vst) { return (valueIn (saveVst (vst), motionXId) + 1.0) / 2.0; };
+        auto run = [&] (bool lapsed) {
+            VstSynth vst;
+            loadVst (vst, mapped);
+            for (int k = 0; k < 4; ++k) processVst (vst, 256, {}, {}, nullptr);
+            withPanel (vst, [&] {
+                pumpMainThread (0.1);
+                vst.handler.edits.clear();
+                double panelX = 0.0;
+                if (!lapsed)
+                {
+                    // The press's begins and values reach the host, and the queue is empty again. 4095 moves of two
+                    // edits each then leave one of its 8191 slots: the next move's X edit takes it, and its Y edit
+                    // waits. Motion X's edit is open, and none of its values waits.
+                    vstMouse (0, motionPad.x, motionPad.y);
+                    processVst (vst, 128, {}, {}, nullptr);
+                    pumpMainThread (0.05);
+                    for (int move = 0; move < 4096; ++move)
+                    {
+                        const float d = move == 4095 ? 35.0f : move % 2 ? 8.0f : 12.0f;
+                        vstMouse (1, motionPad.x + d, motionPad.y - d);
+                        if (move % 128 == 127) processVst (vst, 128, {}, {}, nullptr);
+                    }
+                }
+                else
+                {
+                    // The filter's response spot fills the queue, and Motion is pressed while it is full: the host
+                    // had no room for its begins, and Motion X's value waits.
+                    const float fx = 398 * 1.5f, fy = 243 * 1.5f;
+                    vstMouse (1, fx, fy);
+                    vstMouse (0, fx, fy);
+                    for (int batch = 0; batch < 40; ++batch)
+                    {
+                        for (int move = 0; move < 128; ++move)
+                        {
+                            const float d = move % 2 ? 8.0f : 12.0f;
+                            vstMouse (1, fx + d, fy - d / 2);
+                        }
+                        processVst (vst, 128, {}, {}, nullptr);
+                    }
+                    vstMouse (2, fx + 8, fy - 4);
+                    vstMouse (0, motionPad.x, motionPad.y);
+                    vstMouse (1, motionPad.x + 35, motionPad.y - 35);
+                    processVst (vst, 128, {}, {}, nullptr);
+                }
+                panelX = normalizedX (vst);
+                processVst (vst, 128, { { vst.controllerId (1), 0, ccNormalized (100) } }, {}, nullptr);
+                const double ccX = normalizedX (vst);
+                vstMouse (2, motionPad.x + 35, motionPad.y - 35);
+                for (int i = 0; i < 10; ++i)
+                {
+                    processVst (vst, 128, {}, {}, nullptr);
+                    pumpMainThread (0.05);
+                }
+                const int lastX = lastEdit (vst, motionXId), lastY = lastEdit (vst, motionYId);
+                const bool panelTold = std::any_of (vst.handler.edits.begin(), vst.handler.edits.end(), [&] (const auto& edit) {
+                    return edit.first == ParamID (motionXId) && std::fabs (edit.second - panelX) < 1.0e-6;
+                });
+                // Open: the move's X edit reached the host, and its Y edit came after the CC's value (it waited, so
+                // the queue was full when the CC came). Lapsed: the CC's value took the waiting one's place.
+                const bool precondition = lapsed ? !panelTold : panelTold && lastY > lastX;
+                const bool told = lastX >= 0 && std::fabs (vst.handler.edits[size_t (lastX)].second - ccX) < 1.0e-6;
+                if (vst.handler.nested || vst.handler.stray || vst.handler.outside || !vst.handler.open.empty() ||
+                    !precondition || !told || std::fabs (ccX - panelX) < 0.02)
+                    std::fprintf (stderr, "8m %s: %d nested begins, %d stray ends, %d values outside, %d left open, "
+                                  "the drag's X edit %s, the CC's value %s (CC %.4f, panel %.4f)\n", lapsed ? "lapsed" : "open",
+                                  vst.handler.nested, vst.handler.stray, vst.handler.outside, int (vst.handler.open.size()),
+                                  panelTold ? "reached the host" : "did not reach the host",
+                                  told ? "is the host's last" : "is not the host's last", ccX, panelX);
+                CHECK (!vst.handler.nested && !vst.handler.stray && !vst.handler.outside && vst.handler.open.empty());
+                CHECK (std::fabs (ccX - panelX) >= 0.02 && precondition && told);
+            });
+        };
+        run (false);
+        run (true);
+
+        // Motion X's knob held: while its edit is open, each CC value goes to the controller, and 8191 of them fill
+        // the queue. Held after a state load with no value of its own since, a CC the queue refuses still reaches the
+        // host. Released while the queue is full, its end waits, and a CC right after the release is the edit's last
+        // value, ahead of that end.
+        auto knob = [&] (bool ending) {
+            VstSynth vst;
+            loadVst (vst, mapped);
+            for (int k = 0; k < 4; ++k) processVst (vst, 256, {}, {}, nullptr);
+            withPanel (vst, [&] {
+                pumpMainThread (0.1);
+                auto settle = [&] {
+                    for (int i = 0; i < 10; ++i) processVst (vst, 128, {}, {}, nullptr), pumpMainThread (0.05);
+                };
+                if (!ending)
+                {
+                    vstMouse (1, motionX.x, motionX.y);
+                    vstMouse (0, motionX.x, motionX.y);
+                    vstMouse (1, motionX.x, motionX.y - 10);
+                    vstMouse (2, motionX.x, motionX.y - 10);
+                    settle();
+                    loadVst (vst, mapped); // the knob's panel edits are discarded
+                    settle();
+                }
+                vst.handler.edits.clear();
+                vstMouse (1, motionX.x, motionX.y);
+                vstMouse (0, motionX.x, motionX.y);
+                if (ending) vstMouse (1, motionX.x, motionX.y - 10);
+                processVst (vst, 128, {}, {}, nullptr);
+                // The begin (and the move's value) reach the host, and the queue is empty again.
+                for (int i = 0; i < 200 && (vst.handler.open.empty() || (ending && vst.handler.edits.empty())); ++i)
+                    pumpMainThread (0.01);
+                const ParamID cc1 = vst.controllerId (1);
+                for (int sent = 0; sent < 8191;)
+                {
+                    std::vector<VstPoint> points;
+                    for (int i = 0; i < 128 && sent < 8191; ++i, ++sent) points.push_back ({ cc1, i, ccNormalized (sent % 2 ? 10 : 20) });
+                    processVst (vst, 128, points, {}, nullptr);
+                }
+                if (ending) vstMouse (2, motionX.x, motionX.y - 10);
+                processVst (vst, 128, { { cc1, 0, ccNormalized (100) } }, {}, nullptr);
+                const double ccX = normalizedX (vst);
+                if (!ending) vstMouse (2, motionX.x, motionX.y);
+                settle();
+                const int lastX = lastEdit (vst, motionXId);
+                const bool told = lastX >= 0 && std::fabs (vst.handler.edits[size_t (lastX)].second - ccX) < 1.0e-6;
+                const bool filled = vst.handler.edits.size() >= 8191; // the CC values went to the host as edits
+                if (vst.handler.nested || vst.handler.stray || vst.handler.outside || !vst.handler.open.empty() || !told || !filled)
+                    std::fprintf (stderr, "8m %s: %d nested begins, %d stray ends, %d values outside, %d left open, %zu edits, "
+                                  "the CC's value %s (CC %.4f, host %.4f)\n", ending ? "ending" : "after a load",
+                                  vst.handler.nested, vst.handler.stray, vst.handler.outside, int (vst.handler.open.size()),
+                                  vst.handler.edits.size(), told ? "is the host's last" : "is not the host's last", ccX,
+                                  lastX >= 0 ? vst.handler.edits[size_t (lastX)].second : -1.0);
+                CHECK (!vst.handler.nested && !vst.handler.stray && !vst.handler.outside && vst.handler.open.empty());
+                CHECK (told && filled);
+            });
+        };
+        knob (false);
+        knob (true);
+        std::printf ("ok  a learned CC on a dragged parameter while the queue to the controller is full is the host's last value\n");
     }
 #endif
 

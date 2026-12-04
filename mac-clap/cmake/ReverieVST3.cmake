@@ -108,7 +108,12 @@ reverie_patch(processor [=[  if (!state)
 
 # The adapter ends the host edits still open only when the plug-in is really deactivated, the moment the plug-in is
 # told. It ended them on every setActive(false), even when already inactive, without telling the plug-in: a drag that
-# went on across a second deactivation then reached the host as plain values, not as an edit.
+# went on across a second deactivation then reached the host as plain values, not as an edit. And those ends never
+# overwrite the queue to the controller: pushing onto a full queue empties it. An end that has no room waits for the
+# edits queued before it, and the idle tick hands it on right after the last of those. Until then the queue is full,
+# so nothing queued later can come before it. The whole deactivation holds the idle tick's lock: a host that
+# deactivates off the main thread can't have the tick flush the plug-in's edits between its deactivate and these ends,
+# or use the process adapter while it is deleted.
 reverie_patch(processor [=[    if (_active)
     {
       _plugin->deactivate();
@@ -125,7 +130,8 @@ reverie_patch(processor [=[    if (_active)
       onEndEdit(id);
     }
     _gesturedparameters.clear();]=]
-    [=[    const bool wasActive = _active;
+    [=[    std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
+    const bool wasActive = _active;
     if (_active)
     {
       _plugin->deactivate();
@@ -141,11 +147,32 @@ reverie_patch(processor [=[    if (_active)
     {
       for (auto id : _gesturedparameters)
       {
-        onEndEdit(id);
+        if (!_queueToUI.tryPush(endEvent(id)))
+        {
+          // Full: it holds exactly the slots a full queue holds, all of them queued before this end.
+          if (_endsAfterQueued.empty()) _queuedBeforeEnds = queueSlots(_queueToUI);
+          _endsAfterQueued.push_back(id);
+        }
       }
       _gesturedparameters.clear();
     }]=]
     "the edits ended at deactivation")
+reverie_patch(processor [=[      case queueEvent::type_t::editend:
+        endEdit(n._data._id);
+        break;
+    }]=]
+    [=[      case queueEvent::type_t::editend:
+        endEdit(n._data._id);
+        break;
+    }
+    if (!_endsAfterQueued.empty() && --_queuedBeforeEnds == 0)
+    {
+      // Taken out first: the host's endEdit could deactivate the plug-in again and queue new waiting ends.
+      const auto ends = std::move(_endsAfterQueued);
+      _endsAfterQueued.clear();
+      for (auto id : ends) endEdit(id);
+    }]=]
+    "the ends that waited for a full queue")
 
 # A host may leave processing on but stop calling process (a suspended track): when no block has come for 100 ms,
 # the idle tick flushes the editor's edits on the main thread. While blocks come it takes no lock: each block drains
@@ -314,6 +341,12 @@ reverie_patch(processor "  if (busIndex == 0)  // && channel == 0) // && midiCon
 # it) are compiled from copies beside this header, so they include it rather than the original.
 set(class_src "${adapter_src}/wrapasvst3.h")
 file(READ "${class_src}" class)
+# The audio thread's edits to the controller go in only when the queue has room: a full queue refuses them (Reverie
+# tries again) instead of being emptied.
+reverie_patch(class "  static FUnknown *createInstance(void *context);"
+    [=[  static FUnknown *createInstance(void *context);
+  bool tryQueueEdit(const queueEvent &edit) { return _queueToUI.tryPush(edit); }]=]
+    "the VST3 controller edit queue")
 reverie_patch(class "  std::atomic<int64_t> _presetIndexInEffect{-1};"
     [=[  std::atomic<int64_t> _presetIndexInEffect{-1};
 
@@ -326,7 +359,14 @@ reverie_patch(class "  std::atomic<int64_t> _presetIndexInEffect{-1};"
   std::atomic<double> _adoptRate{48000.0};
   std::atomic<int64_t> _hostPick{-1};
   std::atomic<int64_t> _selectorMovedTo{-1};
-  std::atomic<uint64_t> _selectorSettleUntil{0};]=]
+  std::atomic<uint64_t> _selectorSettleUntil{0};
+
+  // Reverie: the edits a deactivation ended while the queue to the controller was full, and how many queued events
+  // the idle tick hands on before them. Both are used under _mainThreadLock only.
+  template <typename T, uint32_t Q>
+  static constexpr uint32_t queueSlots(const ClapWrapper::detail::shared::fixedqueue<T, Q> &) { return Q - 1; }
+  std::vector<clap_id> _endsAfterQueued;
+  uint32_t _queuedBeforeEnds = 0;]=]
     "the VST3 wrapper's members")
 set(entry_src "${adapter_src}/wrapasvst3_entry.cpp")
 file(READ "${entry_src}" entry)
@@ -441,8 +481,45 @@ reverie_patch(events [=[    if (doProcess)
     }]=]
     "the VST3 output silence flags")
 
+# A long drag can fill the queue to the controller before the host's idle tick runs. Pushing onto a full queue empties
+# it: the drag's begin went with it, and the host was told an end for an edit it never saw begin. The gesture's begin,
+# its values and its end go to the controller only when the queue has room. Otherwise the process adapter refuses the
+# event, and Reverie tries it again. The adapter counts a gesture as begun or ended only once its event is queued.
+reverie_patch(events [=[        if (std::find(_gesturedParameters->begin(), _gesturedParameters->end(), param_id) !=
+            _gesturedParameters->end())
+        {
+          if (_automation) _automation->onPerformEdit(ev);
+        }]=]
+    [=[        const bool toController = _automation &&
+            std::find(_gesturedParameters->begin(), _gesturedParameters->end(), param_id) != _gesturedParameters->end();
+        if (toController && !static_cast<ClapAsVst3 *>(_automation)->tryQueueEdit(valueEvent(ev)))
+          return false;]=] "the VST3 edit values")
+reverie_patch(events [=[        _gesturedParameters->push_back(param->getInfo().id);
+        if (_automation) _automation->onBeginEdit(param->getInfo().id);]=]
+    [=[        const auto id = param->getInfo().id;
+        if (_automation && !static_cast<ClapAsVst3 *>(_automation)->tryQueueEdit(beginEvent(id)))
+          return false;
+        _gesturedParameters->push_back(id);]=] "the VST3 gesture start")
+reverie_patch(events [=[        auto n =
+            std::remove(_gesturedParameters->begin(), _gesturedParameters->end(), param->getInfo().id);
+        if (n != _gesturedParameters->end())
+        {
+          _gesturedParameters->erase(n, _gesturedParameters->end());
+          if (_automation) _automation->onEndEdit(param->getInfo().id);
+        }]=]
+    [=[        const auto id = param->getInfo().id;
+        auto first = std::find(_gesturedParameters->begin(), _gesturedParameters->end(), id);
+        if (first != _gesturedParameters->end())
+        {
+          if (_automation && !static_cast<ClapAsVst3 *>(_automation)->tryQueueEdit(endEvent(id)))
+            return false;
+          _gesturedParameters->erase(std::remove(first, _gesturedParameters->end(), id), _gesturedParameters->end());
+        }]=] "the VST3 gesture end")
+
 # Preserve upstream relative includes without putting its process.h ahead of the Windows SDK.
 string(REPLACE "#include \"" "#include \"detail/vst3/" events "${events}")
+# Both the process adapter and the idle flush pass their owning ClapAsVst3 as the automation receiver.
+string(PREPEND events "#include \"wrapasvst3.h\"\n")
 string(REPLACE "\"detail/vst3/process.h\"" "\"reverie_vst3_process.h\"" events "${events}")
 set(adapted_events "${CMAKE_CURRENT_BINARY_DIR}/reverie_vst3_events.cpp")
 file(CONFIGURE OUTPUT "${adapted_events}" CONTENT "${events}" @ONLY)

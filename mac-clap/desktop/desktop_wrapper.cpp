@@ -443,10 +443,93 @@ struct SafeOutputEvents
         {
             state = GestureState::Ending;
             dp->retryGestureEnds = true;
-            if (!dp->pendingGestureFlush.exchange (true, std::memory_order_acq_rel) && dp->realHost->request_callback)
-                dp->realHost->request_callback (dp->realHost);
+            requestRetry();
         }
         return ok;
+    }
+
+    void requestRetry()
+    {
+        if (!dp->pendingGestureFlush.exchange (true, std::memory_order_acq_rel) && dp->realHost->request_callback)
+            dp->realHost->request_callback (dp->realHost);
+    }
+
+    // The panel's edits, in their order. A begin the host has no room for leaves the drag's gesture lapsed: its next
+    // value begins the edit. If the end of its last edit is still waiting, that edit goes on instead.
+    void panelBegin (clap_id id)
+    {
+        const int idx = dp->findParamIndex (id);
+        if (idx < 0) return;
+        dp->endHeld[size_t (idx)] = 0; // a release still waiting behind a held value: the edit goes on
+        if (pushGesture (0, id, true)) return;
+        auto& state = dp->openGestures[size_t (idx)];
+        if (state == GestureState::Closed) state = GestureState::Lapsed;
+        else if (state == GestureState::Ending) state = GestureState::Open;
+    }
+
+    // A value is held until the host takes it. A newer value of the same parameter replaces it.
+    void panelValue (clap_id id, double value, uint64_t sequence)
+    {
+        const int idx = dp->findParamIndex (id);
+        if (idx < 0) return;
+        dp->valueHeld[size_t (idx)] = 1;
+        dp->heldValue[size_t (idx)] = value;
+        dp->heldSequence[size_t (idx)] = sequence;
+        retryHeld (size_t (idx));
+    }
+
+    // A release waits behind its parameter's held value.
+    void panelEnd (clap_id id)
+    {
+        const int idx = dp->findParamIndex (id);
+        if (idx < 0) return;
+        if (dp->valueHeld[size_t (idx)])
+        {
+            dp->endHeld[size_t (idx)] = 1;
+            retryHeld (size_t (idx));
+        }
+        else
+            pushGesture (0, id, false);
+    }
+
+    bool retryHeld (size_t idx)
+    {
+        const clap_id id = dp->params[idx].id;
+        if (dp->valueHeld[idx])
+        {
+            const bool current = dp->heldSequence[idx] ? reverie::currentPanelEdit (dp->inner, dp->heldSequence[idx])
+                                                       : reverie::loadsSoFar (dp->inner) == dp->heldLoads[idx];
+            if (current && !pushParamValue (0, id, dp->heldValue[idx]))
+            {
+                dp->heldEditsWaiting = true;
+                requestRetry();
+                return false;
+            }
+            dp->valueHeld[idx] = 0;
+        }
+        if (dp->endHeld[idx])
+        {
+            dp->endHeld[idx] = 0;
+            pushGesture (0, id, false); // one the host refuses is retried as Ending
+        }
+        return true;
+    }
+
+    // A value the plug-in reported, held as its parameter's latest: a state or preset load after this drops it.
+    void holdReported (size_t idx, double value)
+    {
+        dp->valueHeld[idx] = 1;
+        dp->heldValue[idx] = value;
+        dp->heldSequence[idx] = 0;
+        dp->heldLoads[idx] = reverie::loadsSoFar (dp->inner);
+    }
+
+    void retryHeldEdits()
+    {
+        if (!dp->heldEditsWaiting || !hostOut) return;
+        dp->heldEditsWaiting = false;
+        for (size_t i = 0; i < dp->params.size(); ++i)
+            if (dp->valueHeld[i] || dp->endHeld[i]) retryHeld (i);
     }
 
     void retryEnds()
@@ -504,17 +587,39 @@ struct SafeOutputEvents
     // blocks later, over newer values. CLAP: bracketed as one edit, as FL Studio needs to record it.
     bool pushReported (uint32_t time, clap_id id, double value)
     {
-        if (!kVst3) return pushParamValue (time, id, value);
         if (!dp || !hostOut || !hostOut->try_push) return false;
         const int idx = dp->findParamIndex (id);
         if (idx < 0) return false;
+        // A value of this parameter still waits for room: this newer value takes its place, so the host never ends
+        // on the older one.
+        if (dp->valueHeld[size_t (idx)])
+        {
+            holdReported (size_t (idx), value);
+            retryHeld (size_t (idx));
+            return true;
+        }
+        if (!kVst3) return pushParamValue (time, id, value);
         const auto& p = dp->params[size_t (idx)];
         clap_event_param_value_t ev {};
         ev.header = { sizeof (ev), clampTime (time), CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 };
         ev.param_id = id;
         ev.note_id = ev.port_index = ev.channel = ev.key = -1;
         ev.value = std::clamp (std::isfinite (value) ? value : p.defVal, p.minVal, p.maxVal);
-        return pushRaw (&ev.header);
+        if (pushRaw (&ev.header)) return true;
+        // A parameter in a host edit (the panel drags it, or the release that ends the edit still waits) has its
+        // values go to the controller, whose queue can be full. The value is held then, as the edit's latest, and a
+        // waiting end goes behind it.
+        auto& state = dp->openGestures[size_t (idx)];
+        if (state != GestureState::Open && state != GestureState::Ending) return false;
+        if (state == GestureState::Ending)
+        {
+            state = GestureState::Open;
+            dp->endHeld[size_t (idx)] = 1;
+        }
+        holdReported (size_t (idx), value);
+        dp->heldEditsWaiting = true;
+        requestRetry();
+        return true;
     }
 
     static bool CLAP_ABI tryPushCb (const clap_output_events_t* list, const clap_event_header_t* h)
@@ -600,6 +705,7 @@ void drainUiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_inp
                            bool processingAudio)
 {
     out.retryEnds();
+    out.retryHeldEdits();
     merged.reset (in);
 
     // 0. Notes and MIDI a zero-sample VST3 call held over: at this block's start.
@@ -626,13 +732,13 @@ void drainUiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_inp
         const auto uev = *control;
         dp.uiToAudio.pop();
         if (uev.kind == UiEventKind::GestureBegin)
-            out.pushGesture (0, uev.paramId, true);
+            out.panelBegin (uev.paramId);
         else if (uev.kind == UiEventKind::GestureEnd)
-            out.pushGesture (0, uev.paramId, false);
+            out.panelEnd (uev.paramId);
         else if (reverie::currentPanelEdit (dp.inner, uev.sequence))
         {
             merged.addInjected (uev, dp.inner);
-            out.pushParamValue (0, uev.paramId, uev.value);
+            out.panelValue (uev.paramId, uev.value, uev.sequence);
         }
     }
 
@@ -645,7 +751,7 @@ void drainUiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_inp
             const uint8_t flags = dp.spillFlags[i].exchange (0, std::memory_order_acq_rel);
             if (!flags) continue;
             const clap_id id = dp.params[i].id;
-            if (flags & 1) out.pushGesture (0, id, true);
+            if (flags & 1) out.panelBegin (id);
             if (flags & 2)
             {
                 // Seqlock read matching spill(Value): even sequence means committed (value, sequence) pair.
@@ -663,10 +769,10 @@ void drainUiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_inp
                 if (reverie::currentPanelEdit (dp.inner, value.sequence))
                 {
                     merged.addInjected (value, dp.inner);
-                    out.pushParamValue (0, id, value.value);
+                    out.panelValue (id, value.value, value.sequence);
                 }
             }
-            if (flags & 4) out.pushGesture (0, id, false);
+            if (flags & 4) out.panelEnd (id);
         }
     }
 
@@ -1123,6 +1229,11 @@ bool CLAP_ABI wrapInit (const clap_plugin_t* p)
         }
     }
     dp.openGestures.assign (dp.params.size(), GestureState::Closed);
+    dp.valueHeld.assign (dp.params.size(), 0);
+    dp.endHeld.assign (dp.params.size(), 0);
+    dp.heldValue.assign (dp.params.size(), 0.0);
+    dp.heldSequence.assign (dp.params.size(), 0);
+    dp.heldLoads.assign (dp.params.size(), 0);
     dp.spillFlags.reset (new std::atomic<uint8_t>[dp.params.size()]);
     dp.spillValues.reset (new std::atomic<double>[dp.params.size()]);
     dp.spillSequences.reset (new std::atomic<uint64_t>[dp.params.size()]);

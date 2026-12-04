@@ -76,6 +76,7 @@ struct Plugin
     ParameterValue values[paramCount];
     uint64_t lastPanelEdit = 0; // main thread
     std::atomic<uint64_t> discardedPanelEdits { 0 };
+    std::atomic<uint64_t> loads { 0 }; // states and sounds loaded, counted
     std::atomic<bool> mainChanged { false };
     float applied[paramCount] {};
     Telemetry telemetry;
@@ -338,6 +339,7 @@ bool readAll (const clap_istream* s, void* data, uint64_t size)
 void setAll (Plugin& p, const float* values)
 {
     p.discardedPanelEdits.store (p.lastPanelEdit, std::memory_order_release);
+    p.loads.fetch_add (1, std::memory_order_release);
     p.outgoing.clear();
     for (int i = 0; i < paramCount; ++i)
         p.values[i].store (values[i], std::memory_order_relaxed);
@@ -688,6 +690,11 @@ void publishPanelValue (const clap_plugin_t* plugin, clap_id id, double value, u
 bool currentPanelEdit (const clap_plugin_t* plugin, uint64_t sequence)
 {
     return sequence > of (plugin).discardedPanelEdits.load (std::memory_order_acquire);
+}
+
+uint64_t loadsSoFar (const clap_plugin_t* plugin)
+{
+    return of (plugin).loads.load (std::memory_order_acquire);
 }
 
 void flushMapped (const clap_plugin_t* plugin, const clap_input_events_t* in, const clap_output_events_t* out, const MidiMapper& mapper)

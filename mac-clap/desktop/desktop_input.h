@@ -14,6 +14,7 @@ struct PanelParameter
 
 void publishPanelValue (const clap_plugin_t*, clap_id, double value, uint64_t sequence);
 bool currentPanelEdit (const clap_plugin_t*, uint64_t sequence);
+uint64_t loadsSoFar (const clap_plugin_t*); // states and sounds loaded
 
 struct MidiMapper
 {

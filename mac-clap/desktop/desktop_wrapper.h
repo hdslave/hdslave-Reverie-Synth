@@ -101,7 +101,9 @@ class PanelUI;
 struct PlatformGui;
 struct MergedInputEvents;
 
-// Lapsed: the VST3 adapter ended this gesture when the host deactivated, while a drag still holds it.
+// Lapsed: a drag holds this gesture, but the host has no edit open for it: the VST3 adapter ended it when the host
+// deactivated, or the host had no room for its begin. The drag's next value begins an edit, and its release ends one
+// only if it began.
 enum class GestureState : uint8_t { Closed, Open, Ending, Lapsed };
 
 struct DesktopPlugin
@@ -123,6 +125,15 @@ struct DesktopPlugin
     bool retryGestureEnds = false;
     std::atomic<bool> pendingGestureFlush { false };
     std::vector<GestureState> openGestures; // one host automation gesture per parameter, including both X/Y axes
+    // A value the host had no room for (the VST3 adapter's queue to the controller can fill), and a release that
+    // waits behind it: the latest value per parameter, sent again before anything after it, unless a state or preset
+    // load has discarded it since. A panel value keeps its panel edit's sequence (0 for a value the plug-in reported,
+    // a learned CC), a reported value the load count when it was held. Used by process and flush, which never run at
+    // once.
+    bool heldEditsWaiting = false;
+    std::vector<uint8_t> valueHeld, endHeld;
+    std::vector<double> heldValue;
+    std::vector<uint64_t> heldSequence, heldLoads;
 
     const clap_plugin_t* inner = nullptr;
     const clap_plugin_params_t* innerParams = nullptr;

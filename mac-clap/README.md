@@ -4,7 +4,7 @@
 
 ![Reverie’s desktop panel with its chord pads, motion lens and live output meter](assets/desktop-preview.webp)
 
-Version **0.3.13** opens at its smallest size, **960 × 648**, and keeps the panel’s 40:27 proportions when resized. The glass panorama holds the sound preset selector, MIDI Learn and the live parameter readout. The six sections below it give direct access to all 86 parameters. The sixteen pads audition the chord bank from A01 at the lower left through A16 at the upper right.
+Version **0.3.14** opens at its smallest size, **960 × 648**, and keeps the panel’s 40:27 proportions when resized. The glass panorama holds the sound preset selector, MIDI Learn and the live parameter readout. The six sections below it give direct access to all 86 parameters. The sixteen pads audition the chord bank from A01 at the lower left through A16 at the upper right.
 
 Drag or scroll a value to edit it. Shift-drag or right-drag for fine adjustments. Click a choice to advance it, double-click to restore its default, or right-click for its menu. The wheel and the arrow keys leave a control alone while you drag it. Click MIDI Learn, select a parameter and move a MIDI controller to bind it. Selecting it leaves its value as it was, even by a double-click; a later double-click still restores the default while Learn waits for the controller. MIDI Learn accepts CC 0–119. Existing assignments in the Channel Mode range are preserved when loading a project. Actual MIDI mode messages bypass parameter mappings. A learned controller sets its parameter alone: a learned CC 1, for example, no longer also moves Motion Y. Learning the sustain pedal while it is down lets go of the notes it holds.
 
@@ -28,12 +28,12 @@ Desktop can import raw MPC Sample and SP-16 states saved with the Original progr
 
 ## Download and install
 
-The desktop downloads are version **0.3.13**. Each ZIP contains CLAP, VST3 and four optional VST3 pad preset files. All 25 sounds are available in Reverie’s preset menu.
+The desktop downloads are version **0.3.14**. Each ZIP contains CLAP, VST3 and four optional VST3 pad preset files. All 25 sounds are available in Reverie’s preset menu.
 
-| Platform | Version 0.3.13 download | VST3 installation folder | CLAP installation folder |
+| Platform | Version 0.3.14 download | VST3 installation folder | CLAP installation folder |
 | --- | --- | --- | --- |
-| macOS 11 or later, Apple Silicon or Intel | [macOS ZIP](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.13/Reverie-0.3.13-macOS-universal.zip) | `~/Library/Audio/Plug-Ins/VST3` | `~/Library/Audio/Plug-Ins/CLAP` |
-| Windows x64 | [Windows ZIP](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.13/Reverie-0.3.13-Windows-x64.zip) | `C:\Program Files\Common Files\VST3` | `C:\Program Files\Common Files\CLAP` |
+| macOS 11 or later, Apple Silicon or Intel | [macOS ZIP](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.14/Reverie-0.3.14-macOS-universal.zip) | `~/Library/Audio/Plug-Ins/VST3` | `~/Library/Audio/Plug-Ins/CLAP` |
+| Windows x64 | [Windows ZIP](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.14/Reverie-0.3.14-Windows-x64.zip) | `C:\Program Files\Common Files\VST3` | `C:\Program Files\Common Files\CLAP` |
 
 Quit your DAW and extract the ZIP. For VST3, copy the entire `Reverie.vst3` bundle or folder. For CLAP, copy `Reverie.clap`. Create the installation folder if needed. In FL Studio, reopen the app, go to **Options → Manage plugins → Find installed plugins**, then add **hdslave Reverie** as a generator. The macOS downloads are ad-hoc signed and unnotarized.
 
@@ -95,7 +95,7 @@ Run `host_test` with the CLAP bundle or file path to check parameters, state imp
 - notes and controllers in zero-sample calls, which come ahead of the next block's own and end with processing, and notes in blocks with no output bus;
 - the output flags;
 - the editor's attach, resize and removal;
-- the editor driven by mouse events as a VST3 host's window delivers them: edits while the host keeps Reverie inactive, edits that go out with the next block while the host processes, an overfull edit queue, a host that hands user edits back late, and panel presets, which hold while a host still sends its earlier programs;
+- the editor driven by mouse events as a VST3 host's window delivers them: edits while the host keeps Reverie inactive, edits that go out with the next block while the host processes, an overfull edit queue, a host whose idle tick falls so far behind that the queue to the controller fills (mid-drag, across a deactivation, and while a learned controller moves the dragged parameter), a host that hands user edits back late, and panel presets, which hold while a host still sends its earlier programs;
 - the sustain pedal learned while it is down.
 
 Several clap-wrapper files are compiled from patched copies. `cmake/ReverieVST3.cmake` explains each patch. CMake 3.27 or later is needed for the VST3.
