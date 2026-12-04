@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <utility>
 
 namespace hdslave_desktop
 {
@@ -638,6 +639,7 @@ void PanelUI::applyAbsoluteSpot (int tileIdx, const hdslave_tile_hotspot_t& spot
 void PanelUI::mouseDown (float x, float y, int button, uint32_t mods, int clicks)
 {
     if (drag_ != Drag::None) return;
+    const int learnPicked = std::exchange (learnPicked_, -1);
     fullDirty_ = true;
     endWheelGesture();
     downX_ = lastX_ = x;
@@ -788,9 +790,15 @@ void PanelUI::mouseDown (float x, float y, int button, uint32_t mods, int clicks
         if (learning == DesktopPlugin::kLearnArmedNoParam)
         {
             p_->midiLearnTarget.store (spot.param_id, std::memory_order_release);
+            learnPicked_ = pIdx;
             return;
         }
-        if (learning == spot.param_id && clicks >= 2) return; // the second press of a double-click that picked it
+        // The further presses of the double-click that picked it. A later double-click still resets the control.
+        if (learning == spot.param_id && clicks >= 2 && learnPicked == pIdx)
+        {
+            learnPicked_ = pIdx;
+            return;
+        }
     }
 
     // A right click opens the menu on release. Dragging instead edits at fine resolution.

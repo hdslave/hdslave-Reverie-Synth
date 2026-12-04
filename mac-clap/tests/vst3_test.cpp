@@ -1972,8 +1972,36 @@ int main (int argc, char** argv)
             vstMouse (2, motionPad.x + 54, motionPad.y - 54);
             blocks ([&] { return vst.handler.ends == ends + 4; });
             CHECK (vst.handler.begins == begins + 4 && vst.handler.ends == ends + 4);
+
+            // The host deactivates, the drag goes on while it is inactive, and the host calls setActive(false) once
+            // more (as after a failed setActive(true)). The edits the drag reopened stay open until its release.
+            const int begins2 = vst.handler.begins, ends2 = vst.handler.ends;
+            vstMouse (0, motionPad.x, motionPad.y);
+            vstMouse (1, motionPad.x + 20, motionPad.y - 20);
+            blocks ([&] { return vst.handler.begins == begins2 + 2; });
+            vst.processor->setProcessing (false);
+            vst.component->setActive (false);
+            pumpMainThread (0.05);
+            vstMouse (1, motionPad.x + 40, motionPad.y - 40);
+            pumpMainThread (0.3); // the idle tick hands the inactive plug-in's edits to the host
+            CHECK (vst.handler.begins == begins2 + 4 && vst.handler.ends == ends2 + 2);
+            vst.component->setActive (false);
+            pumpMainThread (0.05);
+            vst.start();
+            vst.handler.edits.clear();
+            vstMouse (1, motionPad.x + 10, motionPad.y - 10);
+            blocks ([&] { return !vst.handler.edits.empty(); });
+            bool toldAgain = false;
+            for (const auto& [id, value] : vst.handler.edits) toldAgain |= id == motionXId;
+            if (!toldAgain || vst.handler.begins != begins2 + 4 || vst.handler.ends != ends2 + 2)
+                std::fprintf (stderr, "8k: after a second deactivate %d begins, %d ends, Motion X %s\n",
+                              vst.handler.begins - begins2, vst.handler.ends - ends2, toldAgain ? "told" : "not told");
+            CHECK (toldAgain && vst.handler.begins == begins2 + 4 && vst.handler.ends == ends2 + 2);
+            vstMouse (2, motionPad.x + 10, motionPad.y - 10);
+            blocks ([&] { return vst.handler.ends == ends2 + 4; });
+            CHECK (vst.handler.begins == begins2 + 4 && vst.handler.ends == ends2 + 4);
         });
-        std::printf ("ok  a drag held while the host deactivates goes on as one edit per axis and ends\n");
+        std::printf ("ok  a drag held across host deactivations, even a repeated one, goes on as one edit per axis and ends\n");
     }
 #endif
 

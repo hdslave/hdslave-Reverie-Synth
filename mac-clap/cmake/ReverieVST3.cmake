@@ -106,6 +106,47 @@ reverie_patch(processor [=[  if (!state)
 ]=]
     "the VST3 idle attachment")
 
+# The adapter ends the host edits still open only when the plug-in is really deactivated, the moment the plug-in is
+# told. It ended them on every setActive(false), even when already inactive, without telling the plug-in: a drag that
+# went on across a second deactivation then reached the host as plain values, not as an edit.
+reverie_patch(processor [=[    if (_active)
+    {
+      _plugin->deactivate();
+    }
+    _active = false;
+    delete _processAdapter;
+    _processAdapter = nullptr;
+
+    // if the plugin didn't emit GESTURE_END for parameters still being edited,
+    // end those edits towards the host now - otherwise the stale ids would
+    // suppress host parameter changes after reactivation
+    for (auto id : _gesturedparameters)
+    {
+      onEndEdit(id);
+    }
+    _gesturedparameters.clear();]=]
+    [=[    const bool wasActive = _active;
+    if (_active)
+    {
+      _plugin->deactivate();
+    }
+    _active = false;
+    delete _processAdapter;
+    _processAdapter = nullptr;
+
+    // if the plugin didn't emit GESTURE_END for parameters still being edited,
+    // end those edits towards the host now - otherwise the stale ids would
+    // suppress host parameter changes after reactivation
+    if (wasActive)
+    {
+      for (auto id : _gesturedparameters)
+      {
+        onEndEdit(id);
+      }
+      _gesturedparameters.clear();
+    }]=]
+    "the edits ended at deactivation")
+
 # A host may leave processing on but stop calling process (a suspended track): when no block has come for 100 ms,
 # the idle tick flushes the editor's edits on the main thread. While blocks come it takes no lock: each block drains
 # the editor's edits itself, and a flush between them would hold the audio thread up. A zero-sample process call

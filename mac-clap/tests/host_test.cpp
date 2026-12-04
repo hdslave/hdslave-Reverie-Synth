@@ -808,11 +808,27 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, boo
         click (205, 112);
         dbg->ui_mouse (plug, 0, 205 * 1.5f, 112 * 1.5f, 0, 0, 0, 2); // a double-click's second press
         dbg->ui_mouse (plug, 2, 205 * 1.5f, 112 * 1.5f, 0, 0, 0, 2);
+        process (&inEv);
+        const bool picked = ctx.edited.empty() && value (1) == key;
+        const double pickedKey = value (1);
+        // While Learn waits for a controller, a later double-click still resets Key (its first press steps it).
+        setParam (1, 5);
+        click (205, 112);
+        dbg->ui_mouse (plug, 0, 205 * 1.5f, 112 * 1.5f, 0, 0, 0, 2);
+        dbg->ui_mouse (plug, 2, 205 * 1.5f, 112 * 1.5f, 0, 0, 0, 2);
+        process (&inEv);
+        const double later = value (1);
+        setParam (1, key);
         click (465, 33);
         process (&inEv);
-        if (!ctx.edited.empty() || value (1) != key)
+        if (!picked)
         {
-            std::fprintf (stderr, "FAIL: picking Key for MIDI Learn changed it (%g to %g)\n", key, value (1));
+            std::fprintf (stderr, "FAIL: picking Key for MIDI Learn changed it (%g to %g)\n", key, pickedKey);
+            return false;
+        }
+        if (later != 0)
+        {
+            std::fprintf (stderr, "FAIL: a later double-click left Key, which MIDI Learn waits for, at %g\n", later);
             return false;
         }
 

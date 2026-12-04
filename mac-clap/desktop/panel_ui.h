@@ -143,6 +143,7 @@ private:
     hdslave_tile_hotspot_t hoverSpot_ {};
     int hoverParam_ = -1;
     int lastTouched_ = -1;
+    int learnPicked_ = -1; // the control the last press picked for MIDI Learn, while its clicks go on
 
     // Wheel gesture state
     int wheelParam_ = -1;
