@@ -122,6 +122,18 @@ The ARMv7 renderer loads four successive wavetable positions in pairs. Event fra
 
 The ARM comparison covers all 74 reference audio hashes, ten panel captures and 240 animated frames with dirty rectangles. Run `make test-sp16-reverb` in the unit toolchain image to check the first reflections of a very quiet impulse with gradual underflow and with subnormal flushing. The sp16.22 and sp16.23 plug-in SHA-256 values are `5c2cb7b00a5a6d961e0a667e9ca14d64f70f0cc191457817d1bf3637da99a39a` and `334db341025a13235e75bc294024fe49a2bc9adbb3a66b7d4789ad4d2dc27bc3`.
 
+### Panel paints after sp16.23
+
+The panel draws a frame into its own buffer and copies the rows that differ from the host's surface, which sets the dirty rectangle. Those rows were found with `memcmp`. The unit's glibc 2.13 compares a byte at a time, and that was 64% of a live frame: 585,247 of 913,433 guest instructions. `rowDiffers` in `src/screen_sp16.cpp` compares sixteen pixels a step with NEON and gives the same answer.
+
+| Paint | sp16.23 | Current |
+|---|---:|---:|
+| Live frame, a key struck twice a second | 913,433 | 577,556 |
+| Frame after a selector turn | 2,429,058 | 1,894,329 |
+| Frame while a touch drags | 1,102,561 | 756,366 |
+
+The counts are guest instructions for one `render` call of the unit object under qemu-arm as a Cortex-A9, a paint every 40 ms. All 76 paints of the comparison matched pixel for pixel, with the same dirty rectangles. They are not times on a unit.
+
 ### Reproduce the comparison
 
 Run these commands inside the unit toolchain image after generating the artwork as described in the [build instructions](../README.md#build-and-check-the-sp-16-clap). `tests/fingerprint-sp16.txt` was generated from the exact bundled binary, SHA-256 `18bf21a66f12e5f8d268a213ff180598735171fd0b467ec486bb4a2f41d40893`. The sp16.21 binary measured above has SHA-256 `94b90b2ee797bb89007ffa8755a27a87705ba7d69ff31a6f3a7b749bf0c76c8c`.

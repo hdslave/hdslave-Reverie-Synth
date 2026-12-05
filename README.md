@@ -505,6 +505,8 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 Against the published sp16.22 build, sp16.23 used 6.7% fewer ARM instructions on a sustained 24-voice chord and 5.1% fewer in the peak callback when replacing five chords at once. The comparisons used 64-frame callbacks under Cortex-A9 emulation. [Benchmark and audio comparison](docs/sp16-software-map.md#further-reductions-against-sp1622)
 
+After sp16.23, a moving panel frame costs about a third less. In a Cortex-A9 paint fixture (a key struck twice a second, a paint every 40 ms) live frames averaged 577,556 guest instructions, down from 913,433, and a frame after a selector turn 1,894,329, down from 2,429,058. All 76 paints of the comparison matched pixel for pixel, with the same dirty rectangles. The panel finds its changed rows sixteen pixels at a time instead of through the unit's byte-wise `memcmp`.
+
 The SP-16 polyphony benchmark runs at 44.1 kHz in 64-frame callbacks. Against sp16.20, sp16.21 used 41% fewer Cortex-A9 guest instructions with 24 sustained voices and 41% fewer in the peak callback when five chords were replaced together. Hardware underrun rates for this release still need a unit comparison. [Measurements and reproduction steps](docs/sp16-software-map.md#measured-polyphony-cost)
 
 Moving Perform frames in the Cortex-A9 renderer fixture averaged 842,629 guest instructions in 0.4.4-sp16.16, down from 1,616,041. All 421 reference frames matched pixel for pixel.

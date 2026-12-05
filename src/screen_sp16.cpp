@@ -3,10 +3,39 @@
 #include "presets.h"
 #include "sp16_art.h"
 
+#if defined (__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace reverie
 {
 namespace
 {
+// Whether two rows of pixels differ: memcmp's answer, sixteen pixels to a step. The unit's C library compares a
+// byte at a time, which was most of a paint.
+inline bool rowDiffers (const uint32_t* a, const uint32_t* b, int count)
+{
+#if defined (__ARM_NEON)
+    int i = 0;
+    for (; i + 16 <= count; i += 16)
+    {
+        uint32x4_t differing = veorq_u32 (vld1q_u32 (a + i), vld1q_u32 (b + i));
+        differing = vorrq_u32 (differing, veorq_u32 (vld1q_u32 (a + i + 4), vld1q_u32 (b + i + 4)));
+        differing = vorrq_u32 (differing, veorq_u32 (vld1q_u32 (a + i + 8), vld1q_u32 (b + i + 8)));
+        differing = vorrq_u32 (differing, veorq_u32 (vld1q_u32 (a + i + 12), vld1q_u32 (b + i + 12)));
+        const uint64x2_t halves = vreinterpretq_u64_u32 (differing);
+        if ((vgetq_lane_u64 (halves, 0) | vgetq_lane_u64 (halves, 1)) != 0)
+            return true;
+    }
+    for (; i < count; ++i)
+        if (a[i] != b[i])
+            return true;
+    return false;
+#else
+    return std::memcmp (a, b, (size_t) count * sizeof (uint32_t)) != 0;
+#endif
+}
+
 using namespace hdui;
 using namespace ParamId;
 
@@ -479,7 +508,7 @@ uint32_t Sp16Screen::renderV2 (uint32_t* dstPixels, uint16_t width, uint16_t hei
     {
         const uint32_t* row = pixels.data() + y * w;
         uint32_t* out = dstPixels + y * stride;
-        if (full || std::memcmp (row, out, w * sizeof (uint32_t)) != 0)
+        if (full || rowDiffers (row, out, w))
         {
             std::copy_n (row, w, out);
             if (y < minY) minY = y;
