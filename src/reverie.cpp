@@ -156,6 +156,10 @@ struct Plugin
     std::atomic<bool> sp16Moving { true };
     bool shownMoodOn = false;
     bool motionGestureOpen = false;
+    // clap.state's mark_dirty. A host may save only a state marked dirty, and may not count the page's own value
+    // reports as a change of state, so a page edit is marked: a Motion drag once it ends, a sound at once.
+    const clap_host_state* hostState = nullptr;
+    bool sp16Unsaved = false; // main thread
     enum class ScreenEvKind : uint8_t { GestureBegin, ParamValue, GestureEnd };
     struct ScreenEv { ScreenEvKind kind; uint32_t paramId; float value; };
     static constexpr uint32_t screenQueueMask = 255;
@@ -685,6 +689,7 @@ bool pluginInit (const clap_plugin* plugin)
     if (s16 != nullptr && s16->struct_size >= sizeof (sixteen_host_screen_t) && s16->version >= SIXTEEN_SCREEN_VERSION)
         p.hostScreen16 = s16;
     p.hostTimer = static_cast<const clap_host_timer_support_t*> (p.host->get_extension (p.host, CLAP_EXT_TIMER_SUPPORT));
+    p.hostState = static_cast<const clap_host_state*> (p.host->get_extension (p.host, CLAP_EXT_STATE));
 #endif
     return true;
 }
@@ -976,6 +981,16 @@ void wakeSp16 (Plugin& p)
         p.host->request_process (p.host);
 }
 
+// The page's unmarked edits mark the host's state dirty, once no Motion drag is open.
+void markSp16Edits (Plugin& p)
+{
+    if (! p.sp16Unsaved || p.motionGestureOpen)
+        return;
+    p.sp16Unsaved = false;
+    if (p.hostState != nullptr && p.hostState->mark_dirty != nullptr)
+        p.hostState->mark_dirty (p.host);
+}
+
 bool applySp16Edits (Plugin& p, bool nextMotionDrag, const hdui::Edits& edits)
 {
     const int progressionBefore = selectedProgression (p.values);
@@ -1024,6 +1039,8 @@ bool applySp16Edits (Plugin& p, bool nextMotionDrag, const hdui::Edits& edits)
         if (p.hostParams->request_flush != nullptr)
             p.hostParams->request_flush (p.host);
     }
+    p.sp16Unsaved |= changed;
+    markSp16Edits (p);
     return changed || gestureChanged;
 }
 
@@ -1049,6 +1066,7 @@ void sp16CloseCommon (Plugin& p)
         p.hostParams->request_flush (p.host);
     if (p.audition.exchange (0, std::memory_order_acq_rel) != 0 || (needFlush && p.active))
         wakeSp16 (p);
+    markSp16Edits (p); // a Motion drag the closing page ended
 }
 
 void pluginOnTimer (const clap_plugin* plugin, clap_id timerId)
@@ -1061,8 +1079,12 @@ const clap_plugin_timer_support_t timerExtension { pluginOnTimer };
 
 void loadSp16Sound (const clap_plugin* plugin, int sound)
 {
-    if (sound >= 0)
-        presetFromLocation (plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, presetTable[sound].key);
+    if (sound >= 0 && presetFromLocation (plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, presetTable[sound].key))
+    {
+        auto& p = of (plugin);
+        p.sp16Unsaved = true; // the sound the page picked (a host's own preset load is the host's to mark)
+        markSp16Edits (p);
+    }
 }
 
 bool sp16TouchCommon (const void* plugin, int32_t phase, int32_t x, int32_t y, bool suggest)

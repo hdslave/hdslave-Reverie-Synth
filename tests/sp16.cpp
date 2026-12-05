@@ -338,6 +338,149 @@ void checkUndertowAudio (const clap_plugin_factory_t& factory)
     touch.stop();
     host.stop();
 }
+
+// An SP-16 host that saves a plug-in's state only once it is marked dirty (freesp16 0.4.1) does not count the
+// panel's own value reports as a change of state. So the panel calls clap.state's mark_dirty for what it changes: once
+// a Motion drag ends (never while the finger moves), once a sound is loaded from a tile, an arrow or the selector, and
+// once for a drag the closing panel ends. Tabs, sections, the selector's banks, auditioned chords, opening and closing
+// the panel, the host's own edits and preset loads, and playing mark nothing.
+int saveMarkFailures = 0, stateMarks = 0;
+#define MARK_CHECK(c) do { if (! (c)) { ++saveMarkFailures; std::printf ("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+bool checkSaveMarks (const clap_plugin_factory_t& factory)
+{
+    static const sixteen_host_screen_t screenHost { sizeof (sixteen_host_screen_t), SIXTEEN_SCREEN_VERSION, [] (const void*) {} };
+    static const clap_host_timer_support_t timerHost { [] (const clap_host*, uint32_t, clap_id* id) { return id != nullptr && (*id = 1, true); },
+                                                       [] (const clap_host*, clap_id) { return true; } };
+    static const clap_host_params paramsHost { [] (const clap_host*, clap_param_rescan_flags) {},
+                                               [] (const clap_host*, clap_id, clap_param_clear_flags) {}, [] (const clap_host*) {} };
+    static const clap_host_preset_load presetHost { [] (const clap_host*, uint32_t, const char*, const char*, int32_t, const char*) {},
+                                                    [] (const clap_host*, uint32_t, const char*, const char*) {} };
+    static const clap_host_state stateHost { [] (const clap_host*) { ++stateMarks; } };
+    clap_host host {};
+    host.clap_version = CLAP_VERSION;
+    host.name = "SP-16 save-mark test";
+    host.get_extension = [] (const clap_host*, const char* id) -> const void* {
+        if (std::strcmp (id, SIXTEEN_EXT_SCREEN_HOST) == 0) return &screenHost;
+        if (std::strcmp (id, CLAP_EXT_TIMER_SUPPORT) == 0) return &timerHost;
+        if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsHost;
+        if (std::strcmp (id, CLAP_EXT_PRESET_LOAD) == 0) return &presetHost;
+        if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateHost;
+        return nullptr;
+    };
+    host.request_process = [] (const clap_host*) {};
+    host.request_restart = [] (const clap_host*) {};
+    host.request_callback = [] (const clap_host*) {};
+    const clap_plugin* plugin = factory.create_plugin (&factory, &host, factory.get_plugin_descriptor (&factory, 0)->id);
+    assert (plugin && plugin->init (plugin));
+    const auto* v2 = static_cast<const sixteen_plugin_screen_t*> (plugin->get_extension (plugin, SIXTEEN_EXT_SCREEN));
+    const auto* params = static_cast<const clap_plugin_params_t*> (plugin->get_extension (plugin, CLAP_EXT_PARAMS));
+    const auto* presets = static_cast<const clap_plugin_preset_load*> (plugin->get_extension (plugin, CLAP_EXT_PRESET_LOAD));
+    assert (v2 && params && presets && plugin->activate (plugin, 48000.0, 1, 256) && plugin->start_processing (plugin));
+    auto value = [&] (uint32_t index) {
+        double v = 0.0;
+        assert (params->get_value (plugin, reverie::paramTable[index].id, &v));
+        return v;
+    };
+    auto touch = [&] (int phase, int x, int y) { return v2->touch (plugin, phase, x, y); };
+    auto tap = [&] (int x, int y) {
+        MARK_CHECK (touch (SIXTEEN_TOUCH_DOWN, x, y));
+        touch (SIXTEEN_TOUCH_UP, x, y);
+    };
+    clap_event_note_t note {};
+    float left[256] {}, right[256] {};
+    float* channels[2] = { left, right };
+    clap_audio_buffer_t audio {};
+    audio.channel_count = 2;
+    audio.data32 = channels;
+    clap_input_events_t in { &note, [] (const clap_input_events_t* e) -> uint32_t { return static_cast<const clap_event_note_t*> (e->ctx)->header.size != 0 ? 1 : 0; },
+                             [] (const clap_input_events_t* e, uint32_t) { return &static_cast<const clap_event_note_t*> (e->ctx)->header; } };
+    clap_output_events_t out { nullptr, [] (const clap_output_events_t*, const clap_event_header_t*) { return true; } };
+    auto play = [&] (int blocks, int event = -1) {
+        for (int b = 0; b < blocks; ++b)
+        {
+            note = {};
+            if (b == 0 && event != -1)
+                note = { { sizeof (note), 0, CLAP_CORE_EVENT_SPACE_ID, uint16_t (event), 0 }, 9, 0, 0, 60, 0.8 };
+            clap_process_t process {};
+            process.frames_count = 256;
+            process.audio_outputs = &audio;
+            process.audio_outputs_count = 1;
+            process.in_events = &in;
+            process.out_events = &out;
+            assert (plugin->process (plugin, &process) != CLAP_PROCESS_ERROR);
+        }
+    };
+    uint16_t width = 0, height = 0;
+    assert (v2->preferred_size (plugin, &width, &height));
+
+    // Opening, the tabs, the sections, the selector's banks and section push, an auditioned chord and closing: nothing.
+    v2->on_open (plugin, width, height);
+    for (int x : { 637, 724, 550 })
+        tap (x, 60);
+    tap (408, 97);
+    tap (16, 97);
+    MARK_CHECK (v2->selector_turn (plugin, 1));
+    MARK_CHECK (v2->selector_turn (plugin, -1));
+    MARK_CHECK (v2->selector_push (plugin));
+    tap (550, 60);
+    tap (52, 231);
+    play (8);
+    v2->on_close (plugin);
+    v2->on_open (plugin, width, height);
+    MARK_CHECK (stateMarks == 0);
+
+    // A drag on the Motion field: nothing while the finger moves, one mark at its release.
+    const double x0 = value (motionX), y0 = value (motionY);
+    MARK_CHECK (touch (SIXTEEN_TOUCH_DOWN, 472, 188));
+    MARK_CHECK (touch (SIXTEEN_TOUCH_MOVE, 486, 174));
+    MARK_CHECK (touch (SIXTEEN_TOUCH_MOVE, 500, 160));
+    MARK_CHECK (value (motionX) != x0 && value (motionY) != y0);
+    MARK_CHECK (stateMarks == 0);
+    MARK_CHECK (touch (SIXTEEN_TOUCH_UP, 500, 160));
+    MARK_CHECK (stateMarks == 1);
+
+    // A sound from a tile (opening the browser marks nothing), from each arrow and from the selector: one mark each.
+    const double wave = value (osc1Wave);
+    tap (638, 21);
+    MARK_CHECK (stateMarks == 1);
+    tap (242, 244); // Ethereal Vox
+    MARK_CHECK (value (osc1Wave) != wave);
+    MARK_CHECK (stateMarks == 2);
+    tap (754, 21);
+    MARK_CHECK (stateMarks == 3);
+    tap (527, 21);
+    MARK_CHECK (stateMarks == 4);
+    tap (638, 21);
+    MARK_CHECK (v2->selector_turn (plugin, 1));
+    MARK_CHECK (stateMarks == 4);
+    MARK_CHECK (v2->selector_push (plugin));
+    MARK_CHECK (stateMarks == 5);
+
+    // The host's own preset load and parameter edit (the host marks those), and a chord held for 64 blocks (16,384
+    // frames) and released: nothing.
+    MARK_CHECK (presets->from_location (plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, "glass-cathedral"));
+    clap_event_param_value edit { { sizeof (edit), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 },
+                                  reverie::paramTable[motionX].id, nullptr, -1, -1, -1, -1, 0.25 };
+    clap_input_events edits { &edit, [] (const clap_input_events*) { return 1u; },
+                              [] (const clap_input_events* e, uint32_t) { return &static_cast<const clap_event_param_value*> (e->ctx)->header; } };
+    params->flush (plugin, &edits, &out);
+    play (64, CLAP_EVENT_NOTE_ON);
+    play (16, CLAP_EVENT_NOTE_OFF);
+    MARK_CHECK (stateMarks == 5);
+
+    // A Motion drag the closing panel ends: one mark, at the close.
+    MARK_CHECK (touch (SIXTEEN_TOUCH_DOWN, 472, 188));
+    MARK_CHECK (touch (SIXTEEN_TOUCH_MOVE, 440, 210));
+    MARK_CHECK (stateMarks == 5);
+    v2->on_close (plugin);
+    MARK_CHECK (stateMarks == 6);
+
+    plugin->stop_processing (plugin);
+    plugin->deactivate (plugin);
+    plugin->destroy (plugin);
+    return saveMarkFailures == 0;
+}
 } // namespace
 
 int main (int argc, char** argv)
@@ -352,6 +495,8 @@ int main (int argc, char** argv)
     checkFactoryList (entry);
     checkPerformAnimation (*factory);
     checkUndertowAudio (*factory);
+    const bool saveMarks = checkSaveMarks (*factory);
+    std::printf ("Page edits marked for saving: %s\n", saveMarks ? "PASS" : "FAIL");
     Fixture f;
     f.attach (*factory);
     checkProgressionRecall (f);
@@ -773,7 +918,7 @@ int main (int argc, char** argv)
     f.stop();
     entry->deinit();
     dlclose (dylib);
-    if (! bothRangesMatch || ! oldChordReleased || ! retriggerKept || transitionJump > 1.0e-5f) return 1;
+    if (! saveMarks || ! bothRangesMatch || ! oldChordReleased || ! retriggerKept || transitionJump > 1.0e-5f) return 1;
     assert (checkMoodNotes());
     std::puts ("SP-16 screen v2/v1, 18 remote-controls pages, Mood, Prog banks, 88 parameters, chord pads, Motion gestures, factory discovery, bottom-row selection and wet phaser audio passed");
     return 0;
