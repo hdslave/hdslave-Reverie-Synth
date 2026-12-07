@@ -4,6 +4,8 @@
 
 ![Reverie’s desktop panel with its chord pads, motion lens and live output meter](assets/desktop-preview.webp)
 
+[Annotated desktop control guide](../docs/control-guides/desktop/README.md)
+
 Version **0.3.14** opens at its smallest size, **960 × 648**, and keeps the panel’s 40:27 proportions when resized. The glass panorama holds the sound preset selector, MIDI Learn and the live parameter readout. The six sections below it give direct access to all 86 parameters. The sixteen pads audition the chord bank from A01 at the lower left through A16 at the upper right.
 
 Drag or scroll a value to edit it. Shift-drag or right-drag for fine adjustments. Click a choice to advance it, double-click to restore its default, or right-click for its menu. The wheel and the arrow keys leave a control alone while you drag it. Click MIDI Learn, select a parameter and move a MIDI controller to bind it. Selecting it leaves its value as it was, even by a double-click; a later double-click still restores the default while Learn waits for the controller. MIDI Learn accepts CC 0–119. Existing assignments in the Channel Mode range are preserved when loading a project. Actual MIDI mode messages bypass parameter mappings. A learned controller sets its parameter alone: a learned CC 1, for example, no longer also moves Motion Y. Learning the sustain pedal while it is down lets go of the notes it holds.

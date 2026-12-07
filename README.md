@@ -17,6 +17,12 @@
   </tr>
 </table>
 
+## Annotated control guides
+
+[MPC Sample](docs/control-guides/mpc/README.md) · [SP-16](docs/control-guides/sp16/README.md) · [macOS & Windows](docs/control-guides/desktop/README.md)
+
+[![Reverie on MPC Sample with callouts for its controls](docs/control-guides/mpc/overview.webp)](docs/control-guides/mpc/README.md)
+
 | Platform | Published download | Setup and source |
 | --- | --- | --- |
 | MPC Sample | [0.6.8](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.8/Reverie-0.6.8-MPC-Sample.zip) | [MPC install](#install) · `main` |
