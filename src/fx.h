@@ -150,16 +150,30 @@ struct DelayLine
 {
     std::vector<float> buffer;
     uint32_t mask = 0, at = 0, fill = 0;
+#if defined(REVERIE_SP16) && defined(__arm__)
+    uint32_t origin = 0;
+#else
+    static constexpr uint32_t origin = 0;
+#endif
 
     void allocate (size_t minimum, size_t padding = 0) // main thread
     {
         size_t n = 16;
         while (n < minimum) n <<= 1;
         buffer.assign (n + padding, 0.0f);
+#if defined(REVERIE_SP16) && defined(__arm__)
+        // A padded feedback ring has room to start on a 32-byte cache line.
+        constexpr uintptr_t lineMask = 31u;
+        constexpr size_t alignmentSlack = lineMask / sizeof (float);
+        origin = padding < alignmentSlack ? 0u : ((uintptr_t (0) - reinterpret_cast<uintptr_t> (buffer.data())) & lineMask) / sizeof (float);
+#endif
         mask = (uint32_t) n - 1;
         at = 0;
         fill = (uint32_t) n; // zeros: silence already
     }
+    float* data() { return buffer.data() + origin; }
+    const float* data() const { return buffer.data() + origin; }
+
     void clear() { at = 0, fill = 0; }
     bool full() const { return fill > mask; }
     // `n` samples written by a block.
@@ -171,7 +185,7 @@ struct DelayLine
         const uint32_t written = fill + pushed;
         const uint32_t from = back >= 1.0f ? (uint32_t) back - 1u : 0u;
         for (uint32_t d = std::max (from, written); d <= from + 3u; ++d)
-            buffer[(at + pushed - 1u - d) & mask] = 0.0f;
+            data()[(at + pushed - 1u - d) & mask] = 0.0f;
     }
     // A fixed tap's successive read windows cover one run of stale slots, possibly across the wrap.
     void silenceStaleFixed (uint32_t back, uint32_t firstPush, uint32_t n)
@@ -182,17 +196,17 @@ struct DelayLine
         const uint32_t count = std::min (n + 3u, from + 4u - written);
         const uint32_t begin = (at + firstPush - 4u - from) & mask;
         const uint32_t first = std::min (count, mask + 1u - begin);
-        std::fill_n (buffer.data() + begin, first, 0.0f);
-        if (first < count) std::fill_n (buffer.data(), count - first, 0.0f);
+        std::fill_n (data() + begin, first, 0.0f);
+        if (first < count) std::fill_n (data(), count - first, 0.0f);
     }
-    void push (float x) { buffer[at] = x; at = (at + 1) & mask; }
+    void push (float x) { data()[at] = x; at = (at + 1) & mask; }
     // `d` samples before the newest (0 = the newest).
-    float tap (uint32_t d) const { return buffer[(at - 1u - d) & mask]; }
+    float tap (uint32_t d) const { return data()[(at - 1u - d) & mask]; }
     float tapFrac (float d) const
     {
         const uint32_t i = (uint32_t) d;
         const float f = d - (float) i;
-        return interpolate (buffer.data(), mask, at - 1u - i, f);
+        return interpolate (data(), mask, at - 1u - i, f);
     }
     static float interpolate (const float* buffer, uint32_t mask, uint32_t tap, float fraction)
     {
@@ -366,8 +380,8 @@ private:
     void run (float* l, float* r, int n)
     {
         // Both equal-length channels advance together, including when bypassed.
-        float* const left = line[0].buffer.data();
-        float* const right = line[1].buffer.data();
+        float* const left = line[0].data();
+        float* const right = line[1].data();
         const uint32_t mask = line[0].mask;
         uint32_t at = line[0].at;
         if (wet <= 0.0f)
@@ -492,7 +506,7 @@ private:
         auto& right = line[1];
         // The first tap is before the end of the ring, so this write cannot wrap.
         // The +0 additions preserve signed-zero behavior on the feedback and wet paths.
-        float* const dst = left.buffer.data() + left.at;
+        float* const dst = left.data() + left.at;
         for (int i = 0; i < n; ++i)
         {
             dst[i] = (l[i] + r[i]) * 0.5f + 0.0f;
@@ -523,8 +537,8 @@ private:
     template <bool gliding>
     void runWet (float* l, float* r, int n)
     {
-        float* const left = line[0].buffer.data();
-        float* const right = line[1].buffer.data();
+        float* const left = line[0].data();
+        float* const right = line[1].data();
         const uint32_t mask = line[0].mask;
         uint32_t at = line[0].at;
         float delay = time;
@@ -586,6 +600,13 @@ public:
 #endif
         for (int i = 0; i < lines; ++i)
             fdn[i].allocate ((size_t) (baseLength[i] * maxSize * scale) + 64, feedbackPadding);
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        for (int j = 0; j < lines; ++j)
+        {
+            feedbackAddresses[j] = reinterpret_cast<uintptr_t> (fdn[j].data());
+            feedbackMasks[j] = fdn[j].mask;
+        }
+#endif
         size_t samples = 0;
         maxDiffLength = 0;
         for (int c = 0; c < 2; ++c)
@@ -807,19 +828,53 @@ private:
         }
     }
 
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // ARMv7 has no gather instruction. Load the four taps directly into
+    // their NEON lanes without first spilling the tap values to scratch.
+    static float32x4_t readFeedback (uint32x4_t addresses)
+    {
+        uint32_t a, b, c, d;
+        asm ("vmov %0, %1, %P2" : "=r" (a), "=r" (b) : "w" (vget_low_u32 (addresses)));
+        asm ("vmov %0, %1, %P2" : "=r" (c), "=r" (d) : "w" (vget_high_u32 (addresses)));
+        float32x4_t values;
+        asm ("vld1.32 {%e0[0]}, %1\n\t"
+             "vld1.32 {%e0[1]}, %2\n\t"
+             "vld1.32 {%f0[0]}, %3\n\t"
+             "vld1.32 {%f0[1]}, %4\n\t"
+             : "=w" (values)
+             : "Q" (*reinterpret_cast<const float*> (a)), "Q" (*reinterpret_cast<const float*> (b)),
+               "Q" (*reinterpret_cast<const float*> (c)), "Q" (*reinterpret_cast<const float*> (d)));
+        return values;
+    }
+
+    static void writeFeedback (const uintptr_t* bases, const uint32_t* masks, uint32_t at, float32x4_t values)
+    {
+        vst1q_lane_f32 (reinterpret_cast<float*> (bases[0]) + (at & masks[0]), values, 0);
+        vst1q_lane_f32 (reinterpret_cast<float*> (bases[1]) + (at & masks[1]), values, 1);
+        vst1q_lane_f32 (reinterpret_cast<float*> (bases[2]) + (at & masks[2]), values, 2);
+        vst1q_lane_f32 (reinterpret_cast<float*> (bases[3]) + (at & masks[3]), values, 3);
+    }
+#endif
+
     template <bool vectorFeedback>
     void runWetSpan (float* l, float* r, int n)
     {
+        uint32_t at = writePosition;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        const auto feedbackLine = [this] (int j) { return reinterpret_cast<float*> (feedbackAddresses[j]); };
+        const uint32_t* lineMask = feedbackMasks;
+#else
         // Local copies: the compiler keeps them in registers (the buffers cannot be seen to move).
         float* line[lines];
         uint32_t lineMask[lines];
-        uint32_t at = writePosition;
-        for (int j = 0; j < lines; ++j) line[j] = fdn[j].buffer.data(), lineMask[j] = fdn[j].mask;
+        for (int j = 0; j < lines; ++j) line[j] = fdn[j].data(), lineMask[j] = fdn[j].mask;
+        const auto feedbackLine = [&] (int j) { return line[j]; };
+#endif
         float* dbuf[2][diffusers];
         for (int c = 0; c < 2; ++c)
             for (int k = 0; k < diffusers; ++k)
                 dbuf[c][k] = diff[c][k].head + diffOffset;
-        float* const preBuffer[2] = { pre[0].buffer.data(), pre[1].buffer.data() };
+        float* const preBuffer[2] = { pre[0].data(), pre[1].data() };
         const uint32_t preMask = pre[0].mask;
         const bool tapPre = predelay >= 1.0f;
         const uint32_t preOffset = (uint32_t) predelay;
@@ -859,10 +914,9 @@ private:
                     const uint32x4_t raw = vsubq_u32 (vdupq_n_u32 (at - 1u), k);
                     const uint32x4_t first = vandq_u32 (raw, mask);
                     const uint32x4_t second = vandq_u32 (vsubq_u32 (raw, vdupq_n_u32 (1)), mask);
-                    float32x4_t a = { line[j][vgetq_lane_u32 (first, 0)], line[j + 1][vgetq_lane_u32 (first, 1)],
-                                      line[j + 2][vgetq_lane_u32 (first, 2)], line[j + 3][vgetq_lane_u32 (first, 3)] };
-                    float32x4_t b = { line[j][vgetq_lane_u32 (second, 0)], line[j + 1][vgetq_lane_u32 (second, 1)],
-                                      line[j + 2][vgetq_lane_u32 (second, 2)], line[j + 3][vgetq_lane_u32 (second, 3)] };
+                    const auto bases = vld1q_u32 (feedbackAddresses + j);
+                    const auto a = readFeedback (vaddq_u32 (bases, vshlq_n_u32 (first, 2)));
+                    const auto b = readFeedback (vaddq_u32 (bases, vshlq_n_u32 (second, 2)));
                     vst1q_f32 (y + j, vmlaq_f32 (a, vsubq_f32 (b, a), f));
                     vst1q_f32 (m + j, vaddq_f32 (d, vld1q_f32 (modStep + j)));
                 }
@@ -875,7 +929,7 @@ private:
                     const float d = m[j];
                     const uint32_t k = (uint32_t) d;
                     const float f = d - (float) k;
-                    const float a = line[j][(at - 1u - k) & lineMask[j]], b = line[j][(at - 2u - k) & lineMask[j]];
+                    const float a = feedbackLine (j)[(at - 1u - k) & lineMask[j]], b = feedbackLine (j)[(at - 2u - k) & lineMask[j]];
                     y[j] = a + (b - a) * f;
                     m[j] += modStep[j];
                 }
@@ -905,10 +959,8 @@ private:
                 const float32x4_t input = vcombine_f32 (vld1_f32 (in), vld1_f32 (in));
                 const float32x4_t h0 = vmlaq_n_f32 (input, vaddq_f32 (b[0], b[1]), 0.35355339f);
                 const float32x4_t h1 = vmlaq_n_f32 (input, vsubq_f32 (b[0], b[1]), 0.35355339f);
-                float h[lines];
-                vst1q_f32 (h, h0);
-                vst1q_f32 (h + 4, h1);
-                for (int j = 0; j < lines; ++j) line[j][at & lineMask[j]] = h[j];
+                writeFeedback (feedbackAddresses, lineMask, at, h0);
+                writeFeedback (feedbackAddresses + 4, lineMask + 4, at, h1);
             }
             else
 #endif
@@ -926,7 +978,7 @@ private:
                 const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
                 const float h[lines] = { b0 + b4, b1 + b5, b2 + b6, b3 + b7, b0 - b4, b1 - b5, b2 - b6, b3 - b7 };
                 for (int j = 0; j < lines; ++j)
-                    line[j][at & lineMask[j]] = h[j] * 0.35355339f + in[j & 1];
+                    feedbackLine (j)[at & lineMask[j]] = h[j] * 0.35355339f + in[j & 1];
             }
             ++at;
             // Shimmer: the reverb an octave up (two heads sliding through a short line, crossfaded), filtered
@@ -965,6 +1017,12 @@ private:
     static constexpr float modHz[lines] = { 0.11f, 0.17f, 0.23f, 0.31f, 0.13f, 0.19f, 0.29f, 0.37f };
     static constexpr float diffMs[2][diffusers] = { { 4.77f, 3.59f, 12.73f }, { 4.31f, 3.11f, 11.23f } };
     float rate = 48000.0f;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // The underlying rings can move only in prepare(). Store their byte
+    // addresses and wrap masks in the same lane order as the feedback taps.
+    alignas (16) uintptr_t feedbackAddresses[lines] {};
+    alignas (16) uint32_t feedbackMasks[lines] {};
+#endif
     DelayLine fdn[lines], pre[2], shift;
     struct Diffuser
     {
