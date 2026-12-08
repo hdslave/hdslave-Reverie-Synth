@@ -298,7 +298,10 @@ int main (int argc, char** argv)
         }
     int failures = 0;
     int selected = 0;
+    const std::string canonicalBlock = "blocks-128";
     std::string blocks128;
+    const auto blockReference = expected.find (canonicalBlock);
+    if (blockReference != expected.end()) blocks128 = blockReference->second;
     std::string unisonHash;
     const char* only = std::getenv ("FINGERPRINT_ONLY"); // a part of the names to render (debugging)
     for (const auto& s : scenarios())
@@ -318,18 +321,36 @@ int main (int argc, char** argv)
         }
         if (s.name.rfind ("blocks-", 0) == 0)
         {
-            if (s.name == "blocks-128") blocks128 = hash;
+            // A filtered run may select another block size without rendering blocks-128.
+            if (s.name == canonicalBlock || (argc == 2 && blocks128.empty())) blocks128 = hash;
             else if (blocks128 != hash) { std::fprintf (stderr, "FAIL %s hashes %s, blocks of 128 %s\n", s.name.c_str(), hash, blocks128.c_str()); ++failures; }
-            if (s.name != "blocks-128") continue;
+            if (s.name != canonicalBlock)
+            {
+                if (only && canonicalBlock.find (only) == std::string::npos)
+                    std::printf ("%s %s\n", s.name.c_str(), hash);
+                continue;
+            }
         }
         std::printf ("%s %s\n", s.name.c_str(), hash);
-        if (argc > 2 && expected[s.name] != hash)
+        if (argc > 2)
         {
-            std::fprintf (stderr, "FAIL %s: %s, expected %s\n", s.name.c_str(), hash, expected[s.name].empty() ? "(none)" : expected[s.name].c_str());
-            ++failures;
+            const auto reference = expected.find (s.name);
+            if (reference == expected.end() || reference->second != hash)
+            {
+                std::fprintf (stderr, "FAIL %s: %s, expected %s\n", s.name.c_str(), hash,
+                              reference == expected.end() ? "(none)" : reference->second.c_str());
+                ++failures;
+            }
+            if (reference != expected.end()) expected.erase (reference);
         }
     }
     entry->deinit();
+    for (const auto& reference : expected)
+        if (only == nullptr || reference.first.find (only) != std::string::npos)
+        {
+            std::fprintf (stderr, "FAIL %s: reference scene was not rendered\n", reference.first.c_str());
+            ++failures;
+        }
     if (! selected)
     {
         std::fprintf (stderr, "No fingerprint scenes matched %s\n", only ? only : "(all)");

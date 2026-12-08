@@ -561,7 +561,7 @@ The 0.6.6 Callgrind counts below use six-second AArch64 renders at 48 kHz with 1
 | worst: all 24 voices (five lifted Open chords), unison 4 + 4, LP 24, every effect up | 1,041,028 | 21.69 % |
 | the same, its pads rotating every block so stolen voices keep fading beside the 24 | 1,086,509 | 22.64 % |
 
-The page costs about 77,000 instructions per CHORDS frame and 110,000 per MOTION frame while moving, at 25 frames per second on Melodee's screen thread. The MPC renderer uses one vector lane per stream for four-way unison. With fewer streams it interpolates four successive samples together on longer spans. On short event fragments it processes pairs of streams and any remaining single stream. Each sample retains the original order of voice and stream additions. The filter processes both stereo channels together. Voices at the same chord position share free-running Motion calculations on the 16-sample control grid. Retriggered Motion follows each voice’s start. Clearing the effects (All
+In the MPC 0.6.11 one-second Callgrind run, drawing at 25 frames per second added about 196,000 instructions per CHORDS frame and 156,000 per MOTION frame compared with rendering the same audio alone. The MPC renderer uses one vector lane per stream for four-way unison. With fewer streams it interpolates four successive samples together on longer spans. On short event fragments it processes pairs of streams and any remaining single stream. Each sample retains the original order of voice and stream additions. The filter processes both stereo channels together. Voices at the same chord position share free-running Motion calculations on the 16-sample control grid. Retriggered Motion follows each voice’s start. Clearing the effects (All
 Sound Off, which Melodee sends on all 16 channels at once, the host's reset, falling asleep) does no work on their
 lines: a cleared line only forgets what it held, and until it has been written through again the few places each
 block reads that were not written since are zeroed first.
@@ -585,9 +585,9 @@ image in the `colima-melodee` Docker context; start it with `colima start melode
   sounds (the same to the bit whatever its second stage did before), tuning at 44.1, 48 and 96 kHz, bounded output
   at every extreme, sleeping, and the page (it writes `build/screen-*.png`). It also checks the voicing table
   against the search, set by set.
-- `tests/fingerprint.cpp` hashes every output sample over 75 scenes (`tests/fingerprint.txt`), including one in
-  blocks of 1, 37, 128 and 4096 frames that must hash the same: the output does not depend on the host's blocks. A
-  change meant to keep the sound must keep the hashes. Use `make fingerprint-update` for an intended sound change. The reset fix changes only the `reset` scene.
+- `tests/fingerprint.cpp` compares 80 stereo renders with the 77 reference hashes in `tests/fingerprint.txt`.
+  The two chord-hit scenes cover voice stealing. The block-size check renders the same passage at 1, 37, 128 and
+  4096 frames against one reference hash. Use `make fingerprint-update` for an intended sound change.
 - `./build.sh sanitize`: the host tests against an AddressSanitizer and UBSan build.
 - `tools/bench.sh` runs the Callgrind workloads listed above.
 - `./build.sh render` then `build/render build/Reverie.clap OUT.wav PLAYLIST`: renders progressions and sounds for

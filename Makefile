@@ -57,7 +57,12 @@ test: $(OUT)/Reverie.clap $(OUT)/host $(OUT)/fingerprint
 
 # The sound's hashes after a change meant to change the sound (see tests/fingerprint.cpp).
 fingerprint-update: $(OUT)/Reverie.clap $(OUT)/fingerprint
-	$(OUT)/fingerprint $(OUT)/Reverie.clap > tests/fingerprint.txt
+	@set -eu; \
+	    tmp=$$(mktemp tests/fingerprint.txt.XXXXXX); \
+	    trap 'rm -f "$$tmp"' EXIT; \
+	    FINGERPRINT_ONLY= $(OUT)/fingerprint $(OUT)/Reverie.clap > "$$tmp"; \
+	    chmod 644 "$$tmp"; \
+	    mv "$$tmp" tests/fingerprint.txt
 
 # -fexpensive-optimizations: the host's own voicing search (checked against the table) fuses multiply-adds as the
 # plug-in's build does.
