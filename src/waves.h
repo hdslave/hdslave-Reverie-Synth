@@ -44,7 +44,8 @@ public:
         const float* data() const { return reinterpret_cast<const float*> (location & ~(segmentAlignment - 1u)); }
         uint32_t shift() const { return location & (segmentAlignment - 1u); }
     };
-    const Segment& view (int wave, int seg, int level) const { return segments[((wave * (waveFrames - 1)) + seg) * waveLevels + level]; }
+    const Segment* bandTable (int wave) const { return segments + wave * (waveFrames - 1) * waveLevels; }
+    const Segment& view (int wave, int seg, int level) const { return bandTable (wave)[seg * waveLevels + level]; }
     const float* segment (int wave, int seg, int level) const { return view (wave, seg, level).data(); }
 #else
     // A segment interleaves each sample of frame seg and its difference to frame seg + 1.

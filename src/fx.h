@@ -708,8 +708,16 @@ private:
     // since the clear, set to silence.
     void silenceStale (int n)
     {
+        // Only stale-read clearing needs the individual cursors. The wet
+        // renderer advances the shared cursor and masks it at each tap.
         for (auto& d : pre)
-            if (predelay >= 1.0f) d.silenceStaleFixed ((uint32_t) predelay, 1u, (uint32_t) n);
+            if (predelay >= 1.0f)
+            {
+#if defined(REVERIE_SP16) && defined(__arm__)
+                d.at = writePosition & d.mask;
+#endif
+                d.silenceStaleFixed ((uint32_t) predelay, 1u, (uint32_t) n);
+            }
         // A clear rewinds all six rings. Before the first turn of each ring, only
         // the slots this block can read need clearing. Later turns read our own writes.
         if (diffWritten < maxDiffLength)
@@ -723,6 +731,9 @@ private:
         }
         for (int j = 0; j < lines; ++j)
         {
+#if defined(REVERIE_SP16) && defined(__arm__)
+            fdn[j].at = writePosition & fdn[j].mask;
+#endif
             float m = mod[j];
             for (int i = 0; i < n; ++i)
             {
@@ -940,8 +951,12 @@ private:
             r[i] = r[i] * dryGain + outR * wetGain;
         }
         writePosition = at;
+#if defined(REVERIE_SP16) && defined(__arm__)
+        std::copy_n (m, lines, mod);
+#else
         pre[0].at = pre[1].at = at & preMask;
         for (int j = 0; j < lines; ++j) fdn[j].at = at & lineMask[j], mod[j] = m[j];
+#endif
     }
 
     static constexpr int diffusers = 3;

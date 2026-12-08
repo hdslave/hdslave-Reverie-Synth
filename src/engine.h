@@ -793,7 +793,12 @@ private:
     // What every voice reads each tick (from the smoothed knobs).
     struct Shared
     {
+#if defined(REVERIE_SP16) && defined(__arm__)
+        const WaveBank::Segment* tables[2] {};
+        int unison[2] { 1, 1 };
+#else
         int wave[2] {}, unison[2] { 1, 1 };
+#endif
         float pos[2] {}, offset[2] {}, detune[2] {}, level[2] {};
         float width = 0.7f, air = 0.0f, airCoef = 0.5f, airHigh = 0.1f, drift = 0.0f;
         int filter = 0;
@@ -1394,7 +1399,12 @@ private:
         for (int o = 0; o < 2; ++o)
         {
             const uint32_t b = ParamId::osc (o, 0);
-            sh.wave[o] = std::clamp ((int) p[b], 0, waveCount - 1);
+            const int wave = std::clamp ((int) p[b], 0, waveCount - 1);
+#if defined(REVERIE_SP16) && defined(__arm__)
+            sh.tables[o] = waveBank ? waveBank->bandTable (wave) : nullptr;
+#else
+            sh.wave[o] = wave;
+#endif
             sh.pos[o] = p[b + 1];
             sh.offset[o] = 12.0f * p[b + 2] + p[b + 3] + p[b + 4] * 0.01f;
             sh.unison[o] = std::clamp ((int) p[b + 5], 1, maxUnison);
@@ -1594,7 +1604,21 @@ private:
 #endif
 
         // Drift: each oscillator's own slow wander (an Ornstein-Uhlenbeck walk, about half a hertz)
-        for (int o = 0; o < 2; ++o) v.drift[o] += 0.0775f * rng.bipolar() - 0.001f * v.drift[o];
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        if (fast::neonMatchesScalar (fpMode))
+        {
+            // Consume the same two random values in oscillator order.
+            const uint32_t raw0 = rng.next(), raw1 = rng.next();
+            uint32x2_t draws = vdup_n_u32 (raw0);
+            draws = vset_lane_u32 (raw1, draws, 1);
+            const float32x2_t random = vsub_f32 (vcvt_n_f32_u32 (vshr_n_u32 (draws, 8), 23), vdup_n_f32 (1.0f));
+            const float32x2_t previous = vld1_f32 (v.drift);
+            const float32x2_t change = vmls_n_f32 (vmul_n_f32 (random, 0.0775f), previous, 0.001f);
+            vst1_f32 (v.drift, vadd_f32 (previous, change));
+        }
+        else
+#endif
+            for (int o = 0; o < 2; ++o) v.drift[o] += 0.0775f * rng.bipolar() - 0.001f * v.drift[o];
 
         MotionRoutes localRoutes;
         MotionRoutes& routes = voiceMotion (v, localRoutes);
@@ -1668,11 +1692,23 @@ private:
             for (int o = 0; o < 2; ++o)
                 frequencies[o] = 440.0f * fast::exp2 ((pitchMod + sh.offset[o] + v.drift[o] * sh.drift - 69.0f) * (1.0f / 12.0f));
 #endif
+#if defined(REVERIE_SP16) && defined(__arm__)
+        static_assert (Dest::wave2 == Dest::wave1 + 1);
+        const float waveLfo = lfo * sh.lfoWave;
+        const float commonRoute = mod[sh.routeIndex[Dest::waves]];
+        float wavePosition[2];
+#endif
         for (int o = 0; o < 2; ++o)
         {
             const int n = sh.unison[o];
+#if defined(REVERIE_SP16) && defined(__arm__)
+            float pos = sh.pos[o] + waveLfo + commonRoute + mod[sh.routeIndex[Dest::wave1 + o]];
+            pos = std::clamp (pos, 0.0f, 1.0f);
+            wavePosition[o] = pos;
+#else
             float pos = sh.pos[o] + lfo * sh.lfoWave + mod[sh.routeIndex[Dest::waves]] + mod[sh.routeIndex[o == 0 ? Dest::wave1 : Dest::wave2]];
             pos = std::clamp (pos, 0.0f, 1.0f);
+#endif
             const float x = pos * (float) (waveFrames - 1);
             const int frame = std::min ((int) x, waveFrames - 2);
             const float frac = x - (float) frame;
@@ -1741,7 +1777,7 @@ private:
             const int level = WaveBank::levelFor (top);
 #endif
 #if defined(REVERIE_SP16) && defined(__arm__)
-            v.table[o] = waveBank->view (sh.wave[o], frame, level);
+            v.table[o] = sh.tables[o][frame * waveLevels + level];
 #else
             const WaveBank& bank = WaveBank::get();
             v.seg[o] = bank.segment (sh.wave[o], frame, level);
@@ -1751,8 +1787,13 @@ private:
         }
         if (&v == newestVoice)
         {
+#if defined(REVERIE_SP16) && defined(__arm__)
+            tel->morph[0].store (wavePosition[0], std::memory_order_relaxed);
+            tel->morph[1].store (wavePosition[1], std::memory_order_relaxed);
+#else
             tel->morph[0].store (std::clamp (sh.pos[0] + lfo * sh.lfoWave + mod[sh.routeIndex[Dest::waves]] + mod[sh.routeIndex[Dest::wave1]], 0.0f, 1.0f), std::memory_order_relaxed);
             tel->morph[1].store (std::clamp (sh.pos[1] + lfo * sh.lfoWave + mod[sh.routeIndex[Dest::waves]] + mod[sh.routeIndex[Dest::wave2]], 0.0f, 1.0f), std::memory_order_relaxed);
+#endif
         }
 
         // Filter
