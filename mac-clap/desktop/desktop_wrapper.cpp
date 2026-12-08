@@ -993,6 +993,7 @@ bool CLAP_ABI wrapStateLoad (const clap_plugin_t* p, const clap_istream_t* strea
         for (int i = 0; i < 128; ++i)
             dp.ccMap[i].store (ccTable[i], std::memory_order_release);
         dp.currentPresetIndex = -1;
+        if (dp.ui) dp.ui->cancelPointer(); // a drag held across the load does not write its old value back
         dp.markAllDirty();
         return true;
     }
@@ -1004,6 +1005,7 @@ bool CLAP_ABI wrapStateLoad (const clap_plugin_t* p, const clap_istream_t* strea
     if (ok)
     {
         dp.currentPresetIndex = -1;
+        if (dp.ui) dp.ui->cancelPointer();
         dp.markAllDirty();
     }
     return ok;
@@ -1022,6 +1024,7 @@ bool CLAP_ABI wrapPresetLoadFromLocation (const clap_plugin_t* p, uint32_t locat
         dp.currentPresetIndex = -1;
         for (size_t i = 0; loadKey && i < dp.presets.size(); ++i)
             if (dp.presets[i].loadKey == loadKey) { dp.currentPresetIndex = int (i); break; }
+        if (dp.ui) dp.ui->cancelPointer();
         dp.markAllDirty();
     }
     return ok;
@@ -1420,8 +1423,25 @@ double debugMsPerRender (const clap_plugin_t* p, int w, int h, int scale)
     dp.ui->update (nowMs());
     return dp.ui->lastRenderMs();
 }
+void debugPanelSet (const clap_plugin_t* p, clap_id id, double value)
+{
+    auto& dp = of (p);
+    dp.setValueOnce (dp.findParamIndex (id), value);
+}
+const char* debugPresetKey (const clap_plugin_t* p, int index)
+{
+    auto& dp = of (p);
+    return index >= 0 && index < int (dp.presets.size()) ? dp.presets[size_t (index)].loadKey.c_str() : nullptr;
+}
+clap_id debugUiHoverParam (const clap_plugin_t* p)
+{
+    auto& dp = of (p);
+    const int index = dp.ui ? dp.ui->hoverParam() : -1;
+    return index >= 0 && index < int (dp.params.size()) ? dp.params[size_t (index)].id : CLAP_INVALID_ID;
+}
 const hdslave_desktop_debug_api_t kDebugApi {
-    1, debugUiOpen, debugUiClose, debugUiRender, debugUiMouse, debugPresetCount, debugPresetLoad, debugMsPerRender
+    2, debugUiOpen, debugUiClose, debugUiRender, debugUiMouse, debugPresetCount, debugPresetLoad, debugMsPerRender,
+    debugPanelSet, debugPresetKey, debugUiHoverParam
 };
 
 const void* CLAP_ABI wrapGetExtension (const clap_plugin_t* p, const char* id)
@@ -1799,6 +1819,7 @@ bool DesktopPlugin::loadPresetByIndex (int idx)
     if (ok)
     {
         currentPresetIndex = idx;
+        if (ui) ui->cancelPointer();
         markAllDirty();
         refreshScreenKnobs();
         pendingRescanFlags.fetch_or (CLAP_PARAM_RESCAN_VALUES, std::memory_order_acq_rel);

@@ -285,5 +285,12 @@ typedef struct hdslave_desktop_debug_api
     int (*preset_count) (const clap_plugin_t* plugin);
     bool (*preset_load) (const clap_plugin_t* plugin, int index);
     double (*ms_per_full_render) (const clap_plugin_t* plugin, int w, int h, int scale);
+    // Version 2: an edit of parameter `id` from the panel (gesture begin, the value, gesture end), as a click on its
+    // control makes it: queued for the next block or flush.
+    void (*panel_set) (const clap_plugin_t* plugin, clap_id id, double value);
+    // The load key of panel preset `index`, for the preset-load extension, or null.
+    const char* (*preset_key) (const clap_plugin_t* plugin, int index);
+    // The one parameter under the pointer after a ui_mouse move: CLAP_INVALID_ID over none, or a two-axis field.
+    clap_id (*ui_hover_param) (const clap_plugin_t* plugin);
 } hdslave_desktop_debug_api_t;
 }
