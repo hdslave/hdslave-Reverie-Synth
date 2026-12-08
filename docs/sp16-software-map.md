@@ -134,9 +134,546 @@ The panel draws a frame into its own buffer and copies the rows that differ from
 
 The counts are guest instructions for one `render` call of the unit object under qemu-arm as a Cortex-A9, a paint every 40 ms. All 76 paints of the comparison matched pixel for pixel, with the same dirty rectangles. They are not times on a unit.
 
+### SP-16 .25 release comparison
+
+The baseline here is the binary extracted from the published .24 ZIP. Its SHA-256 is
+`6e02dd761e53bd09173b35c8f77f9c094294e00eb3dea040cdd850c440156220`. The .25 binary is
+`ab108348a031172122a9cd99e7ec15041c9dc153b850cee04680d72a8a19ef2e`. Both used the same guest
+path at 44.1 kHz and 64 frames per callback for the cache and passage comparisons.
+
+| Callback 128, short stack | Distinct 32-byte data lines | L1 data misses | L1 instruction misses | Guest instructions |
+|---|---:|---:|---:|---:|
+| Five simultaneous replacement chords | 3,337 → 2,954 | 8,702 → 7,052 | 364 → 239 | 620,535 → 375,616 |
+| Second strike 12 samples later | 3,399 → 2,994 | 9,177 → 6,967 | 567 → 273 | 706,330 → 420,047 |
+| Replacement seven samples into the callback | 3,331 → 2,993 | 8,716 → 6,910 | 464 → 313 | 639,050 → 384,629 |
+
+Both stack layouts showed reductions on all four measures for all three chord hits. On the longer
+stack the second strike recorded 9,180 → 6,977 L1 data misses. Across 64 follow-up strikes in the
+192-chord passage, the 95th percentile fell from 763,382 to 457,946 guest instructions and the peak
+from 770,168 to 462,051. The complete stereo passage matched bit for bit. The peak fell in all
+17 benchmark scenes. Repeating an unchanged parameter every 1, 2, 3, 4, 7 or 15 samples reduced
+the respective peaks by 32.0%, 35.5%, 35.1%, 34.0%, 38.5% and 43.8%. These are QEMU guest
+instruction counts and modeled cache misses. Physical callback timing and audible crackling
+remain unmeasured.
+
+The .24 and .25 release binaries produced identical hashes for all 81 reference audio renders.
+All 88 parameter descriptors matched. States for all 25 factory sounds loaded and saved byte for
+byte in both directions. Ten static panel captures and 480 animated frames matched, including the
+dirty rectangles. The hdslaveOS-SP16 loader reported the same plug-in ID and ports. The unit SDK
+checker passed 42 checks and reported the existing advisory about free-running modulation after wake.
+
+### Earlier polyphony changes after sp16.24
+
+The baseline is the Reverie plug-in bundled with hdslaveOS-SP16 as sp16.24. Its SHA-256 is
+`6e02dd761e53bd09173b35c8f77f9c094294e00eb3dea040cdd850c440156220`.
+The Cortex-A9 fixture sends 64 frames per callback at 44.1 kHz.
+
+| Scene | sp16.24 mean | Updated mean | sp16.24 peak | Updated peak |
+|---|---:|---:|---:|---:|
+| Five layered default pads | 344,095 | 324,093 | 344,696 | 324,669 |
+| 24 sustained voices with 4+4 unison, LP24 and wet effects | 442,429 | 407,189 | 447,144 | 411,853 |
+| Five chords replaced on one sample | 450,236 | 414,874 | 620,535 | 570,971 |
+| Oscillator, filter and width automation | 495,382 | 369,380 | 582,950 | 437,790 |
+
+The ARM renderer packs both channels of each filter state together, reuses the first LP24 stage's coefficients across
+event fragments, and calculates the two oscillator pitches together when the scalar and NEON floating-point modes
+match. It keeps the derived values of unchanged controls as other knobs move. The ensemble and ping-pong delay
+share each stereo ring's write position, and a settled ping-pong delay reuses its tap offset and fraction. Voice
+allocation checks for free slots while looking for voices in release.
+
+All 74 ARM audio fingerprints matched. Another 40 polyphonic automation scenes matched across four floating-point
+rounding modes and a run that changed modes between callbacks. Ten panel captures and 240 animated frames,
+including their dirty rectangles, matched pixel for pixel.
+
+These are guest instruction counts from Reverie's callback. The whole sampler graph's deadline and audible
+crackles on a physical SP-16 still need a unit comparison.
+
+### Earlier pass for chords landing in the same callback
+
+The previous local polyphony test build has SHA-256
+`375830d2e9d8ea854acb1ee9afb4bd6f72fbedb37f158722f1de7a4dd579c24f`.
+The table shows peak Cortex-A9 guest instructions in the same 44.1 kHz, 64-frame fixture.
+
+| Scene | Bundled sp16.24 | Previous test build | Current test build |
+|---|---:|---:|---:|
+| Five chords replaced on one sample | 620,535 | 570,971 | 542,066 |
+| Replacement with the default sound | 354,469 | 334,340 | 326,389 |
+| Five heavy chords starting from silence | 521,864 | 488,564 | 473,403 |
+| Five chords added while the earlier keys are still held | 628,005 | 578,608 | 546,630 |
+| Replacement seven samples into the callback | 639,050 | 590,721 | 570,012 |
+| Second simultaneous hit before the first steal fades have finished | 706,330 | 650,845 | 616,079 |
+
+The unit allocator reuses one slot scan per incoming chord when possible, selecting from the same free, releasing
+and held voices in the original priority and tie order. Dense full ticks and longer fragments with steal fades combine pairs
+of low-pass filters and keep the output interleaved until the voices are mixed. The additions follow the original
+voice order. Full ticks reuse a steal fade's constant morph position, and voices with the same panning inputs reuse
+stereo gains. In a 32 KiB four-way cache model, the five-chord replacement callback went from 186 to 495 modeled
+instruction misses and from 8,975 to 9,173 data L1 misses. Modeled data L2 misses went from 532 to 529.
+Physical-unit timing and underruns remain unmeasured.
+
+### Cache layout and chord-hit peaks
+
+The comparison starts from the chord-hit test build, SHA-256
+`35bad9269ee9c94278af1325961e2380b2910e6a61206a8d27d69ffeb05fad83`. Both binaries ran the same 64-frame,
+44.1 kHz fixtures under Cortex-A9 QEMU. The cache model used 32 KiB four-way L1 caches with 32-byte lines.
+The misses below are modeled from guest addresses during block 128, which contains the chord attack.
+
+| Chord-hit callback | Peak instructions, before → after | Instruction L1 misses, before → after | Data L1 misses, before → after |
+|---|---:|---:|---:|
+| Five chords replaced on one sample | 542,066 → 529,333 | 495 → 397 | 9,199 → 8,353 |
+| Second hit while the first set of steals is still fading | 616,079 → 604,301 | 899 → 557 | 9,747 → 8,840 |
+| Replacement seven samples into the callback | 570,012 → 558,903 | 850 → 522 | 9,325 → 8,427 |
+
+Regular full ticks and paired mixing share the long oscillator render code. Paired filter mixing uses one
+implementation for full and partial ticks, and the executable's code section shrank from 263,532 to 254,564 bytes.
+Steal fades copy only the voice's render state. The ARM wavetable bank groups equal pitch bands on 32-byte
+boundaries while preserving the sample pairs. Peak counts rose by 0.7–1.1% in the separate event-spacing fixtures
+that repeatedly send an unchanged parameter. Physical-unit timing and underruns remain unmeasured.
+
+### Repeated unchanged parameter events
+
+The cache-tuned test build, SHA-256
+`213f2ffb3ad90dcc2e03d335925dedce30a2395da36753cee0df484716382b83`, is the baseline for this pass.
+Both builds process the same resonance value repeatedly while a dense chord sustains. The callbacks use 64 frames
+at 44.1 kHz under Cortex-A9 QEMU.
+
+| Spacing between events | Cache-tuned build peak | Event-span build peak |
+|---|---:|---:|
+| 1 sample | 888,911 | 790,607 |
+| 2 samples | 683,343 | 626,511 |
+| 3 samples | 619,397 | 577,685 |
+| 4 samples | 563,967 | 553,599 |
+| 7 samples | 592,446 | 585,222 |
+| 15 samples | 534,672 | 519,949 |
+
+All six peaks are also below the earlier chord-hit build. Fixed short spans reserve and clear scratch for their own
+samples. The paired mixer handles partial spans of at least eight samples when at least 16 voices are active,
+using the same floating-point and channel-overlap checks. Events still split rendering at the same positions.
+A separate 240-frame panel run cycled through all six event spacings and matched audio, pixels and dirty rectangles.
+
+The five-chord replacement peak held at about 529,000 instructions. In a paired cache-model run, its L1
+instruction and data misses moved from 397 and 8,384 to 394 and 8,360. The dense second-hit callback moved
+from 557 and 8,883 to 568 and 8,837. Physical-unit timing and underruns remain unmeasured.
+
+### Voice state and oscillator cache cost
+
+The previous event-span build has SHA-256 `7973d2d1252d0cc6b41e2e3d20b1452503166b35cf35f6390a48c8770550a79c`.
+Both plug-ins ran the same 44.1 kHz, 64-frame fixtures under Cortex-A9 QEMU. The cache counts cover the callback
+containing the hit, using separate 32 KiB four-way instruction and data caches with 32-byte lines and LRU replacement.
+
+| Chord hit | Peak guest instructions, before → after | L1 instruction misses, before → after | L1 data misses, before → after |
+|---|---:|---:|---:|
+| Five chords replaced on one sample | 529,329 → 521,082 | 394 → 359 | 8,405 → 7,888 |
+| Second hit during the steal fades | 603,244 → 593,541 | 568 → 569 | 8,871 → 8,462 |
+| Replacement seven samples into the callback | 558,899 → 549,447 | 517 → 503 | 8,478 → 8,001 |
+
+Mean and peak guest instructions fell across all 17 callback benchmarks. The six repeated-parameter peaks fell
+a further 1.1–3.1% from the event-span build. The executable code section shrank from 254,548 to 243,292 bytes.
+
+The ARM renderer keeps short-span pan gains outside the voice records. A stolen voice retains its gain slot
+while it fades. Two bit masks track which fades survive the next two tick boundaries. The planar and paired
+mixers share the oscillator code for spans of eight samples or more. A second run with a different guest stack
+layout showed the same direction of change for each cache count. Hardware callback timing and crackles remain
+unmeasured.
+
+### Shared Motion and chord-hit cache misses
+
+The comparison uses 64-frame callbacks at 44.1 kHz under Cortex-A9 QEMU. The previous voice-cache build has
+SHA-256 `b29b4babbe832337733235b8f745cb31a1458290046a45fa0e7d80cdb94bd1d7`. The new build has SHA-256
+`1cba4be99cc2b527c319dae6f60d0728852369c5d1d0808403c4adc95ccf6402`.
+
+| Chord hit | Peak guest instructions, before → after | L1 instruction misses, before → after | L1 data misses, before → after |
+|---|---:|---:|---:|
+| Five chords replaced on one sample | 521,082 → 515,796 | 359 → 310 | 7,888 → 7,677 |
+| Second hit during the steal fades | 593,541 → 585,611 | 569 → 515 | 8,462 → 8,256 |
+| Replacement seven samples into the callback | 549,447 → 542,721 | 503 → 431 | 8,001 → 7,786 |
+
+The ARM engine now shares the calculated modulation values among voices at the same Motion point. It keeps one
+sum per assigned destination, adds duplicate routes in their original order, and recalculates the voice controls
+if the scalar floating-point mode changes. The LP24 first stage stores each stereo coefficient once. Voice records
+also use smaller fields for bounded note and oscillator indices. Bipolar random draws use one exact power-of-two
+scale and advance the same generator.
+
+Mean and peak guest instructions fell in all 17 fixtures. When the host repeated an unchanged parameter every
+1 to 15 samples, the six peaks fell by 0.3–1.3%. The executable code section grew from 243,292 to 246,340 bytes.
+
+The cache counts cover block 128 in each scene. Both binaries ran from the same guest path with separate 32 KiB,
+four-way L1 caches and 32-byte lines. A second guest stack layout also showed lower instruction and data misses
+on all three hits. The new five-chord callback touched 3,154 distinct data lines in the first layout. With room for
+1,024 lines, even an ideal starting cache would need at least 2,130 fills during that callback. Physical-unit
+callback timing and underruns remain unmeasured.
+
+### Chord-hit working set
+
+The six input diffusers now share one allocation. Each stage overwrites the sample it has just read.
+At 44.1 kHz their delay storage totals 7,004 bytes, down from 10,240. The renderer advances all six
+stages together until a ring wraps. Resets rewind the cursors and clear the needed samples as audio resumes.
+
+The preceding test build has SHA-256 `1cba4be99cc2b527c319dae6f60d0728852369c5d1d0808403c4adc95ccf6402`.
+The diffuser build has SHA-256 `d528f6024d107ffd51f14b822ccb92c61cca83bcb5ee3c004220eb402bcf8c4f`. Both ran from the same
+guest path at 44.1 kHz with 64-frame callbacks. The table counts distinct 32-byte data lines and modeled
+L1 misses in the hit callback, alongside the peak guest instruction count for each scene.
+
+| Chord hit | Distinct data lines | L1 data misses | L1 instruction misses | Peak guest instructions |
+|---|---:|---:|---:|---:|
+| Five chords replaced on one sample | 3,152 → 3,108 | 7,667 → 7,611 | 310 → 272 | 515,796 → 514,166 |
+| Second hit during the steal fades | 3,275 → 3,230 | 8,256 → 8,150 | 515 → 459 | 585,611 → 584,117 |
+| Replacement seven samples into the callback | 3,192 → 3,147 | 7,786 → 7,664 | 431 → 421 | 542,721 → 541,153 |
+
+A second guest stack layout reproduced the reductions in all three cache measures. Mean and peak guest
+instructions fell in all 17 fixtures. Repeated-parameter peaks fell by 0.23–0.44% across the six event
+spacings. The five-chord callback still touched 3,108 distinct lines in the first layout. A 32 KiB cache
+holds 1,024 such lines, leaving a minimum of 2,084 fills for that callback even with ideal preloading.
+
+A separate 5.1-second run replaced five chords every 1,103 samples, adding a second strike 12 samples
+later on every third replacement. All 3,467 measured callbacks used fewer guest instructions. Among the
+204 callbacks that contained a hit, the 99th percentile fell from 652,795 to 651,686 and the maximum
+fell from 658,810 to 657,092. The two renders had identical audio hashes.
+
+All 79 SP-16 reference audio fingerprints matched. The reverb also matched the previous build across
+four sample rates and eight ARM floating-point modes with resets, changing pre-delay, shimmer, bypass and
+split calls. Add `make test-sp16-reverb` to the commands below to check the first reflections and the
+tail across diffuser wraps and resets. The static panels, 480 animated panel frames and their dirty
+rectangles matched. Physical-unit callback time and crackles remain unmeasured.
+
+### Chord-hit oscillator and delay costs
+
+Each SP-16 oscillator stores its wavetable address and phase shift in one 32-bit word. The bank's existing
+32-byte alignment leaves five bits available for the shift. The paired mixer advances two Air envelopes together
+and adds them to the noise gain in the original voice order. The compiled live voice occupies 432 bytes, down
+from 440. Its steal-fade render state occupies 256 bytes, down from 264. Each long-span oscillator kernel keeps one copy of the loop that renders four samples
+per iteration. After a reset, the ping-pong delay can write just
+the mono input until its first repeat is due. A time glide or a change to an incompatible floating-point mode
+takes the ordinary feedback path.
+
+The baseline is the preceding diffuser test build, SHA-256 `d528f6024d107ffd51f14b822ccb92c61cca83bcb5ee3c004220eb402bcf8c4f`.
+The new plug-in has SHA-256 `4068b9d76cd6b95dce8fd3c974831d9d8b313ae9e24057dc8f00043ae83c561e`. Both ran from the same guest path at 44.1 kHz with
+64-frame callbacks. Block 128 contains the chord hit. The model uses separate 32 KiB, four-way L1 caches
+with 32-byte lines and counts both lines when a Thumb-2 instruction straddles a boundary.
+
+| Chord hit | Distinct data lines | L1 data misses | L1 instruction misses | Peak guest instructions |
+|---|---:|---:|---:|---:|
+| Five simultaneous chord replacements | 3,109 → 3,071 | 7,613 → 7,469 | 272 → 255 | 514,166 → 505,319 |
+| Second strike during the steal fades | 3,230 → 3,193 | 8,150 → 8,062 | 459 → 437 | 584,117 → 571,345 |
+| Replacement seven samples into the callback | 3,147 → 3,109 | 7,664 → 7,526 | 424 → 402 | 541,153 → 531,020 |
+
+Both guest stack layouts showed fewer distinct data lines and fewer misses in both L1 caches
+on all three hits. Mean callback instructions fell in 17 of 17 fixtures and peaks fell in 17 of 17.
+With the same parameter value delivered every 1, 2, 3, 4, 7 or 15 samples, peak instructions fell by
+0.16–2.52% relative to the diffuser build. The five-chord fixture still touches 3,071 distinct lines in one callback.
+
+Across 192 successive chord replacements, the 99th percentile among the 204 hit callbacks went from
+651,686 to 644,339 guest instructions. The maximum across all 3,467 measured callbacks went from 657,092 to 649,734.
+The stereo render matched the baseline. All 79 SP-16 audio fingerprints, 200 floating-point stress renders,
+10 static panels and 480 animated panel frames and their redraw rectangles also matched. A direct delay
+comparison covered fractional taps, bypass, dirty resets, split calls and changes of rounding mode at
+8, 44.1 and 96 kHz. The ARM regression test now checks the first fractional echo at four event splits after a
+reset. The hdslaveOS-SP16 plug-in probe matched the baseline. The unit SDK reported 42 passes and its existing
+advisory about free-running modulation phase after sleep. Physical playback and hardware cache counters remain unmeasured.
+
+### Second strike during voice stealing
+
+The dense fixture plays five replacement chords, then strikes five more 12 samples later while the old voices
+are fading. On the SP-16, voices with the same stereo placement now share a fixed row of pan gains.
+A stolen voice passes its reference to the fade, so a width or unison change on the incoming chord can use
+a different row immediately. The ARM live voice shrank from 432 to 376 bytes and its fade state from
+256 to 200 bytes. Including the shared rows, the engine itself shrank from 26,560 to 26,128 bytes.
+
+For oscillators at four-way unison, one NEON lane advances each stream at its original phase and morph position.
+The mixer adds the four streams in their original order. Four-sample spans during steals can use the paired
+stereo filter. With a settled master volume, groups of four samples below the limiter knee use the same gain
+and peak calculation in parallel. Volume ramps, overlapping channels and samples reaching the limiter still
+follow the existing sample-by-sample calculation.
+
+The baseline is the preceding chord-hit build, SHA-256 `4068b9d76cd6b95dce8fd3c974831d9d8b313ae9e24057dc8f00043ae83c561e`.
+The candidate is `21cd7e8310685aa3ac3b5ea366e0d03d69cbffad6fa4abb31eb9cfe538b2f3f2`. Both ran at 44.1 kHz with 64-frame callbacks. Each binary was loaded from the
+same guest path before measuring block 128. The model used separate 32 KiB, four-way L1 caches with
+32-byte lines. The table shows the first of two guest stack layouts.
+
+| Chord hit | Distinct data lines | L1 data misses | L1 instruction misses | Peak guest instructions |
+|---|---:|---:|---:|---:|
+| Five simultaneous chord replacements | 3,067 → 3,018 | 7,448 → 7,420 | 255 → 356 | 505,319 → 443,198 |
+| Second strike 12 samples later | 3,191 → 3,139 | 8,070 → 7,717 | 437 → 422 | 571,345 → 492,324 |
+| Replacement seven samples into the callback | 3,106 → 3,053 | 7,579 → 7,369 | 402 → 411 | 531,020 → 449,006 |
+
+The second strike improved on all four measures in both layouts. The simultaneous replacement and the
+seven-sample-offset replacement also touched fewer data lines, but instruction misses on those two hits
+rose by 101 and 9 respectively in the first layout. With only 1,024
+data lines resident at once, the 3,139-line second strike needs at least 2,115 fills even with an optimally prewarmed L1.
+Mean callback instructions fell in 17 of 17 fixtures and peaks fell in 17 of 17. Repeating an unchanged
+parameter every 1, 2, 3, 4, 7 or 15 samples reduced peaks by 4.70–23.11% compared with the preceding build.
+
+A separate passage played 192 chord replacements, with a follow-up strike on every third one. Across the 64
+callbacks containing follow-up strikes, the 95th percentile went from 642,503 to 527,882 guest instructions.
+The worst follow-up fell from 649,734 to 529,617, also the maximum across all 3,467 callbacks. The stereo render
+matched bit for bit. All 80 audio references, including a width and unison change across steals, and 200
+floating-point stress renders matched. Another 18 renders varied the block size and floating-point mode during
+width and unison changes. A direct ARM comparison matched all 91,200 limiter outputs, gain ramps and peak readings
+across the limiter knee, subnormals, nonfinite inputs and overlapping stereo buffers. The panel comparisons matched 10 static screens, 480 animated frames
+and their redraw rectangles. The hdslaveOS-SP16 CLAP probe returned the same metadata. These counts come from
+Cortex-A9 emulation. Physical callback time, hardware cache counters and audible crackles remain unmeasured.
+
+### Cache and voice-steal review
+
+Compared with the preceding second-strike build (`21cd7e8310685aa3ac3b5ea366e0d03d69cbffad6fa4abb31eb9cfe538b2f3f2`), the ARM voice now occupies 360 bytes
+(previously 376), and a steal fade occupies 184 bytes (previously 200). Four bytes ahead of the stereo
+filter hold the filter mode, floating-point mode and short-span pan metadata. Four-way oscillators can multiply
+and interleave their left and right pan gains in registers. Other rounding modes use the original scalar products.
+Short event spans use their previously prepared stereo gains directly.
+Voices that share a Motion point also share the unison gain and filter damping calculations. The engine checks
+for latched notes at the original tick boundary after a latched strike. The paired mixer overwrites both output
+channels in full, so it can skip clearing those buffers first. The scalar limiter and volume ramp share a
+separate loop, leaving less code in the common output path.
+
+The candidate is `323d6d9dd488ab15400a80ec44957e38ec3fc3d98d59b93c7710779e0f109ae6`. Both builds ran on the same Cortex-A9 QEMU fixture at 44.1 kHz with 64-frame
+callbacks. The tracked cache benchmark starts with empty 32 KiB, four-way L1 caches, warms them on callbacks
+48–127 and measures callback 128. The table uses its short stack layout. Both layouts showed fewer distinct
+data lines, fewer misses in each cache and fewer guest instructions on all three hits.
+
+| Chord hit | Distinct data lines | L1 data misses | L1 instruction misses | Guest instructions |
+|---|---:|---:|---:|---:|
+| Five simultaneous replacements | 3,021 → 2,990 | 7,476 → 7,183 | 356 → 299 | 443,198 → 435,883 |
+| Second strike 12 samples later | 3,141 → 3,110 | 7,792 → 7,534 | 422 → 364 | 492,324 → 484,833 |
+| Replacement seven samples into the callback | 3,056 → 3,026 | 7,410 → 7,139 | 411 → 389 | 449,006 → 441,437 |
+
+The second strike touched 3,110 distinct lines. A 32 KiB L1 data cache holds 1,024 lines, so at least
+2,086 data fills are unavoidable for this access pattern, even if the cache starts with the best possible contents.
+
+Mean callback instructions fell in 17 of 17 fixtures and peaks fell in 17 of 17. With an unchanged
+parameter every 1, 2, 3, 4, 7 or 15 samples, peak instructions fell a further 1.60–3.62%.
+Across 64 follow-up strikes in the longer 192-chord passage, the worst callback went from 529,617 to 521,024
+guest instructions. All 3,467 measured callbacks used fewer instructions, and the full stereo render matched the baseline.
+
+The 81 reference audio fingerprints include a latch-off/on within one control tick, a stronger same-sample
+retrigger, chord glide and steals during a strum. The released SP-16 binary and preceding test build gave
+the same reference for that fixture. All 200 floating-point stress renders, 144 additional ARM comparisons,
+10 static panels and 480 animated panel frames matched. Three additional 48 kHz patches spent over 11,500
+frames each above the limiter knee. All three matched the previous stereo hashes and used fewer mean and
+peak callback instructions. The hdslaveOS-SP16 host probe returned the same metadata. Playback on a physical
+SP-16 is still needed to measure callback time, hardware cache misses and audible crackles.
+
+### Second-strike pan gains and wavetable reads
+
+On a four-sample steal fragment, both four-stream oscillators can keep their scaled stereo gains in
+registers. A voice records the rounding mode used for those gains. If a later fragment needs the stored
+row, it recreates the same products even if the host has changed rounding mode. Already prepared rows stay
+with the voice through a steal. The four unison streams calculate their wavetable addresses together and
+transfer them to ARM address registers in pairs. Interpolation, stream addition order and fade timing are preserved.
+
+The LFO fade and the sounding voice share one tick count. A strummed voice resets that count when its
+wait ends. The ARM live voice shrank from 360 to 344 bytes. Across 24 voices this saves 384 bytes per
+instance. The steal fade still occupies 184 bytes.
+
+The comparison uses the preceding reviewed build (`323d6d9dd488ab15400a80ec44957e38ec3fc3d98d59b93c7710779e0f109ae6`) and the candidate
+(`1930db890bff5b7b74805812dfec42d6e5cda6689dc41fe0ad0c061c94833c37`). Both ran at 44.1 kHz in 64-frame callbacks on the Cortex-A9 QEMU fixture.
+The short-stack results below cover callback 128. Both guest stack layouts showed decreases on all four
+measures for each chord timing.
+
+| Chord hit | Distinct data lines | L1 data misses | L1 instruction misses | Guest instructions |
+|---|---:|---:|---:|---:|
+| Five simultaneous replacements | 2,990 → 2,978 | 7,183 → 7,115 | 299 → 293 | 435,883 → 417,391 |
+| Second strike 12 samples later | 3,110 → 3,020 | 7,534 → 7,336 | 364 → 338 | 484,833 → 467,046 |
+| Replacement seven samples into the callback | 3,026 → 3,015 | 7,139 → 7,099 | 389 → 360 | 441,437 → 424,747 |
+
+The second strike touched 90 fewer 32-byte lines. Mean and peak callback instructions fell
+in all 17 workloads. Repeating an unchanged parameter every 1, 2, 3, 4, 7 or 15 samples lowered peaks
+by 1.14–3.34%. Across 64 follow-up strikes in the 192-chord passage, the 95th percentile went
+from 519,947 to 503,079 instructions and the maximum from 521,024 to 504,789. All 3,467 measured
+callbacks used fewer instructions and the complete stereo render matched bit for bit.
+
+The ARM contract test now checks a four-frame steal followed by a change in host rounding mode while the
+same voices are still fading. Its stereo hash comes from the preceding build. All 81 reference audio
+fingerprints, the 200 floating-point stress renders, and 10 static screens and 480 animated panel frames
+matched. The hdslaveOS-SP16 plug-in probe also matched. Hardware callback time and audible gaps still
+require playback on a physical SP-16.
+
+### Compact filter state during a second strike
+
+The SP-16 now uses eight fewer bytes for each live voice (344 → 336 bytes) and each steal fade
+(184 → 176 bytes), saving 384 bytes per instance. LP24 stores two Butterworth coefficients and
+reconstructs the third with the original scalar multiply. If the host changes rounding modes during
+a fade, the renderer recalculates all three from the saved cutoff coefficient. Band-pass and high-pass
+filters use the same storage for damping.
+
+The four unison streams load their wavetable points directly into the lanes used for interpolation.
+The Air mixer filters the left and right noise samples together when the output buffers are disjoint
+and scalar and NEON rounding agree. It consumes the same noise draw per stereo sample.
+
+Both builds used the 44.1 kHz, 64-frame Cortex-A9 QEMU fixture. The preceding test build was
+`1930db890bff5b7b74805812dfec42d6e5cda6689dc41fe0ad0c061c94833c37` and the candidate was `efa29625342559fce8cd81c4e768d8eb1dc0514e8b497b7865becd6b02ea7593`. In callback 128 the second strike
+arrives 12 samples after the first while stolen voices are fading. Both guest stack layouts showed
+reductions on all four measures in all three chord scenes. These are the short-stack results.
+
+| Chord hit | Distinct 32-byte data lines | L1 data misses | L1 instruction misses | Guest instructions |
+|---|---:|---:|---:|---:|
+| Five simultaneous replacements | 2,978 → 2,971 | 7,115 → 7,070 | 293 → 290 | 417,391 → 398,582 |
+| Second strike 12 samples later | 3,020 → 3,011 | 7,336 → 7,184 | 338 → 316 | 467,046 → 448,392 |
+| Replacement seven samples into the callback | 3,015 → 3,007 | 7,099 → 7,091 | 360 → 350 | 424,747 → 407,705 |
+
+For the second strike the working set fell by 288 bytes. All 17 workloads had lower mean and peak
+callback instructions. Repeating an unchanged parameter every 1, 2, 3, 4, 7 or 15 samples reduced the
+peaks a further 1.76–4.72%. Across 64 follow-up strikes in the 192-chord passage,
+the 95th percentile fell from 503,079 to 484,651 guest instructions and the maximum from 504,789 to
+488,025. All 3,467 measured callbacks used fewer instructions. The complete stereo renders matched bit for bit.
+
+The ARM contract fixture now changes the filter type during repeated steals while varying rounding and
+callback length. The preceding binary supplied the stereo reference. Disabling the coefficient rebuild in
+a test copy changed this fixture’s audio hash. A separate direct engine comparison exercised all 64 pairs
+of incoming and rendering rounding/flush modes at 8, 44.1 and 192 kHz, with matching audio at each rate.
+All 81 reference audio fingerprints
+(including the 25 factory presets), 200 floating-point stress renders, 10 static panel images and 480
+animated panel frames matched. The hdslaveOS-SP16 host probe matched as well. Physical SP-16 cache
+counters, callback times and audible crackles remain unmeasured.
+
+### Voice selection and wavetable lookup during a second strike
+
+On ARMv7 the voice allocator scans a chord’s release candidates by level or its held candidates by age.
+It carries the best level or age through the scan and preserves the original slot order for ties.
+Paired voices share a contiguous stereo scratch buffer and clear only the samples they render before the
+next event. Cached pan gains bypass the code that constructs a new row.
+
+The oscillator uses the last active unison stream to select its wavetable band. Its detune position
+remains outermost even at maximum wobble. The nine transition frequencies are powers of two apart,
+so the lookup compares float bits and accounts for the host rounding mode. All nine boundaries and
+the four adjacent floats on either side matched the reference divide in each of the eight ARM rounding
+and flush modes. Run `make test-sp16-wave-level` in the unit toolchain to repeat the comparison.
+
+The shared wavetable bank allows exactly the padding needed for 32-byte segment alignment and
+leaves four cache lines between pitch bands to reduce conflicts. Its sample buffer requests 1,756
+fewer bytes. Each instance requests an extra 32 bytes for each of its eight feedback delay buffers,
+also to reduce conflicts. Together those changes request 1,500 fewer bytes for a single instance.
+The delay taps, ring masks and tail-reset behavior use the original ring sizes. All 599,760
+wavetable sample and interpolation words, including the wrap points, matched before and after packing.
+
+The following short-stack results compare the preceding local build
+`efa29625342559fce8cd81c4e768d8eb1dc0514e8b497b7865becd6b02ea7593` with `c56b03f8ccfdba530668c990f4407032f66f1130428793d0c04cb6308df6d0d1` in 64-frame callbacks at 44.1 kHz. Both guest stack
+layouts had fewer modeled L1 data misses, instruction misses and guest instructions on all three hits.
+
+| Chord hit | Distinct 32-byte data lines | L1 data misses | L1 instruction misses | Guest instructions |
+|---|---:|---:|---:|---:|
+| Five simultaneous replacements | 2,971 → 2,970 | 7,070 → 7,036 | 290 → 255 | 398,582 → 391,681 |
+| Second strike 12 samples later | 3,011 → 3,009 | 7,184 → 7,088 | 316 → 296 | 448,392 → 436,578 |
+| Replacement seven samples into the callback | 3,007 → 3,007 | 7,091 → 6,904 | 350 → 316 | 407,705 → 399,617 |
+
+The second strike arrives 12 samples after the first while stolen voices are fading. It touched
+64 fewer bytes of distinct data in each layout. All 17 benchmark scenes used fewer instructions on
+average and at their peak. Sending an unchanged parameter every 1, 2, 3, 4, 7 or 15 samples lowered
+peak instructions a further 0.54–2.38%. In the 192-chord passage the 64 measured follow-up hits
+fell from 484,651 to 473,618 instructions at the 95th percentile and from 488,025 to
+477,319 at the maximum. All 3,467 callbacks used fewer instructions and the full stereo render matched.
+
+All 81 reference audio fingerprints, including the 25 factory sounds, and 200 additional floating-point
+stress renders matched bit for bit. Ten static panel images, 480 animated panel frames and their repaint
+regions matched. The hdslaveOS-SP16 plug-in probe passed. These are Cortex-A9 QEMU instruction counts
+and cache simulations. Physical SP-16 callback times, cache counters and audible crackling remain unverified.
+
+### Wavetable reads and voice state during a second strike
+
+On ARMv7 the four-stream oscillator keeps its eight stereo gains in two NEON registers and reads
+the morph value directly from its scalar register. The oscillator still interpolates the same
+wavetable samples and adds the four streams in the same order. The note-on handler places the
+less common stronger same-sample retrigger in a separate function.
+
+Live voices reuse the width from their immutable pan-gain row. Strum waits and pending releases fit
+in 16 bits even at 192 kHz with maximum strum and humanization. Together these changes reduce each
+live voice from 336 to 328 bytes, saving 192 bytes per 24-voice instance. A stolen voice keeps its
+original stereo gains for the rest of its fade.
+
+The comparison uses 64-frame callbacks at 44.1 kHz. The preceding local build has SHA-256
+`c56b03f8ccfdba530668c990f4407032f66f1130428793d0c04cb6308df6d0d1` and the new build has `77a7f3daf39f2333c8195488a614f5b57777be18954daa3fbe4ef66b291899b2`. The table shows the short guest stack layout.
+
+| Chord hit | Distinct 32-byte data lines | L1 data misses | L1 instruction misses | Guest instructions |
+|---|---:|---:|---:|---:|
+| Five simultaneous replacements | 2,970 → 2,958 | 7,036 → 7,013 | 255 → 241 | 391,681 → 377,674 |
+| Second strike 12 samples later | 3,009 → 2,999 | 7,088 → 6,985 | 296 → 292 | 436,578 → 422,559 |
+| Replacement seven samples into the callback | 3,007 → 2,997 | 6,904 → 6,876 | 316 → 293 | 399,617 → 386,640 |
+
+When the second chord struck 12 samples after the first, the callback touched 320 fewer bytes of
+distinct data in both guest stack layouts. With the longer stack, L1 data misses fell from 7,091 to
+6,978. Both layouts improved on all four measures for each of the three chord hits.
+
+In the 192-chord passage, the 64 follow-up callbacks fell from 473,618 to 459,703 instructions
+at the 95th percentile and from 477,319 to 463,830 at the maximum. Each of the 3,467 callbacks used
+fewer instructions and the stereo output matched. Sending an unchanged parameter every 1, 2, 3, 4, 7
+or 15 samples reduced peak instructions a further 3.04–4.45%. All 17 benchmark scenes used fewer
+instructions on average and at their peak.
+
+All 81 reference audio fingerprints, including the 25 factory sounds, and 200 floating-point stress
+renders matched bit for bit. Ten static panel images, 480 animated frames and their repaint regions
+matched. The hdslaveOS-SP16 host probe passed. These measurements use Cortex-A9 QEMU and a cache
+model. Physical callback times, L1 counters and audible crackling on the instrument remain unverified.
+
+### Motion storage and the first filter stage during voice stealing
+
+The ARMv7 engine now stores the raw X/Y coordinates only for the Motion point drawn on the panel.
+Voices still share the four routed values at each chord position. An LP24 voice keeps the first
+stage's normalization and cutoff. When two voices render together under nearest rounding with
+flush-to-zero, they form the two remaining coefficients with the same two multiplies in parallel.
+A change in the host's floating-point mode still triggers a scalar rebuild. The note-on handler
+stores its eight octave-folded pitches in eight bytes. The ARMv7 engine object shrank from
+24,400 to 24,112 bytes per instance.
+
+These measurements compare local build `77a7f3daf39f2333c8195488a614f5b57777be18954daa3fbe4ef66b291899b2`
+with `c3a9c521639bfd34f41688ede7b811c63306687117bf0ba3fc2a5a0403462341` at 44.1 kHz with
+64-frame callbacks. The table shows the short guest stack layout.
+
+| Chord hit | Distinct 32-byte data lines | L1 data misses | L1 instruction misses | Guest instructions |
+|---|---:|---:|---:|---:|
+| Five simultaneous replacements | 2,958 → 2,955 | 7,013 → 7,053 | 241 → 241 | 377,674 → 376,673 |
+| Second strike 12 samples later | 2,999 → 2,995 | 6,985 → 6,969 | 292 → 272 | 422,559 → 421,572 |
+| Replacement seven samples into the callback | 2,997 → 2,994 | 6,876 → 6,921 | 293 → 311 | 386,640 → 385,642 |
+
+The second strike touched four fewer data lines (128 bytes) in both stack layouts. With the longer
+stack, it recorded 6,978 L1 data misses in both builds and 20 fewer instruction misses in the new
+build. The simultaneous and seven-sample hits used fewer instructions in both layouts, although
+their L1 data misses rose. In the longer layout the increases were 52 and 23 misses respectively.
+
+In the 192-chord passage all 3,467 callbacks used fewer guest instructions, and the stereo audio
+matched bit for bit. Across the 64 follow-up strikes, the 95th percentile fell from 459,703 to
+458,930 instructions and the maximum fell from 463,830 to 462,992. Sending an unchanged parameter
+every 1, 2, 3, 4, 7 or 15 samples reduced the respective peaks by 325, 1,093, 359, 325, 128 and
+673 instructions. All 17 benchmark scenes also used fewer instructions on average and at their peak.
+
+A separate baseline comparison covered all nine Motion shapes across 864 Perform-page frames.
+The stereo output and every pixel matched. Across 4,500 renders with uneven block lengths, the
+Motion coordinates, sounding pitches, strike and release state also matched. The fixture measures
+emulated instructions and models cache traffic. Callback time, cache counters and audible crackling
+on a physical SP-16 still need measurement.
+
+### Rendering paired voices by oscillator
+
+The ARMv7 NEON mixer now renders oscillator 1 for both voices in a pair before moving to oscillator 2
+when both oscillators are audible and use four unison streams. Each voice still accumulates its streams in
+the original order, and its filter and stereo mix run in the original voice order. The engine stores the
+full voicing snapshot requested by the host tests after the live mixer data.
+
+The table compares local builds `c3a9c521639bfd34f41688ede7b811c63306687117bf0ba3fc2a5a0403462341`
+and `30e0c5fa0a4114993a8dbc1715f45037ac0576d277bfa71a6d2502245ddb6909` under Cortex-A9 QEMU
+at 44.1 kHz with 64-frame callbacks and the short guest stack.
+
+| Chord hit | Distinct 32-byte data lines | L1 data misses | L1 instruction misses | Guest instructions |
+|---|---:|---:|---:|---:|
+| Five simultaneous replacements | 2,955 → 2,954 | 7,053 → 7,052 | 241 → 239 | 376,673 → 375,616 |
+| Second strike 12 samples later | 2,995 → 2,994 | 6,969 → 6,967 | 272 → 273 | 421,572 → 420,047 |
+| Replacement seven samples into the callback | 2,994 → 2,993 | 6,921 → 6,910 | 311 → 313 | 385,642 → 384,629 |
+
+All three hits touched one fewer data line in both guest stack layouts. On the longer stack, the
+second strike's L1 data misses fell from 6,978 to 6,977 and its instruction misses rose from 272 to
+273. The simultaneous replacement had 25 fewer data misses and two fewer instruction misses.
+The offset replacement had six more data misses and two more instruction misses.
+
+All 3,467 measured callbacks in the 192-chord passage used fewer guest instructions and the complete
+stereo render matched bit for bit. Across its 64 follow-up strikes, the 95th percentile fell from
+458,930 to 457,946 instructions and the maximum fell from 462,992 to 462,051. With unchanged parameter
+events every 1, 2, 3, 4, 7 or 15 samples, peak costs fell by 21, 21, 19, 21, 12 and 921 instructions
+respectively. The mean for the 1-, 2-, 3- and 7-sample spacings rose by 0.1 guest instruction
+at the fixture’s reporting precision. The pad, layered and default-chord peak costs rose by 16, 20
+and 52 instructions respectively. Physical SP-16 callback timing and audible crackling remain
+unmeasured.
+
 ### Reproduce the comparison
 
-Run these commands inside the unit toolchain image after generating the artwork as described in the [build instructions](../README.md#build-and-check-the-sp-16-clap). `tests/fingerprint-sp16.txt` was generated from the exact bundled binary, SHA-256 `18bf21a66f12e5f8d268a213ff180598735171fd0b467ec486bb4a2f41d40893`. The sp16.21 binary measured above has SHA-256 `94b90b2ee797bb89007ffa8755a27a87705ba7d69ff31a6f3a7b749bf0c76c8c`.
+Run these commands inside the unit toolchain image after generating the artwork as described in the [build instructions](../README.md#build-and-check-the-sp-16-clap). `tests/fingerprint-sp16.txt` uses the original bundled binary with SHA-256 `18bf21a66f12e5f8d268a213ff180598735171fd0b467ec486bb4a2f41d40893` for its original 74 scenes, sp16.24 for the five added chord-hit scenes, and the preceding chord-hit build for the width/unison fade scene. The latch/steal scene was checked against the bundled sp16.24 binary. The sp16.21 binary measured above has SHA-256 `94b90b2ee797bb89007ffa8755a27a87705ba7d69ff31a6f3a7b749bf0c76c8c`.
 
 ```sh
 make sp16 build/sp16-test-arm build/sp16-fingerprint-arm
@@ -146,9 +683,19 @@ qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot build/sp16-fingerprint-arm \
     build/Reverie-sp16.clap tests/fingerprint-sp16.txt
 ```
 
-For a quick polyphony-only audio check, prefix the last command with `FINGERPRINT_ONLY=unit-`. It covers the six table scenes, the six event spacings and the five block sizes for unison changes during voice stealing. The complete run prints 74 reference hashes, including all 25 factory sounds. It also checks block-size equivalence within the run. [Fixture source](../tests/fingerprint.cpp) · [ARM reference](../tests/fingerprint-sp16.txt)
+For a quick polyphony-only audio check, prefix the last command with `FINGERPRINT_ONLY=unit-`. It covers the six original load scenes, five chord-hit scenes, six event spacings and five block sizes for unison changes during voice stealing. It also changes width and unison across two strikes 12 samples apart. The complete run prints 81 reference hashes, including all 25 factory sounds. It also checks block-size equivalence within the run. [Fixture source](../tests/fingerprint.cpp) · [ARM reference](../tests/fingerprint-sp16.txt)
 
-To reproduce the mean and maximum counts, supply a directory containing the matching QEMU 7.x `qemu-plugin.h` and the baseline CLAP as the first file (sp16.22 for the latest comparison). The script checks for 297 measured calls per table scene and 56 per event-spacing scene. The counter runs on the build machine and brackets the guest callback. Audio hashing, event-list construction and painting are outside the counted region. [Benchmark driver](../tools/bench-sp16.sh) · [Instruction counter](../tools/qemu-callback-count.c)
+To reproduce the cache table, use the same toolchain and QEMU 7.x header as the instruction benchmark.
+The command checks each stereo hash and the measured callback count, and uses a fixed guest path for
+both binaries. It prints two guest stack layouts. Host traffic and hardware prefetch are outside the model.
+Use `--passage` with the same two files to reproduce the 192 replacements and the worst of the 64 follow-up callbacks.
+
+```sh
+QEMU_PLUGIN_INCLUDE=/path/to/qemu/include/qemu \
+    tools/bench-sp16.sh --cache /path/to/prior/Reverie.clap build/Reverie-sp16.clap
+```
+
+To reproduce the mean and maximum counts, supply a directory containing the matching QEMU 7.x `qemu-plugin.h` and the baseline CLAP as the first file (sp16.24, the chord-hit test build, or the cache-tuned test build). The script checks for 297 measured calls per original load scene, 145 per chord-hit scene and 56 per event-spacing scene. The counter runs on the build machine and brackets the guest callback. Audio hashing, event-list construction and painting are outside the counted region. [Benchmark driver](../tools/bench-sp16.sh) · [Instruction counter](../tools/qemu-callback-count.c)
 
 ```sh
 QEMU_PLUGIN_INCLUDE=/path/to/qemu/include/qemu \

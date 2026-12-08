@@ -15,10 +15,17 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -p "$stage/docs/licenses" "$stage/docs/docs"
-cp "$repo/docs/sp16-software-map.md" "$repo/docs/reverie-pages.gif" "$stage/docs/docs/"
+mkdir -p "$stage/docs/docs/control-guides"
+cp -R "$repo/docs/control-guides/sp16" "$stage/docs/docs/control-guides/"
+# Keep user documentation local. Source links in the software map open the release branch.
+source_url=https://github.com/hdslave/hdslave-Reverie-Synth/blob/sp16-screen
+sed -e "s@](\.\./@]($source_url/@g" \
+    -e "s@]($source_url/README\.md@](../README.md@g" \
+    "$repo/docs/sp16-software-map.md" > "$stage/docs/docs/sp16-software-map.md"
+cp "$repo/docs/reverie-pages.gif" "$stage/docs/docs/"
 
 cp "$2" "$stage/Reverie.clap"
-cp "$repo/README.md" "$stage/docs/"
+sed 's@](LICENSE.txt)@](licenses/LICENSE-hdslave-plugin.txt)@g' "$repo/README.md" > "$stage/docs/README.md"
 cp "$repo"/licenses/*.txt "$stage/docs/licenses/"
 cp "$repo/LICENSE.txt" "$stage/docs/licenses/LICENSE-hdslave-plugin.txt"
 cp "$repo/third_party/clap/LICENSE" "$stage/docs/licenses/MIT-CLAP.txt"
