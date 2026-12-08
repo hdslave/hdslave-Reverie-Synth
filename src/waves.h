@@ -95,9 +95,10 @@ private:
         }
         pairs.resize (2 * total * waveCount * (waveFrames - 1) + 4);
         float* out = pairs.data();
-        for (int w = 0; w < waveCount; ++w)
-            for (int s = 0; s < waveFrames - 1; ++s)
-                for (int l = 0; l < waveLevels; ++l)
+        // Chord voices at similar pitches read the same band across waves and morph frames.
+        for (int l = 0; l < waveLevels; ++l)
+            for (int w = 0; w < waveCount; ++w)
+                for (int s = 0; s < waveFrames - 1; ++s)
                 {
                     const float* a = frames[w][s][l];
                     const float* b = frames[w][s + 1][l];

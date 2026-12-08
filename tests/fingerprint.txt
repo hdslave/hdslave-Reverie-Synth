@@ -63,6 +63,8 @@ poly-split-7f 67d892db6d444ee2
 poly-split-15f 67d892db6d444ee2
 poly-worst bb53eff03442ed8d
 poly-storm 87827db0450b0fdb
+poly-hit-dense c9871229b5b95f06
+poly-hit-boundary ec59ec90d11823be
 poly-burst d192e0c83db2843d
 poly-automation b35d73013d8d1f5f
 poly-unison-1 85a577e431551772

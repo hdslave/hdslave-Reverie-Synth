@@ -39,11 +39,13 @@ inline float sin (float x)
 inline float cos (float x) { return sin (x + 1.5707963f); }
 // 2^x for any x a pitch needs (an error under 1e-6, 0.002 cent): the fraction by a polynomial, the rest in the
 // exponent's bits.
+constexpr float exp2Coefficients[] = { 0.69314720f, 0.24022652f, 0.05550411f, 0.00961813f, 0.00133336f, 0.00015403f };
 inline float exp2 (float x)
 {
     x = std::clamp (x, -126.0f, 126.0f);
     const float i = std::floor (x), f = x - i;
-    const float p = 1.0f + f * (0.69314720f + f * (0.24022652f + f * (0.05550411f + f * (0.00961813f + f * (0.00133336f + f * 0.00015403f)))));
+    const auto& c = exp2Coefficients;
+    const float p = 1.0f + f * (c[0] + f * (c[1] + f * (c[2] + f * (c[3] + f * (c[4] + f * c[5])))));
     uint32_t bits;
     std::memcpy (&bits, &p, 4);
     bits += (uint32_t) (int32_t) i << 23; // the exponent moved by i (two's complement: a negative i wraps)
@@ -51,6 +53,21 @@ inline float exp2 (float x)
     std::memcpy (&out, &bits, 4);
     return out;
 }
+#if defined(__aarch64__)
+// Evaluate the same pitch polynomial for the two oscillators.
+inline float32x2_t exp2 (float32x2_t x)
+{
+    x = vmin_f32 (vmax_f32 (x, vdup_n_f32 (-126.0f)), vdup_n_f32 (126.0f));
+    const float32x2_t whole = vrndm_f32 (x);
+    const float32x2_t f = vsub_f32 (x, whole);
+    const auto& c = exp2Coefficients;
+    float32x2_t p = vfma_n_f32 (vdup_n_f32 (c[4]), f, c[5]);
+    for (int i = 3; i >= 0; --i) p = vfma_f32 (vdup_n_f32 (c[i]), f, p);
+    p = vfma_f32 (vdup_n_f32 (1.0f), f, p);
+    const uint32x2_t exponent = vshl_n_u32 (vreinterpret_u32_s32 (vcvt_s32_f32 (whole)), 23);
+    return vreinterpret_f32_u32 (vadd_u32 (vreinterpret_u32_f32 (p), exponent));
+}
+#endif
 // 2^x for |x| up to about 0.5 (detune, drift: an error under 0.1 cent).
 constexpr float exp2SmallCoefficients[] = { 0.6931472f, 0.2402265f, 0.0555041f, 0.0096181f };
 inline float exp2Small (float x)
@@ -467,6 +484,7 @@ public:
     uint32_t resets = 0;
     void clearLines()
     {
+        writePosition = 0;
         filled = shiftFilled = false;
         for (auto& d : fdn) d.clear();
         for (int c = 0; c < 2; ++c)
@@ -594,46 +612,79 @@ private:
         }
         // Local copies: the compiler keeps them in registers (the buffers cannot be seen to move).
         float* line[lines];
-        uint32_t lineMask[lines], lineAt[lines];
-        for (int j = 0; j < lines; ++j) line[j] = fdn[j].buffer.data(), lineMask[j] = fdn[j].mask, lineAt[j] = fdn[j].at;
+        uint32_t lineMask[lines];
+        for (int j = 0; j < lines; ++j) line[j] = fdn[j].buffer.data(), lineMask[j] = fdn[j].mask;
         float* dbuf[2][diffusers];
-        uint32_t dmask[2][diffusers], dat[2][diffusers];
+        uint32_t dmask[2][diffusers];
         for (int c = 0; c < 2; ++c)
             for (int k = 0; k < diffusers; ++k)
-                dbuf[c][k] = diff[c][k].buffer.data(), dmask[c][k] = diff[c][k].mask, dat[c][k] = diff[c][k].at;
+                dbuf[c][k] = diff[c][k].buffer.data(), dmask[c][k] = diff[c][k].mask;
+        float* preBuffer[2] = { pre[0].buffer.data(), pre[1].buffer.data() };
+        const uint32_t preMask = pre[0].mask;
+        const float tap = predelay >= 1.0f ? predelay : 0.0f;
+        const uint32_t preOffset = (uint32_t) tap;
+        const float preFraction = tap - (float) preOffset;
+        uint32_t at = writePosition;
         float m[lines];
         for (int j = 0; j < lines; ++j) m[j] = mod[j];
-        for (int i = 0; i < n; ++i)
+        for (int i = 0; i < n; ++i, ++at)
         {
             // input: high-passed, delayed, diffused (the shimmer joins it)
             float in[2] = { l[i], r[i] };
             for (int c = 0; c < 2; ++c)
             {
                 hp[c] += (in[c] - hp[c]) * highCoef;
-                pre[c].push (in[c] - hp[c] + shimFeed);
-                float x = predelay < 1.0f ? pre[c].tap (0) : pre[c].tapFrac (predelay);
+                float x = in[c] - hp[c] + shimFeed;
+                float* history = preBuffer[c];
+                history[at & preMask] = x;
+                if (preOffset != 0)
+                {
+                    const float a = history[(at - preOffset) & preMask];
+                    const float b = history[(at - preOffset - 1) & preMask];
+                    x = a + (b - a) * preFraction;
+                }
                 for (int k = 0; k < diffusers; ++k)
                 {
                     float* b = dbuf[c][k];
-                    const uint32_t mk = dmask[c][k], at = dat[c][k];
+                    const uint32_t mk = dmask[c][k];
                     const float delayed = b[(at - diffLength[c][k]) & mk];
                     const float v = x + 0.62f * delayed;
-                    b[at] = v;
-                    dat[c][k] = (at + 1) & mk;
+                    b[at & mk] = v;
                     x = delayed - 0.62f * v;
                 }
                 in[c] = x * inputGain;
             }
             float y[lines];
+#if defined(__aarch64__)
+            // Interpolate four independent feedback taps in their original sample order.
+            static_assert (lines % 4 == 0);
+            for (int j = 0; j < lines; j += 4)
+            {
+                const float32x4_t d = vld1q_f32 (m + j);
+                const uint32x4_t k = vcvtq_u32_f32 (d);
+                const float32x4_t f = vsubq_f32 (d, vcvtq_f32_u32 (k));
+                const uint32x4_t mask = vld1q_u32 (lineMask + j);
+                const uint32x4_t raw = vsubq_u32 (vdupq_n_u32 (at - 1u), k);
+                const uint32x4_t first = vandq_u32 (raw, mask);
+                const uint32x4_t second = vandq_u32 (vsubq_u32 (raw, vdupq_n_u32 (1)), mask);
+                const float32x4_t a = { line[j][vgetq_lane_u32 (first, 0)], line[j + 1][vgetq_lane_u32 (first, 1)],
+                                        line[j + 2][vgetq_lane_u32 (first, 2)], line[j + 3][vgetq_lane_u32 (first, 3)] };
+                const float32x4_t b = { line[j][vgetq_lane_u32 (second, 0)], line[j + 1][vgetq_lane_u32 (second, 1)],
+                                        line[j + 2][vgetq_lane_u32 (second, 2)], line[j + 3][vgetq_lane_u32 (second, 3)] };
+                vst1q_f32 (y + j, vfmaq_f32 (a, vsubq_f32 (b, a), f));
+                vst1q_f32 (m + j, vaddq_f32 (d, vld1q_f32 (modStep + j)));
+            }
+#else
             for (int j = 0; j < lines; ++j)
             {
                 const float d = m[j];
                 const uint32_t k = (uint32_t) d;
                 const float f = d - (float) k;
-                const float a = line[j][(lineAt[j] - 1u - k) & lineMask[j]], b = line[j][(lineAt[j] - 2u - k) & lineMask[j]];
+                const float a = line[j][(at - 1u - k) & lineMask[j]], b = line[j][(at - 2u - k) & lineMask[j]];
                 y[j] = a + (b - a) * f;
                 m[j] += modStep[j];
             }
+#endif
             const float outL = (y[0] - y[1] + y[2] - y[3] + y[4] - y[5] + y[6] - y[7]) * 0.5f;
             const float outR = (y[0] + y[1] - y[2] - y[3] + y[4] + y[5] - y[6] - y[7]) * 0.5f;
             float z[lines];
@@ -649,10 +700,7 @@ private:
             const float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
             const float h[lines] = { b0 + b4, b1 + b5, b2 + b6, b3 + b7, b0 - b4, b1 - b5, b2 - b6, b3 - b7 };
             for (int j = 0; j < lines; ++j)
-            {
-                line[j][lineAt[j]] = h[j] * 0.35355339f + in[j & 1];
-                lineAt[j] = (lineAt[j] + 1) & lineMask[j];
-            }
+                line[j][at & lineMask[j]] = h[j] * 0.35355339f + in[j & 1];
             // Shimmer: the reverb an octave up (two heads sliding through a short line, crossfaded), filtered
             if (shimmerGain > 0.0f)
             {
@@ -674,9 +722,11 @@ private:
             l[i] = l[i] * dryGain + outL * wetGain;
             r[i] = r[i] * dryGain + outR * wetGain;
         }
-        for (int j = 0; j < lines; ++j) fdn[j].at = lineAt[j], mod[j] = m[j];
+        writePosition = at;
+        pre[0].at = pre[1].at = at & preMask;
+        for (int j = 0; j < lines; ++j) fdn[j].at = at & lineMask[j], mod[j] = m[j];
         for (int c = 0; c < 2; ++c)
-            for (int k = 0; k < diffusers; ++k) diff[c][k].at = dat[c][k];
+            for (int k = 0; k < diffusers; ++k) diff[c][k].at = at & dmask[c][k];
     }
 
     static constexpr int diffusers = 3;
@@ -685,6 +735,8 @@ private:
     static constexpr float modHz[lines] = { 0.11f, 0.17f, 0.23f, 0.31f, 0.13f, 0.19f, 0.29f, 0.37f };
     static constexpr float diffMs[2][diffusers] = { { 4.77f, 3.59f, 12.73f }, { 4.31f, 3.11f, 11.23f } };
     float rate = 48000.0f;
+    // The input, feedback and diffuser lines all advance once per wet sample, including across unsigned wrap.
+    uint32_t writePosition = 0;
     DelayLine fdn[lines], pre[2], diff[2][diffusers], shift;
     uint32_t diffLength[2][diffusers] {};
     float length[lines] {}, phase[lines] { 0.0f, 0.9f, 1.7f, 2.6f, 3.3f, 4.1f, 4.9f, 5.6f }, mod[lines] {}, modStep[lines] {};

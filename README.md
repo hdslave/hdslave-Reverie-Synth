@@ -34,7 +34,7 @@ Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melo
 
 Inspired by Korg's M3 workstation (its X/Y MOTION pad, dual-oscillator programs, and chord-trigger pads), Reverie is an original design, not a model of the M3. Korg and M3 are trademarks of their owner; this plug-in is not made or endorsed by Korg. The Factory bank uses the chords of the M3's factory pad chord sets and of the chord sets of Pioneer DJ's TORAIZ SQUID sequencer (below); their names are Reverie's own. Pioneer DJ, TORAIZ and SQUID are trademarks of their owner, who does not make or endorse this plug-in either.
 
-Hosts list it as **hdslave Reverie** (id `com.hdslave.reverie`, version 0.6.9). Physical MPC Sample testing of this build remains open.
+Hosts list it as **hdslave Reverie** (id `com.hdslave.reverie`, version 0.6.10 in this source build). Physical MPC Sample testing of this build remains open.
 
 ## Donate
 
@@ -520,6 +520,17 @@ Undertow Wah layers a low Choir oscillator with Hollow Pulse. A 315 ms filter en
 - **Cloud Loom** swells from pitched breath into airy octave harmonics, with a high-pass filter and a long shimmer tail.
 
 ## Cost
+
+In the MPC 0.6.10 source build, each stolen note keeps only the state needed to finish its fade. The 24 fade slots occupy 6,144 bytes on AArch64, down from 10,944 in 0.6.9. Each chord scans the live slots once to identify free, releasing and held notes. The renderer also processes the two oscillator pitches together and reads four reverb feedback taps at a time.
+
+The comparison used the published 0.6.9 CLAP and the 0.6.10 build at 48 kHz with 128-frame callbacks under AArch64 QEMU. Five chords replaced the held notes, followed by five more chords 12 samples later. The second strike arrived with 24 voices active and 23 stolen notes still fading. The table shows the measured callback in one guest stack layout. L1 counts use separate 32 KiB, four-way instruction and data cache models with 64-byte lines.
+
+| Chord hits in the measured callback | Guest instructions, 0.6.9 → 0.6.10 | Distinct data lines | L1 data misses | L1 instruction misses |
+|---|---:|---:|---:|---:|
+| Both strikes | 993,849 → 938,748 | 1,972 → 1,902 | 8,162 → 7,520 | 267 → 257 |
+| Second strike only | 869,439 → 830,041 | 1,925 → 1,860 | 6,988 → 6,633 | 82 → 72 |
+
+Both layouts improved on all four measures. In a separate passage with 64 second strikes at different callback offsets, all 64 used fewer instructions. The 95th percentile fell from 1,027,605 to 962,388 and the maximum fell from 1,046,231 to 984,429. The full stereo passage matched byte for byte. Peak instructions also fell in all six workloads that repeat an unchanged parameter, by 3.2–10.1%. The two chord-hit stereo renders match 0.6.9 bit for bit and are covered by `make test`. Physical MPC callback timing and underruns remain unmeasured.
 
 In the MPC 0.6.7 plug-in, a 24-voice chord stack with both oscillators at four-way unison, LP24 and wet effects averaged **780,740 instructions per callback**, down from 1,026,450 in 0.6.6 (23.9%). Replacing five chords on one sample reduced the peak from 1,225,537 to 935,582 (23.7%). Sending an automation event every sample reduced the peak from 1,985,064 to 1,425,876 (28.2%). These counts come from the shipped Cortex-A55 binaries in AArch64 QEMU at 48 kHz with 128-frame blocks. Hardware timing and underruns still need an MPC comparison.
 

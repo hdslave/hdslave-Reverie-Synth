@@ -213,8 +213,18 @@ std::vector<Scenario> scenarios()
             }
         if (mode == "burst")
         {
-            for (int k : { 44, 45, 46, 47, 48 }) events.push_back (Off (8192, k));
-            for (int k : { 36, 37, 49, 50, 51 }) events.push_back (On (8192, k));
+            const auto held = events;
+            for (uint64_t first : { 8192u, 8180u })
+            {
+                auto hit = held;
+                for (int key : { 44, 45, 46, 47, 48 }) hit.push_back (Off (first, key));
+                for (int key : { 36, 37, 49, 50, 51 }) hit.push_back (On (first, key));
+                if (first == 8192) events = hit; // the original single-burst scene
+                // Strike five more chords before the previous voices finish their steal fades.
+                // At the boundary the second strike is the only event batch in callback 64.
+                for (int key : { 44, 45, 46, 47, 48 }) hit.push_back (On (first + 12, key));
+                list.push_back ({ first == 8192 ? "poly-hit-dense" : "poly-hit-boundary", "", hit, 48000.0, 0.5, 128 });
+            }
         }
         if (mode == "automation")
         {
