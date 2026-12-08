@@ -2,7 +2,7 @@
 
 Play voiced chords on sixteen pads and use X/Y Motion to animate a two-oscillator wavetable patch.
 
-Interface version **0.4.4-sp16.24**. Choose Perform, Synth or Output, then tap a section and bank. Turn SELECT through banks. The six physical encoders follow the active bank.
+These controls apply to **0.4.4-sp16.25**. The illustrations show 0.4.4-sp16.24. Choose Perform, Synth or Output, then tap a section and bank. Turn SELECT through banks. The six physical encoders follow the active bank.
 
 [![Reverie on SP-16 with labeled controls](overview.webp)](overview.webp)
 

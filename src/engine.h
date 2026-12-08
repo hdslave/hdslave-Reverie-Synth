@@ -1290,9 +1290,51 @@ private:
         return vfma_lane_f32 (vdup_lane_f32 (interpolated, 0), morph, interpolated, 1);
     }
 
+    // Short spans with four unison voices use one lane per stream. Add each stereo
+    // contribution in stream order to preserve the full-span renderer’s rounding.
+    static void mixFourStreams (Voice& v, int o, const float* morph, float* lr, int n)
+    {
+        static_assert (maxUnison == 4);
+        const int first = o * maxUnison;
+        const auto* seg = v.seg[o];
+        const uint32_t shift = v.shift[o];
+        const auto indexShift = vdupq_n_s32 (-(int32_t) shift);
+        const auto fractionShift = vdupq_n_s32 (32 - shift);
+        const auto gains = vzipq_f32 (vmulq_n_f32 (vld1q_f32 (v.panL + first), v.oscGain[o]),
+                                      vmulq_n_f32 (vld1q_f32 (v.panR + first), v.oscGain[o]));
+        auto phase = vld1q_u32 (v.phase + first);
+        const auto increment = vld1q_u32 (v.inc + first);
+        for (int j = 0; j < n; ++j)
+        {
+            const auto ix = vshlq_u32 (phase, indexShift);
+            float32x4x4_t taps {};
+            taps = vld4q_lane_f32 (seg + 2 * vgetq_lane_u32 (ix, 0), taps, 0);
+            taps = vld4q_lane_f32 (seg + 2 * vgetq_lane_u32 (ix, 1), taps, 1);
+            taps = vld4q_lane_f32 (seg + 2 * vgetq_lane_u32 (ix, 2), taps, 2);
+            taps = vld4q_lane_f32 (seg + 2 * vgetq_lane_u32 (ix, 3), taps, 3);
+            const auto frac = vcvtq_n_f32_u32 (vshlq_u32 (phase, fractionShift), 32);
+            const auto lo = vfmaq_f32 (taps.val[0], vsubq_f32 (taps.val[2], taps.val[0]), frac);
+            const auto diff = vfmaq_f32 (taps.val[1], vsubq_f32 (taps.val[3], taps.val[1]), frac);
+            const auto value = vfmaq_n_f32 (lo, diff, morph[j]);
+            auto sum = vld1_f32 (lr);
+            sum = vfma_laneq_f32 (sum, vget_low_f32 (gains.val[0]), value, 0);
+            sum = vfma_laneq_f32 (sum, vget_high_f32 (gains.val[0]), value, 1);
+            sum = vfma_laneq_f32 (sum, vget_low_f32 (gains.val[1]), value, 2);
+            vst1_f32 (lr, vfma_laneq_f32 (sum, vget_high_f32 (gains.val[1]), value, 3));
+            phase = vaddq_u32 (phase, increment);
+            lr += 2;
+        }
+        vst1q_u32 (v.phase + first, phase);
+    }
+
     // Event-split spans can be too short to amortize setup across four samples.
     static void mixShortOscillator (Voice& v, int o, int u, const float* morph, float* lr, int n)
     {
+        if (u == maxUnison)
+        {
+            mixFourStreams (v, o, morph, lr, n);
+            return;
+        }
         const float* seg = v.seg[o];
         const uint32_t shift = v.shift[o], fracShift = 32u - shift;
         int s = 0;

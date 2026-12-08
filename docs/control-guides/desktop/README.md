@@ -2,7 +2,7 @@
 
 Play voiced chords on sixteen pads and use X/Y Motion to animate a two-oscillator wavetable patch.
 
-Interface version **0.3.14**. macOS and Windows share this panel in CLAP and VST3.
+These controls apply to **0.3.15**. The illustrations show 0.3.14. macOS and Windows share this panel in CLAP and VST3.
 
 [![Reverie on macOS & Windows with labeled controls](overview.webp)](overview.webp)
 
