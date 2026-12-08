@@ -12,6 +12,7 @@
 
 #include "params.h"
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -33,14 +34,30 @@ public:
         return bank;
     }
 
+#if defined(REVERIE_SP16) && defined(__arm__)
+    // Every segment starts on a 32-byte boundary. Its five unused address bits
+    // carry the phase shift so a live oscillator and its steal fade need only one word.
+    static constexpr uintptr_t segmentAlignment = 32;
+    struct Segment
+    {
+        uintptr_t location = 0;
+        const float* data() const { return reinterpret_cast<const float*> (location & ~(segmentAlignment - 1u)); }
+        uint32_t shift() const { return location & (segmentAlignment - 1u); }
+    };
+    const Segment& view (int wave, int seg, int level) const { return segments[((wave * (waveFrames - 1)) + seg) * waveLevels + level]; }
+    const float* segment (int wave, int seg, int level) const { return view (wave, seg, level).data(); }
+#else
     // A segment interleaves each sample of frame seg and its difference to frame seg + 1.
     const float* segment (int wave, int seg, int level) const { return segments[((wave * (waveFrames - 1)) + seg) * waveLevels + level]; }
+#endif
     static constexpr int harmonicsAt (int level) { return topHarmonics >> level; }
     static constexpr uint32_t lengthAt (int level) { return 1u << tableBits (level); }
     static constexpr uint32_t shiftAt (int level) { return 32u - tableBits (level); }
 
+    static constexpr float bandLimit = 0.46f;
+
     // The level whose harmonics stay under `limit` (as a share of the sample rate) at `cycles` a sample.
-    static int levelFor (float cycles, float limit = 0.46f)
+    static int levelFor (float cycles, float limit = bandLimit)
     {
         // smallest L with (512 >> L) * cycles <= limit: L = ceil (log2 (512 * cycles / limit)), from the float's bits
         const float r = (float) topHarmonics * cycles / limit;
@@ -51,6 +68,22 @@ public:
         return level < waveLevels ? level : waveLevels - 1;
     }
 
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    static int levelForOscillator (float cycles, uint32_t fpMode)
+    {
+        // For nonnegative oscillator frequencies, doubling a threshold adds 1 << 23
+        // to its float bits. Downward and toward-zero division round the first
+        // float above each threshold back onto the boundary in levelFor().
+        constexpr float first = bandLimit / topHarmonics;
+        uint32_t bits, threshold;
+        std::memcpy (&bits, &cycles, sizeof (bits));
+        std::memcpy (&threshold, &first, sizeof (threshold));
+        threshold += (fpMode >> 1) & 1u;
+        if (static_cast<int32_t> (bits) <= static_cast<int32_t> (threshold)) return 0;
+        return std::min ((bits - threshold + 0x7fffffu) >> 23, uint32_t (waveLevels - 1));
+    }
+#endif
+
 private:
     static constexpr int tableBits (int level)
     {
@@ -60,7 +93,11 @@ private:
     }
 
     std::vector<float> pairs;
+#if defined(REVERIE_SP16) && defined(__arm__)
+    Segment segments[waveCount * (waveFrames - 1) * waveLevels] {};
+#else
     const float* segments[waveCount * (waveFrames - 1) * waveLevels] {};
+#endif
 
     using Spectrum = std::vector<double>; // amplitudes of harmonics 1..512 (index h - 1); negative flips the phase
 
@@ -93,21 +130,58 @@ private:
                 }
             }
         }
+#if defined(REVERIE_SP16) && defined(__arm__)
+        constexpr int segmentCount = waveCount * (waveFrames - 1) * waveLevels;
+        // Group the same pitch bands together and give each segment a whole
+        // cache-line start, keeping the original adjacent sample pairs.
+        static_assert (shiftAt (waveLevels - 1) < segmentAlignment);
+        constexpr uintptr_t lineBytes = segmentAlignment;
+        const auto alignSegment = [] (float* p) {
+            return reinterpret_cast<float*> ((reinterpret_cast<uintptr_t> (p) + lineBytes - 1) & ~(lineBytes - 1));
+        };
+        constexpr size_t lineFloats = lineBytes / sizeof (float);
+        constexpr size_t bandPadding = 4 * lineFloats;
+        // Every segment holds an integral number of lines plus one float pair.
+        static_assert ((2 * lengthAt (waveLevels - 1)) % lineFloats == 0);
+        constexpr size_t alignmentSlack = lineFloats - 1 + (segmentCount - 1) * (lineFloats - 2);
+        pairs.resize (2 * total * waveCount * (waveFrames - 1) + alignmentSlack + (waveLevels - 1) * bandPadding);
+#else
         pairs.resize (2 * total * waveCount * (waveFrames - 1) + 4);
+#endif
         float* out = pairs.data();
+        const auto copySegment = [&] (int w, int s, int l)
+        {
+#if defined(REVERIE_SP16) && defined(__arm__)
+            out = alignSegment (out);
+#endif
+            const float* a = frames[w][s][l];
+            const float* b = frames[w][s + 1][l];
+#if defined(REVERIE_SP16) && defined(__arm__)
+            segments[((w * (waveFrames - 1)) + s) * waveLevels + l] = { reinterpret_cast<uintptr_t> (out) | shiftAt (l) };
+#else
+            segments[((w * (waveFrames - 1)) + s) * waveLevels + l] = out;
+#endif
+            for (uint32_t i = 0; i <= lengthAt (l); ++i)
+            {
+                *out++ = a[i];
+                *out++ = b[i] - a[i];
+            }
+        };
+#if defined(REVERIE_SP16) && defined(__arm__)
+        for (int l = 0; l < waveLevels; ++l)
+        {
+            // Separate neighboring pitch bands to reduce L1 set conflicts.
+            if (l != 0) out += bandPadding;
+            for (int w = 0; w < waveCount; ++w)
+                for (int s = 0; s < waveFrames - 1; ++s)
+                    copySegment (w, s, l);
+        }
+#else
         for (int w = 0; w < waveCount; ++w)
             for (int s = 0; s < waveFrames - 1; ++s)
                 for (int l = 0; l < waveLevels; ++l)
-                {
-                    const float* a = frames[w][s][l];
-                    const float* b = frames[w][s + 1][l];
-                    segments[((w * (waveFrames - 1)) + s) * waveLevels + l] = out;
-                    for (uint32_t i = 0; i <= lengthAt (l); ++i)
-                    {
-                        *out++ = a[i];
-                        *out++ = b[i] - a[i];
-                    }
-                }
+                    copySegment (w, s, l);
+#endif
     }
 
     // A fixed pseudo-random phase a harmonic, per wave (low crest factor, the same at every frame).

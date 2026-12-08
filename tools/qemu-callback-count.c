@@ -9,6 +9,17 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 static uint64_t count, start, sum, max, blocks;
 static uint64_t begin_pc, end_pc;
 
+#ifdef REVERIE_BENCH_PASSAGE
+static uint64_t followups[64];
+static unsigned followup_count;
+
+static int compare_cost(const void *a, const void *b)
+{
+    uint64_t left = *(const uint64_t *)a, right = *(const uint64_t *)b;
+    return (left > right) - (left < right);
+}
+#endif
+
 static void capture(unsigned int cpu, void *user)
 {
     (void)cpu;
@@ -16,6 +27,12 @@ static void capture(unsigned int cpu, void *user)
         start = count;
     } else {
         const uint64_t cost = count - start;
+#ifdef REVERIE_BENCH_PASSAGE
+        // extended-chords follows every third replacement with another strike 12 samples later.
+        // Callbacks are 64 frames; the first counted callback is block 48.
+        if (followup_count < 64 && blocks + 48 == (8192u + followup_count * 3u * 1103u + 12u) / 64u)
+            followups[followup_count++] = cost;
+#endif
         sum += cost;
         if (cost > max) max = cost;
         ++blocks;
@@ -43,6 +60,14 @@ static void report(qemu_plugin_id_t id, void *user)
     if (blocks)
         fprintf(stderr, "Guest instructions per process call: average %.1f, max %" PRIu64 " (%" PRIu64 " blocks)\n",
                 (double)sum / blocks, max, blocks);
+#ifdef REVERIE_BENCH_PASSAGE
+    if (followup_count == 64) {
+        qsort(followups, followup_count, sizeof(*followups), compare_cost);
+        // The nearest-rank 95th percentile is the 61st of 64 sorted callback costs.
+        fprintf(stderr, "Follow-up callbacks: 64, p95 %" PRIu64 ", max %" PRIu64 "\n",
+                followups[60], followups[63]);
+    }
+#endif
 }
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char **argv)

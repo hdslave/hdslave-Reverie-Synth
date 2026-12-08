@@ -481,6 +481,57 @@ bool checkSaveMarks (const clap_plugin_factory_t& factory)
     plugin->destroy (plugin);
     return saveMarkFailures == 0;
 }
+#if defined(__arm__)
+// Four-frame steals first use nearest rounding. One-frame callbacks then change
+// rounding while the same voices and fades still hold those stereo gains.
+static uint64_t stealRoundingHash (const clap_plugin_factory_t& factory, bool switchFilters)
+{
+    Fixture f;
+    f.attach (factory);
+    f.setValue (voicing, reverie::Voicing::open);
+    f.setValue (strum, 0);
+    f.setValue (osc1Unison, 4);
+    f.setValue (osc2Unison, 4);
+    f.setValue (osc1Level, 0.8123);
+    f.setValue (osc2Level, 0.6931);
+    f.setValue (width, 0.8345);
+    for (int key : { 44, 45, 46, 47, 48 }) f.block (CLAP_EVENT_NOTE_ON, key, -1);
+
+    uint32_t saved;
+    asm volatile ("vmrs %0, fpscr" : "=r" (saved));
+    uint64_t hash = 14695981039346656037ull;
+    constexpr uint32_t frames[] = { 4, 1, 4, 7 };
+    constexpr unsigned mode[] = { 0, 1, 0, 2 };
+    for (int beat = 0; beat < 32; ++beat)
+    {
+        if (switchFilters)
+        {
+            // A steal can keep the old filter while the new note uses the next type.
+            constexpr int modes[] = { reverie::Filter::lp24, reverie::Filter::hp, reverie::Filter::lp24, reverie::Filter::bp };
+            f.setValue (filterType, modes[beat % 4]);
+        }
+        for (int phase = 0; phase < 4; ++phase)
+        {
+            const uint32_t fp = (saved & ~(3u << 22)) | (mode[phase] << 22);
+            asm volatile ("vmsr fpscr, %0" :: "r" (fp) : "memory");
+            f.process.frames_count = frames[phase];
+            const bool strike = phase == 0 || phase == 2;
+            f.block (strike ? CLAP_EVENT_NOTE_ON : -1, 36 + (beat * 2 + phase / 2) % 16, -1);
+            for (unsigned i = 0; i < f.process.frames_count; ++i)
+                for (float sample : { f.left[i], f.right[i] })
+                {
+                    uint32_t bits;
+                    std::memcpy (&bits, &sample, sizeof (bits));
+                    hash = (hash ^ bits) * 1099511628211ull;
+                }
+        }
+    }
+    asm volatile ("vmsr fpscr, %0" :: "r" (saved) : "memory");
+    f.stop();
+    return hash;
+}
+#endif
+
 } // namespace
 
 int main (int argc, char** argv)
@@ -916,6 +967,11 @@ int main (int argc, char** argv)
     }
 
     f.stop();
+#if defined(__arm__)
+    // Stereo reference from the preceding SP-16 build, including a mode change mid-fade.
+    assert (stealRoundingHash (*factory, false) == 0x33f8aa4304c040bfull);
+    assert (stealRoundingHash (*factory, true) == 0x97e189986dc3c295ull);
+#endif
     entry->deinit();
     dlclose (dylib);
     if (! saveMarks || ! bothRangesMatch || ! oldChordReleased || ! retriggerKept || transitionJump > 1.0e-5f) return 1;

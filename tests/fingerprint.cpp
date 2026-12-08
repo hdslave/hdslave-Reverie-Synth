@@ -199,14 +199,15 @@ std::vector<Scenario> scenarios()
     }
 #ifdef REVERIE_SP16
     // Full polyphony at the unit's short period, both sustained and stealing voices.
+    const std::vector<Event> heavy = { P (0, voicing, Voicing::open), P (0, osc1Unison, 4), P (0, osc2Unison, 4), P (0, filterType, Filter::lp24),
+        P (0, resonance, 0.5), P (0, air, 0.4), P (0, ensMix, 1.0), P (0, dlyMix, 0.5), P (0, dlyFeedback, 0.7),
+        P (0, revMix, 0.8), P (0, shimmer, 0.8), P (0, revDecay, 1.0), P (0, strum, 0.0),
+        P (0, xDest1, Dest::waves), P (0, xDest2, Dest::detune), P (0, yDest1, Dest::cutoff), P (0, yDest2, Dest::width) };
     for (const std::string mode : { "pad", "layered", "worst", "storm", "burst", "automation" })
     {
         std::vector<Event> events;
         if (mode == "worst" || mode == "storm" || mode == "burst" || mode == "automation")
-            events = { P (0, voicing, Voicing::open), P (0, osc1Unison, 4), P (0, osc2Unison, 4), P (0, filterType, Filter::lp24),
-                       P (0, resonance, 0.5), P (0, air, 0.4), P (0, ensMix, 1.0), P (0, dlyMix, 0.5), P (0, dlyFeedback, 0.7),
-                       P (0, revMix, 0.8), P (0, shimmer, 0.8), P (0, revDecay, 1.0), P (0, strum, 0.0),
-                       P (0, xDest1, Dest::waves), P (0, xDest2, Dest::detune), P (0, yDest1, Dest::cutoff), P (0, yDest2, Dest::width) };
+            events = heavy;
         if (mode == "pad")
             events.push_back (On (0, 36));
         else
@@ -241,6 +242,38 @@ std::vector<Scenario> scenarios()
         }
         list.push_back ({ "unit-" + mode, "", events, 44100.0, 0.5, 64 });
     }
+#ifdef REVERIE_BENCH_PASSAGE
+    {
+        auto events = heavy;
+        const int keys[2][5] = { { 44, 45, 46, 47, 48 }, { 36, 37, 49, 50, 51 } };
+        for (int key : keys[0]) events.push_back (On (0, key));
+        for (int hit = 0; hit < 192; ++hit)
+        {
+            const uint64_t at = 8192 + hit * 1103u;
+            for (int key : keys[hit & 1]) events.push_back (Off (at, key));
+            for (int key : keys[1 - (hit & 1)]) events.push_back (On (at, key));
+            if (hit % 3 == 0)
+                for (int key : keys[hit & 1]) events.push_back (On (at + 12, key));
+        }
+        list.push_back ({ "extended-chords", "", events, 44100.0, 5.1, 64 });
+    }
+#endif
+    // Same-sample chord hits at the default and heavy settings, with a
+    // cold engine, held voices, sub-tick timing and occupied fade slots.
+    for (const std::string mode : { "default", "cold", "held", "offset", "dense" })
+    {
+        std::vector<Event> events;
+        if (mode != "default") events = heavy;
+        if (mode != "cold")
+            for (int key : { 44, 45, 46, 47, 48 }) events.push_back (On (0, key));
+        const uint64_t attack = mode == "offset" ? 8199 : 8192;
+        if (mode == "offset" || mode == "dense" || mode == "default")
+            for (int key : { 44, 45, 46, 47, 48 }) events.push_back (Off (attack, key));
+        for (int key : { 36, 37, 49, 50, 51 }) events.push_back (On (attack, key));
+        if (mode == "dense")
+            for (int key : { 44, 45, 46, 47, 48 }) events.push_back (On (attack + 12, key));
+        list.push_back ({ "unit-hit-" + mode, "", events, 44100.0, 0.28, 64 });
+    }
     // Change the number of streams while stolen voices are fading, at every offset within a tick.
     // Short host buffers exercise the event-fragment render path.
     std::vector<Event> transitions { P (0, voicing, Voicing::open), P (0, strum, 0.0), P (0, ampRelease, 0.9),
@@ -257,6 +290,34 @@ std::vector<Scenario> scenarios()
     }
     for (uint32_t block : { 1u, 2u, 3u, 7u, 64u })
         list.push_back ({ "unit-unison-" + std::to_string (block), "", transitions, 44100.0, 0.14, block });
+
+    // Old fades must keep their original gains while new chords change width and
+    // unison. Off-tick hits leave different numbers of samples for the first ramp.
+    auto panSteals = heavy;
+    panSteals.insert (panSteals.end(), { P (0, humanize, 0), P (0, motionShape, Motion::star),
+                                      P (0, motionRetrig, 1), P (0, motionDepth, 1), P (0, motionSpread, 1) });
+    for (int key : { 44, 45, 46, 47, 48 }) panSteals.push_back (On (0, key));
+    for (int hit = 0; hit < 32; ++hit)
+    {
+        const uint64_t frame = 1024 + 257 * hit;
+        panSteals.push_back (P (frame, width, (hit % 7) / 6.0));
+        panSteals.push_back (P (frame, osc1Unison, 1 + hit % 4));
+        panSteals.push_back (P (frame + 12, osc2Unison, 4 - hit % 4));
+        for (int key : { 36, 37, 49, 50, 51 }) panSteals.push_back (On (frame, key));
+        for (int key : { 44, 45, 46, 47, 48 }) panSteals.push_back (On (frame + 12, key));
+    }
+    list.push_back ({ "unit-fade-pan", "", panSteals, 44100.0, 0.24, 64 });
+
+    // Latch is released on a control tick. A brief off/on between ticks must
+    // keep the chord, including notes still waiting for their strum.
+    list.push_back ({ "unit-latch-steal", "", {
+        P (0, voicing, Voicing::open), P (0, strum, 0.24), P (0, glide, 0.4), P (0, latch, 1),
+        On (31, 44, 0.5), On (31, 44, 1.0), Off (55, 44),
+        P (83, latch, 0), P (91, latch, 1), On (557, 47), Off (889, 47),
+        P (1011, latch, 0), On (1013, 36), On (1013, 37), On (1013, 49), On (1013, 50), On (1013, 51),
+        P (2019, latch, 1), On (2021, 44), P (2034, latch, 0), Off (2301, 44),
+        Midi (3300, 0xb0, 120, 0), P (4099, latch, 1), On (4102, 46), Off (4325, 46), P (4799, latch, 0)
+    }, 44100.0, 0.18, 37 });
 #endif
     // the same scene in other blocks must hash as in blocks of 128 (fingerprint.txt has one line for all four)
     const std::vector<Event> scene = { P (0, motionShape, Motion::star), P (0, strum, 0.4), On (100, 36), On (7777, 44, 0.6), P (9000, cutoff, 0.4),

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -46,6 +47,23 @@ inline float sin (float x)
     return x * (sineCoefficients[0] + x2 * (sineCoefficients[1] + x2 * sineCoefficients[2]));
 }
 inline float cos (float x) { return sin (x + 1.5707963f); }
+#if defined(REVERIE_SP16) && defined(__arm__)
+inline uint32_t armScalarFpMode()
+{
+    uint32_t fpscr;
+    asm volatile ("vmrs %0, fpscr" : "=r" (fpscr));
+    // Bits 22–23 select rounding and bit 24 enables flush-to-zero.
+    return (fpscr >> 22) & 7u;
+}
+
+inline bool neonMatchesScalar (uint32_t mode = armScalarFpMode())
+{
+    // ARMv7 NEON rounds to nearest and flushes subnormals.
+    return mode == 4u;
+}
+#endif
+
+constexpr float exp2Coefficients[] = { 0.69314720f, 0.24022652f, 0.05550411f, 0.00961813f, 0.00133336f, 0.00015403f };
 // 2^x for any x a pitch needs (an error under 1e-6, 0.002 cent): the fraction by a polynomial, the rest in the
 // exponent's bits.
 inline float exp2 (float x)
@@ -59,7 +77,8 @@ inline float exp2 (float x)
 #else
     const float i = std::floor (x), f = x - i;
 #endif
-    const float p = 1.0f + f * (0.69314720f + f * (0.24022652f + f * (0.05550411f + f * (0.00961813f + f * (0.00133336f + f * 0.00015403f)))));
+    const auto& c = exp2Coefficients;
+    const float p = 1.0f + f * (c[0] + f * (c[1] + f * (c[2] + f * (c[3] + f * (c[4] + f * c[5])))));
     uint32_t bits;
     std::memcpy (&bits, &p, 4);
     bits += (uint32_t) (int32_t) i << 23; // the exponent moved by i (two's complement: a negative i wraps)
@@ -67,6 +86,26 @@ inline float exp2 (float x)
     std::memcpy (&out, &bits, 4);
     return out;
 }
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+// Same polynomial and exponent construction for the two oscillator pitches.
+inline float32x2_t exp2 (float32x2_t x)
+{
+    x = vmin_f32 (vmax_f32 (x, vdup_n_f32 (-126.0f)), vdup_n_f32 (126.0f));
+    const int32x2_t truncated = vcvt_s32_f32 (x);
+    const int32x2_t below = vreinterpret_s32_u32 (vclt_f32 (x, vcvt_f32_s32 (truncated)));
+    const int32x2_t whole = vadd_s32 (truncated, below);
+    const float32x2_t f = vsub_f32 (x, vcvt_f32_s32 (whole));
+    const auto& c = exp2Coefficients;
+    float32x2_t p = vmla_n_f32 (vdup_n_f32 (c[4]), f, c[5]);
+    p = vmla_f32 (vdup_n_f32 (c[3]), f, p);
+    p = vmla_f32 (vdup_n_f32 (c[2]), f, p);
+    p = vmla_f32 (vdup_n_f32 (c[1]), f, p);
+    p = vmla_f32 (vdup_n_f32 (c[0]), f, p);
+    p = vmla_f32 (vdup_n_f32 (1.0f), f, p);
+    const uint32x2_t exponent = vshl_n_u32 (vreinterpret_u32_s32 (whole), 23);
+    return vreinterpret_f32_u32 (vadd_u32 (vreinterpret_u32_f32 (p), exponent));
+}
+#endif
 // 2^x for |x| up to about 0.5 (detune, drift: an error under 0.1 cent).
 constexpr float exp2SmallCoefficients[] = { 0.6931472f, 0.2402265f, 0.0555041f, 0.0096181f };
 inline float exp2Small (float x)
@@ -112,11 +151,11 @@ struct DelayLine
     std::vector<float> buffer;
     uint32_t mask = 0, at = 0, fill = 0;
 
-    void allocate (size_t minimum) // main thread
+    void allocate (size_t minimum, size_t padding = 0) // main thread
     {
         size_t n = 16;
         while (n < minimum) n <<= 1;
-        buffer.assign (n, 0.0f);
+        buffer.assign (n + padding, 0.0f);
         mask = (uint32_t) n - 1;
         at = 0;
         fill = (uint32_t) n; // zeros: silence already
@@ -153,8 +192,12 @@ struct DelayLine
     {
         const uint32_t i = (uint32_t) d;
         const float f = d - (float) i;
-        const float a = buffer[(at - 1u - i) & mask], b = buffer[(at - 2u - i) & mask];
-        return a + (b - a) * f;
+        return interpolate (buffer.data(), mask, at - 1u - i, f);
+    }
+    static float interpolate (const float* buffer, uint32_t mask, uint32_t tap, float fraction)
+    {
+        const float a = buffer[tap & mask], b = buffer[(tap - 1u) & mask];
+        return a + (b - a) * fraction;
     }
 };
 
@@ -322,25 +365,43 @@ public:
 private:
     void run (float* l, float* r, int n)
     {
+        // Both equal-length channels advance together, including when bypassed.
+        float* const left = line[0].buffer.data();
+        float* const right = line[1].buffer.data();
+        const uint32_t mask = line[0].mask;
+        uint32_t at = line[0].at;
         if (wet <= 0.0f)
         {
-            for (int i = 0; i < n; ++i)
+            for (int i = 0; i < n; ++i, ++at)
             {
-                line[0].push (l[i]), line[1].push (r[i]);
+                left[at & mask] = l[i];
+                right[at & mask] = r[i];
                 for (int v = 0; v < 6; ++v) now[v] += step[v];
             }
-            return;
         }
-        for (int i = 0; i < n; ++i)
+        else
         {
-            line[0].push (l[i]);
-            line[1].push (r[i]);
-            const float a = line[0].tapFrac (now[0]) + line[0].tapFrac (now[1]) + line[0].tapFrac (now[2]);
-            const float b = line[1].tapFrac (now[3]) + line[1].tapFrac (now[4]) + line[1].tapFrac (now[5]);
-            for (int v = 0; v < 6; ++v) now[v] += step[v];
-            l[i] = l[i] * dry + a * (wet * 0.3333f);
-            r[i] = r[i] * dry + b * (wet * 0.3333f);
+            const float wetGain = wet * 0.3333f;
+            float taps[6];
+            std::memcpy (taps, now, sizeof (taps));
+            for (int i = 0; i < n; ++i, ++at)
+            {
+                left[at & mask] = l[i];
+                right[at & mask] = r[i];
+                const auto tap = [mask, at] (const float* buffer, float delay)
+                {
+                    const auto offset = (uint32_t) delay;
+                    return DelayLine::interpolate (buffer, mask, at - offset, delay - (float) offset);
+                };
+                const float a = tap (left, taps[0]) + tap (left, taps[1]) + tap (left, taps[2]);
+                const float b = tap (right, taps[3]) + tap (right, taps[4]) + tap (right, taps[5]);
+                for (int v = 0; v < 6; ++v) taps[v] += step[v];
+                l[i] = l[i] * dry + a * wetGain;
+                r[i] = r[i] * dry + b * wetGain;
+            }
+            std::memcpy (now, taps, sizeof (now));
         }
+        line[0].at = line[1].at = at & mask;
     }
 
     float rate = 48000.0f;
@@ -371,6 +432,9 @@ public:
         if (clean) return;
         line[0].clear(), line[1].clear();
         filled = false;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        beforeFirstEcho = true;
+#endif
         lp[0] = lp[1] = hp[0] = hp[1] = 0.0f;
         primed = false;
         clean = true;
@@ -392,6 +456,15 @@ public:
     void process (float* l, float* r, int n)
     {
         clean = false;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        if (beforeFirstEcho)
+        {
+            if (wet > 0.0f && step == 0.0f && line[0].at + (uint32_t) n <= (uint32_t) time + 1u
+                && !std::signbit (fb) && fast::neonMatchesScalar())
+                return writeFirstPass (l, r, n);
+            beforeFirstEcho = false;
+        }
+#endif
         if (! filled)
         {
             if (wet > 0.0f && step == 0.0f)
@@ -410,6 +483,32 @@ public:
     }
 
 private:
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // Before the first tap reaches a written frame the feedback filters are
+    // silent. Keep the right history logically empty until real repeats arrive.
+    void writeFirstPass (float* l, float* r, int n)
+    {
+        auto& left = line[0];
+        auto& right = line[1];
+        // The first tap is before the end of the ring, so this write cannot wrap.
+        // The +0 additions preserve signed-zero behavior on the feedback and wet paths.
+        float* const dst = left.buffer.data() + left.at;
+        for (int i = 0; i < n; ++i)
+        {
+            dst[i] = (l[i] + r[i]) * 0.5f + 0.0f;
+            l[i] += 0.0f;
+            r[i] += 0.0f;
+        }
+        left.at += (uint32_t) n;
+        right.at = left.at;
+        if (! filled)
+        {
+            left.fill = left.at;
+            right.fill = 0;
+        }
+    }
+#endif
+
     void run (float* l, float* r, int n)
     {
         if (wet <= 0.0f)
@@ -417,21 +516,44 @@ private:
             for (int i = 0; i < n; ++i) line[0].push (0.0f), line[1].push (0.0f), time += step;
             return;
         }
-        for (int i = 0; i < n; ++i)
+        if (step == 0.0f) runWet<false> (l, r, n);
+        else runWet<true> (l, r, n);
+    }
+
+    template <bool gliding>
+    void runWet (float* l, float* r, int n)
+    {
+        float* const left = line[0].buffer.data();
+        float* const right = line[1].buffer.data();
+        const uint32_t mask = line[0].mask;
+        uint32_t at = line[0].at;
+        float delay = time;
+        uint32_t offset = (uint32_t) delay;
+        float fraction = delay - (float) offset;
+        for (int i = 0; i < n; ++i, ++at)
         {
-            const float a = line[0].tapFrac (time), b = line[1].tapFrac (time);
-            time += step;
+            if constexpr (gliding)
+            {
+                offset = (uint32_t) delay;
+                fraction = delay - (float) offset;
+                delay += step;
+            }
+            const uint32_t tap = at - 1u - offset;
+            const float a = DelayLine::interpolate (left, mask, tap, fraction);
+            const float b = DelayLine::interpolate (right, mask, tap, fraction);
             // the feedback filtered: a gentle low-pass and high-pass, so the repeats darken and thin
             lp[0] += (b - lp[0]) * lowCoef;
             hp[0] += (lp[0] - hp[0]) * highCoef;
             lp[1] += (a - lp[1]) * lowCoef;
             hp[1] += (lp[1] - hp[1]) * highCoef;
             const float mono = (l[i] + r[i]) * 0.5f;
-            line[0].push (mono + fb * (lp[0] - hp[0]));
-            line[1].push (fb * (lp[1] - hp[1]));
+            left[at & mask] = mono + fb * (lp[0] - hp[0]);
+            right[at & mask] = fb * (lp[1] - hp[1]);
             l[i] += wet * a;
             r[i] += wet * b;
         }
+        line[0].at = line[1].at = at & mask;
+        if constexpr (gliding) time = delay;
     }
 
     float rate = 48000.0f;
@@ -439,6 +561,9 @@ private:
     float time = 0.0f, step = 0.0f, wet = 0.0f, fb = 0.0f, lowCoef = 0.0f, highCoef = 0.0f;
     float lp[2] {}, hp[2] {};
     bool primed = false, clean = false, filled = true;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    bool beforeFirstEcho = true;
+#endif
 };
 
 // --- Reverb -----------------------------------------------------------------------------------------------------
@@ -452,16 +577,37 @@ public:
         clean = false;
         reset();
         const float scale = rate / 48000.0f;
-        for (int i = 0; i < lines; ++i) fdn[i].allocate ((size_t) (baseLength[i] * maxSize * scale) + 64);
+        // Request one extra cache line per feedback buffer to reduce conflicts
+        // between power-of-two rings. Delay taps and masks use the original size.
+#if defined(REVERIE_SP16) && defined(__arm__)
+        constexpr size_t feedbackPadding = 32 / sizeof (float);
+#else
+        constexpr size_t feedbackPadding = 0;
+#endif
+        for (int i = 0; i < lines; ++i)
+            fdn[i].allocate ((size_t) (baseLength[i] * maxSize * scale) + 64, feedbackPadding);
+        size_t samples = 0;
+        maxDiffLength = 0;
         for (int c = 0; c < 2; ++c)
         {
             pre[c].allocate ((size_t) (0.26f * rate) + 4);
             for (int k = 0; k < diffusers; ++k)
             {
-                diffLength[c][k] = std::max (1u, (uint32_t) std::lround (diffMs[c][k] * 0.001f * rate));
-                diff[c][k].allocate (diffLength[c][k] + 2);
+                auto& d = diff[c][k];
+                d.length = std::max (1u, (uint32_t) std::lround (diffMs[c][k] * 0.001f * rate));
+                samples += d.length;
+                maxDiffLength = std::max (maxDiffLength, d.length);
             }
         }
+        diffusion = std::make_unique<float[]> (samples);
+        float* next = diffusion.get();
+        for (auto& channel : diff)
+            for (auto& d : channel)
+            {
+                d.begin = d.head = next;
+                next += d.length;
+            }
+        diffWritten = maxDiffLength;
         shift.allocate ((size_t) (0.2f * rate) + 4);
         filled = shiftFilled = true;
         window = 0.065f * rate;
@@ -484,12 +630,12 @@ public:
     void clearLines()
     {
         filled = shiftFilled = false;
-        writePosition = 0;
+        writePosition = diffWritten = diffOffset = diffSpan = 0;
         for (auto& d : fdn) d.clear();
         for (int c = 0; c < 2; ++c)
         {
             pre[c].clear();
-            for (auto& d : diff[c]) d.clear();
+            for (auto& d : diff[c]) d.head = d.begin;
             hp[c] = 0.0f;
         }
         shift.clear();
@@ -562,11 +708,18 @@ private:
     // since the clear, set to silence.
     void silenceStale (int n)
     {
-        for (int c = 0; c < 2; ++c)
+        for (auto& d : pre)
+            if (predelay >= 1.0f) d.silenceStaleFixed ((uint32_t) predelay, 1u, (uint32_t) n);
+        // A clear rewinds all six rings. Before the first turn of each ring, only
+        // the slots this block can read need clearing. Later turns read our own writes.
+        if (diffWritten < maxDiffLength)
         {
-            if (predelay >= 1.0f) pre[c].silenceStaleFixed ((uint32_t) predelay, 1u, (uint32_t) n);
-            for (int k = 0; k < diffusers; ++k)
-                diff[c][k].silenceStaleFixed (diffLength[c][k] - 1u, 0u, (uint32_t) n);
+            const uint32_t end = std::min (maxDiffLength, diffWritten + (uint32_t) n);
+            for (auto& channel : diff)
+                for (auto& d : channel)
+                    if (diffWritten < d.length)
+                        std::fill (d.begin + diffWritten, d.begin + std::min (end, d.length), 0.0f);
+            diffWritten = end;
         }
         for (int j = 0; j < lines; ++j)
         {
@@ -579,11 +732,8 @@ private:
         }
         filled = true;
         for (auto& d : fdn) d.wrote ((uint32_t) n), filled &= d.full();
-        for (int c = 0; c < 2; ++c)
-        {
-            pre[c].wrote ((uint32_t) n), filled &= pre[c].full();
-            for (auto& d : diff[c]) d.wrote ((uint32_t) n), filled &= d.full();
-        }
+        for (auto& d : pre) d.wrote ((uint32_t) n), filled &= d.full();
+        filled &= diffWritten == maxDiffLength;
     }
     void silenceStaleShift (int n)
     {
@@ -610,11 +760,7 @@ private:
             return;
         }
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        // ARMv7 NEON rounds to nearest and flushes subnormals. Use it only when
-        // the host has selected matching scalar behavior on this audio thread.
-        uint32_t fpscr;
-        asm volatile ("vmrs %0, fpscr" : "=r" (fpscr));
-        if ((fpscr & (7u << 22)) == (1u << 24))
+        if (fast::neonMatchesScalar())
             return runWet<true> (l, r, n);
 #endif
         runWet<false> (l, r, n);
@@ -623,16 +769,47 @@ private:
     template <bool vectorFeedback>
     void runWet (float* l, float* r, int n)
     {
+        // Until the next diffuser wraps, each stage reads its expired sample and
+        // writes its replacement at the same address. Event splits share that span.
+        while (n > 0)
+        {
+            if (diffOffset == diffSpan)
+            {
+                uint32_t available = UINT32_MAX;
+                for (auto& channel : diff)
+                    for (auto& d : channel)
+                    {
+                        d.head += diffSpan;
+                        float* const end = d.begin + d.length;
+                        if (d.head == end) d.head = d.begin;
+                        available = std::min (available, (uint32_t) (end - d.head));
+                    }
+                diffSpan = available;
+                diffOffset = 0;
+            }
+            const int count = std::min ((uint32_t) n, diffSpan - diffOffset);
+            runWetSpan<vectorFeedback> (l, r, count);
+            diffOffset += (uint32_t) count;
+            l += count;
+            r += count;
+            n -= count;
+        }
+    }
+
+    template <bool vectorFeedback>
+    void runWetSpan (float* l, float* r, int n)
+    {
         // Local copies: the compiler keeps them in registers (the buffers cannot be seen to move).
         float* line[lines];
         uint32_t lineMask[lines];
         uint32_t at = writePosition;
         for (int j = 0; j < lines; ++j) line[j] = fdn[j].buffer.data(), lineMask[j] = fdn[j].mask;
         float* dbuf[2][diffusers];
-        uint32_t dmask[2][diffusers];
         for (int c = 0; c < 2; ++c)
             for (int k = 0; k < diffusers; ++k)
-                dbuf[c][k] = diff[c][k].buffer.data(), dmask[c][k] = diff[c][k].mask;
+                dbuf[c][k] = diff[c][k].head + diffOffset;
+        float* const preBuffer[2] = { pre[0].buffer.data(), pre[1].buffer.data() };
+        const uint32_t preMask = pre[0].mask;
         const bool tapPre = predelay >= 1.0f;
         const uint32_t preOffset = (uint32_t) predelay;
         const float preFraction = predelay - (float) preOffset;
@@ -645,16 +822,15 @@ private:
             for (int c = 0; c < 2; ++c)
             {
                 hp[c] += (in[c] - hp[c]) * highCoef;
-                pre[c].push (in[c] - hp[c] + shimFeed);
-                float x = pre[c].tap (tapPre ? preOffset : 0);
-                if (tapPre) x += (pre[c].tap (preOffset + 1) - x) * preFraction;
+                float x = in[c] - hp[c] + shimFeed;
+                preBuffer[c][at & preMask] = x;
+                if (tapPre) x = DelayLine::interpolate (preBuffer[c], preMask, at - preOffset, preFraction);
                 for (int k = 0; k < diffusers; ++k)
                 {
                     float* b = dbuf[c][k];
-                    const uint32_t mk = dmask[c][k];
-                    const float delayed = b[(at - diffLength[c][k]) & mk];
+                    const float delayed = b[i];
                     const float v = x + 0.62f * delayed;
-                    b[at & mk] = v;
+                    b[i] = v;
                     x = delayed - 0.62f * v;
                 }
                 in[c] = x * inputGain;
@@ -764,9 +940,8 @@ private:
             r[i] = r[i] * dryGain + outR * wetGain;
         }
         writePosition = at;
+        pre[0].at = pre[1].at = at & preMask;
         for (int j = 0; j < lines; ++j) fdn[j].at = at & lineMask[j], mod[j] = m[j];
-        for (int c = 0; c < 2; ++c)
-            for (int k = 0; k < diffusers; ++k) diff[c][k].at = at & dmask[c][k];
     }
 
     static constexpr int diffusers = 3;
@@ -775,9 +950,18 @@ private:
     static constexpr float modHz[lines] = { 0.11f, 0.17f, 0.23f, 0.31f, 0.13f, 0.19f, 0.29f, 0.37f };
     static constexpr float diffMs[2][diffusers] = { { 4.77f, 3.59f, 12.73f }, { 4.31f, 3.11f, 11.23f } };
     float rate = 48000.0f;
-    DelayLine fdn[lines], pre[2], diff[2][diffusers], shift;
-    uint32_t diffLength[2][diffusers] {};
-    uint32_t writePosition = 0; // feedback lines and diffusers advance together while the reverb runs
+    DelayLine fdn[lines], pre[2], shift;
+    struct Diffuser
+    {
+        float* begin = nullptr;
+        float* head = nullptr;
+        uint32_t length = 0;
+    };
+    std::unique_ptr<float[]> diffusion;
+    Diffuser diff[2][diffusers];
+    uint32_t diffWritten = 0, maxDiffLength = 0;
+    uint32_t diffOffset = 0, diffSpan = 0; // frames consumed and available before the next wrap
+    uint32_t writePosition = 0; // feedback lines advance together while the reverb runs
     float length[lines] {}, phase[lines] { 0.0f, 0.9f, 1.7f, 2.6f, 3.3f, 4.1f, 4.9f, 5.6f }, mod[lines] {}, modStep[lines] {};
     float gain[lines] {}, damp[lines] {};
     float hp[2] {}, highCoef = 0.0f, dampCoef = 0.5f, predelay = 0.0f, inputGain = 0.4f;

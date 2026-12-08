@@ -113,3 +113,11 @@ $(OUT)/sp16-reverb-test-arm: tests/sp16-reverb.cpp src/fx.h Makefile
 .PHONY: test-sp16-reverb
 test-sp16-reverb: $(OUT)/sp16-reverb-test-arm
 	qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot $<
+
+$(OUT)/sp16-wave-level-test-arm: tests/sp16-wave-level.cpp $(HEADERS) Makefile
+	@mkdir -p $(OUT)
+	$(SP16_CXX) $(BASE) $(SP16_OPT) $(WARN) -DREVERIE_SP16 $< -static-libstdc++ -static-libgcc -o $@
+
+.PHONY: test-sp16-wave-level
+test-sp16-wave-level: $(OUT)/sp16-wave-level-test-arm
+	qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot $<

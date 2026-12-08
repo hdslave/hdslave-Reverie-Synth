@@ -63,7 +63,8 @@ struct Rng
     uint32_t s = 0x2545f491u;
     uint32_t next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
     float unit() { return (float) (next() >> 8) * (1.0f / 16777216.0f); }
-    float bipolar() { return unit() * 2.0f - 1.0f; }
+    // The top 24 bits are exactly representable. Scale them directly to [0, 2).
+    float bipolar() { return (float) (next() >> 8) * (1.0f / 8388608.0f) - 1.0f; }
 };
 
 // The path a Motion shape draws, at phase t (cycles), in -1..1 each way.
@@ -185,6 +186,7 @@ public:
 #if defined(REVERIE_SP16) && defined(__arm__)
         // Avoid the ARMv7 singleton guard and its memory barrier on every oscillator control tick.
         waveBank = &WaveBank::get();
+        curveInputs = {};
 #else
         (void) WaveBank::get();
 #endif
@@ -209,6 +211,7 @@ public:
         motionPhase = 0.0;
         groups = 0;
         fxAwake = false;
+        mayHaveLatchedVoices = false;
         activeCount = 0;
         tickPeak = 0.0f;
         noise = 0x1234567u;
@@ -223,8 +226,17 @@ public:
         publishedQuiet = false;
         sh.amp = {};
         sh.flt = {};
-        for (auto& f : fading) f.ticks = 0;
-        fadingSlots = 0;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        for (int i = 0; i < maxVoices; ++i)
+        {
+            fading[i].pan = nullptr;
+            voices[i].shortPanSlot = (uint8_t) i;
+            fading[i].shortPanSlot = (uint8_t) (maxVoices + i);
+        }
+        std::fill_n (panRefs, 2 * maxVoices, uint8_t (0));
+        freePans = ~uint64_t (0) >> (64 - 2 * maxVoices);
+#endif
+        fadingSlots = fadesNextTick = fadesFollowingTick = 0;
         wokeAt = ~0ull;
         dirty = true, smoothing = false;
         derive();
@@ -245,6 +257,10 @@ public:
     }
 
     // --- Notes ------------------------------------------------------------------------------------------------------
+#if defined(REVERIE_SP16) && defined(__arm__)
+    // Start chord dispatch on a Cortex-A9 instruction-cache line.
+    __attribute__((aligned (32)))
+#endif
     void noteOn (int key, float velocity, int channel = 0, int32_t noteId = -1)
     {
         if (key < 0 || key >= noteKeyCount || channel < 0 || channel >= 16) return;
@@ -272,23 +288,7 @@ public:
         }
         if (noteId < 0 && input.struck.test (key))
         {
-            for (auto& v : voices)
-                if (v.active && v.pressed && v.key == key && v.channel == channel && v.noteId < 0)
-                {
-                    if (velocity <= v.strikeVelocity) continue;
-                    v.strikeVelocity = velocity;
-                    v.velocity = std::clamp (velocity * v.jitter, 0.02f, 1.0f);
-                    v.gain = velocityGain (v.velocity, target[ParamId::velocity]) * v.level;
-                    // A voice born between ticks already has its first filter and gain ramps.
-                    // Recreate only that unheard attack, with exactly its original random draws.
-                    if (tickPos != 0 && v.born == now && v.group == v.birthGroup && v.waitTicks == 0)
-                    {
-                        const Rng next = rng;
-                        rng.s = v.birthSeed;
-                        start (v, key, v.group, (int) v.target, v.velocity, v.gain, v.index, v.size, v.isBass, 0, v.latched);
-                        rng = next;
-                    }
-                }
+            replayStrike (key, channel, velocity);
             return;
         }
         const PadKey pad = padOf (key);
@@ -312,7 +312,8 @@ public:
                     && v.key == slideFrom && ! separateStrike (v);
         if (noteId < 0 && ! (slideHeld && slideFrom == key)) replaceKey (key, channel);
 
-        int notes[maxChordNotes], count = 0;
+        int8_t notes[maxChordNotes];
+        int count = 0;
         const int shift = 12 * (int) chordSet[ParamId::octave] + pad.shift;
         for (int i = 0; i < chord.count; ++i)
         {
@@ -357,12 +358,19 @@ public:
             }
         }
         if (latching)
+        {
+            mayHaveLatchedVoices = true;
             for (auto& v : voices)
                 if (v.active && v.gated && v.latched && v.group != group && ! separateStrike (v)) v.replaceNow();
+        }
 
         const float strumTicks = strumMs (chordSet[ParamId::strum]) * 0.001f * tickRate;
         const float human = chordSet[ParamId::humanize];
         const float norm = 1.0f / std::sqrt ((float) std::max (count, 1));
+#if defined(REVERIE_SP16) && defined(__arm__)
+        ChordSlots slots;
+        if (reused < count) slots = chordSlots (group);
+#endif
         for (int i = 0; i < count; ++i)
         {
             const bool isBass = bassFirst && i == 0;
@@ -379,11 +387,19 @@ public:
                 if (slideHeld && input.legato) v.pitch = v.target; // the legato pedal (CC 68): there at once
                 v.velocity = vel, v.gain = gain, v.jitter = jitter, v.level = level;
                 v.latched = latching, v.sustained = false;
-                v.panAt = -9.0f; // its place in the chord moved
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+                v.panUnison[0] = 0; // its place in the chord moved
+#else
+                v.panAt = -9.0f;
+#endif
                 continue;
             }
+#if defined(REVERIE_SP16) && defined(__arm__)
+            Voice& v = allocate (group, slots);
+#else
             Voice& v = allocate (group);
-            int wait = (int) std::lround (strumTicks * (float) i);
+#endif
+            int wait = strumTicks == 0.0f ? 0 : (int) std::lround (strumTicks * (float) i);
             if (human > 0.0f) wait += (int) (human * human * 0.02f * tickRate * rng.unit()); // up to 20 ms late
             start (v, key, group, notes[i], vel, gain, i, count, isBass, wait, latching);
             v.jitter = jitter, v.level = level;
@@ -469,11 +485,14 @@ public:
         {
             if (tickPos == 0) tick();
             const int n = (int) std::min<uint32_t> (frames, (uint32_t) (tickSize - tickPos));
-            std::fill (left, left + n, 0.0f);
-            std::fill (right, right + n, 0.0f);
             // The clocks and output ramp still run while the synth sleeps.
             if (!quiet() || fadingSlots != 0)
                 renderVoices (left, right, n);
+            else
+            {
+                std::fill (left, left + n, 0.0f);
+                std::fill (right, right + n, 0.0f);
+            }
             if (fxAwake)
             {
 #ifdef REVERIE_SP16
@@ -482,14 +501,28 @@ public:
                 ensemble.process (left, right, n);
                 delay.process (left, right, n);
                 reverb.process (left, right, n);
-                for (int i = 0; i < n; ++i)
+                int i = 0;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+                const uintptr_t l = (uintptr_t) left, r = (uintptr_t) right;
+                if (n >= 4 && volumeStep == 0.0f && volumeNow > 0.0f
+                    && (l < r ? r - l : l - r) >= n * sizeof (float) && fast::neonMatchesScalar())
                 {
-                    left[i] = limit (left[i] * volumeNow);
-                    right[i] = limit (right[i] * volumeNow);
-                    volumeNow += volumeStep;
-                    const float a = std::max (std::fabs (left[i]), std::fabs (right[i]));
-                    tickPeak = std::max (tickPeak, a);
+                    // Below the limiter knee a settled gain needs only one multiply per sample.
+                    for (; i + 4 <= n; i += 4)
+                    {
+                        const float32x4_t a = vmulq_n_f32 (vld1q_f32 (left + i), volumeNow);
+                        const float32x4_t b = vmulq_n_f32 (vld1q_f32 (right + i), volumeNow);
+                        const float32x4_t peak = vmaxq_f32 (vabsq_f32 (a), vabsq_f32 (b));
+                        const float32x2_t pair = vmax_f32 (vget_low_f32 (peak), vget_high_f32 (peak));
+                        const float high = vget_lane_f32 (vpmax_f32 (pair, pair), 0);
+                        if (! (high <= limiterKnee)) break;
+                        vst1q_f32 (left + i, a);
+                        vst1q_f32 (right + i, b);
+                        tickPeak = std::max (tickPeak, high);
+                    }
                 }
+#endif
+                if (i < n) finishOutput (left, right, i, n);
             }
             else
                 for (int i = 0; i < n; ++i) volumeNow += volumeStep;
@@ -512,43 +545,149 @@ public:
     }
 
 private:
-    struct Voice
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    struct StereoSvf
     {
-        bool active = false, gated = false, latched = false, sustained = false, isBass = false, choking = false;
-        int key = -1, channel = 0;
-        int32_t noteId = -1;
-        bool pressed = false;
-        float strikeVelocity = 0.0f;
-        uint32_t group = 0, birthGroup = 0, birthSeed = 0;
-        int index = 0, size = 1;
-        int waitTicks = 0;
-        float velocity = 1.0f, gain = 1.0f, jitter = 1.0f, level = 1.0f;
-        float pitch = 60.0f, target = 60.0f;
-        uint64_t born = 0;
+        float32x2_t s1 {}, s2 {}; // the left and right channels stay paired between spans
+        void clear() { s1 = s2 = vdup_n_f32 (0.0f); }
+
+        struct Coefficients
+        {
+            float32x2_t a1, a2, a3;
+            Coefficients (float a1, float a2, float a3)
+                : a1 (vdup_n_f32 (a1)), a2 (vdup_n_f32 (a2)), a3 (vdup_n_f32 (a3)) {}
+        };
+
+        void step (float32x2_t x, const Coefficients& c, float32x2_t& v1, float32x2_t& v2)
+        {
+            const float32x2_t v3 = vsub_f32 (x, s2);
+            // Cortex-A9 VMLA rounds the product before adding.
+            v1 = vmla_f32 (vmul_f32 (s1, c.a1), v3, c.a2);
+            v2 = vmla_f32 (vmla_f32 (s2, s1, c.a2), v3, c.a3);
+            s1 = vsub_f32 (vadd_f32 (v1, v1), s1);
+            s2 = vsub_f32 (vadd_f32 (v2, v2), s2);
+        }
+    };
+#endif
+
+    static uint32_t scalarFpMode()
+    {
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        return fast::armScalarFpMode();
+#else
+        return 0;
+#endif
+    }
+
+    struct MixOptions
+    {
+        uint32_t fpMode;
+        bool vectorGain;
+    };
+
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // Voices with identical stereo placement can share the same immutable row.
+    // Each live voice and each steal fade can own at most one reference.
+    struct PanGains
+    {
+        float left[maxStreams] {}, right[maxStreams] {};
+        float width = -1.0f, home = 0.0f;
+    };
+    static constexpr uint8_t noPan = 0xff;
+    enum class ShortPan : uint8_t { empty, deferredNearest, ready };
+    static_assert (2 * maxVoices <= 64);
+#endif
+    // Steal fades keep the last render state without carrying the old
+    // voice's note, allocation, envelope and modulation bookkeeping.
+    struct VoiceRenderState
+    {
         uint32_t phase[maxStreams] {}, inc[maxStreams] {};
+#if defined(REVERIE_SP16) && defined(__arm__)
+        WaveBank::Segment table[2] {};
+#else
         const float* seg[2] {}; // each oscillator's segment (waves.h): its unison share it
         uint32_t shift[2] {};
-        float wobble[maxStreams] {}, panL[maxStreams] {}, panR[maxStreams] {}, oscGain[2] {};
-#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        // Consecutive short event spans share the stereo stream gains until control() runs again.
-        float shortPan[2 * maxStreams] {};
-        unsigned shortPanReady = 0;
 #endif
-        float panAt = -9.0f;
-        int panUnison[2] {};
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        const PanGains* pan = nullptr;
+#else
+        float panL[maxStreams] {}, panR[maxStreams] {};
+#endif
+        float oscGain[2] {};
         float morphNow[2] {}, morphStep[2] {};
-        int frame[2] { -1, -1 };
-        Envelope amp, flt;
         float ampNow = 0.0f, ampStep = 0.0f, airNow = 0.0f, airStep = 0.0f;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        // These four bytes fit ahead of the aligned stereo filter state.
+        uint8_t filterMode = 0, filterFpMode = 0xff;
+        // Consecutive short event spans share the stereo stream gains until control() runs again.
+        uint8_t shortPanSlot = 0;
+        ShortPan shortPan = ShortPan::empty;
+        StereoSvf filterState[2];
+        float firstA1 = 0.0f;
+        // LP24 needs g to rebuild the Butterworth stage. BP and HP need damping.
+        float cutoffOrDamping = 0.5f;
+#else
         Svf fl[2], fr[2]; // the left and right states of each stage
-        float g = 0.5f, k = 2.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float g = 0.5f, k = 2.0f;
+#endif
+        float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#if ! (defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON))
         int filterMode = 0;
+#endif
+    };
+
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    __attribute__((noinline)) static StereoSvf::Coefficients firstStageForMode (float g)
+    {
+        const float a1 = 1.0f / (1.0f + g * (g + 1.4142136f));
+        const float a2 = g * a1;
+        return { a1, a2, g * a2 };
+    }
+
+    static StereoSvf::Coefficients firstStage (const VoiceRenderState& v, uint32_t fpMode)
+    {
+        // Rebuild from g if the host changed rounding or flush mode after
+        // control() or during the steal fade.
+        if (__builtin_expect (v.filterFpMode != fpMode, false)) return firstStageForMode (v.cutoffOrDamping);
+        const float a2 = v.cutoffOrDamping * v.firstA1;
+        return { v.firstA1, a2, v.cutoffOrDamping * a2 };
+    }
+#endif
+
+    struct Voice : VoiceRenderState
+    {
+        static_assert (noteKeyCount <= 32768 && maxChordNotes <= 255 && maxUnison <= 127 && waveFrames <= 128);
+        bool active = false, gated = false, latched = false, sustained = false, isBass = false, choking = false;
+        int16_t key = -1;
+        uint64_t born = 0;
+        uint8_t channel = 0;
+        bool pressed = false;
+        uint8_t index = 0, size = 1;
+        int32_t noteId = -1;
+        float strikeVelocity = 0.0f;
+        uint32_t group = 0, birthGroup = 0, birthSeed = 0;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        // At the 192 kHz ceiling, seven strum intervals plus humanize wait at most
+        // 12,840 ticks. A release queued before the note starts cannot wait longer.
+        int16_t waitTicks = 0, releaseIn = -1;
+#else
+        int waitTicks = 0;
+#endif
+        float velocity = 1.0f, gain = 1.0f, jitter = 1.0f, level = 1.0f;
+        float pitch = 60.0f, target = 60.0f;
+        float wobble[maxStreams] {};
+#if ! (defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON))
+        float panAt = -9.0f;
+#endif
+        int8_t panUnison[2] {}, frame[2] { -1, -1 };
+        Envelope amp, flt;
         float lfoPhase = 0.0f, lfoRandom = 0.0f, lfoRandomTarget = 0.0f;
-        uint32_t lfoTicks = 0, ticks = 0;
+#if ! (defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON))
+        int releaseIn = -1;
+#endif
+        uint32_t ticks = 0; // reset when the strum starts, also clocks the LFO fade
         float drift[2] {};
         double startBeat = 0.0;
-
-        int releaseIn = -1; // a note let go before it was heard: the ticks it plays from its turn, then lets go
 
         // Let go (its pad up, the pedal up, Latch off). A note not heard yet plays as long as the pad was held, at
         // least its first tick: one before its strum turn, or one let go on the sample it struck, before its first
@@ -626,8 +765,9 @@ private:
     uint64_t publishedAt = ~0ull; // the sample the page's picture was last published at (publish())
     float glideCoefAt = -1.0f, glideCoef = 1.0f; // the glide coefficient at an exact knob value (control())
     float motionHzAt = -1.0f, motionHzFor = 0.0f; // Motion's rate at an exact smoothed value (advanceClocks())
-    VoicingSet shown {};
     bool fxAwake = false;
+    // Only a latched strike can leave voices for the latch-off scan.
+    bool mayHaveLatchedVoices = false;
     uint64_t wokeAt = ~0ull; // the sample a note woke the engine on
     uint32_t silentTicks = 0;
     float tickPeak = 0.0f;
@@ -636,12 +776,19 @@ private:
     bool volumePrimed = false;
     bool publishedQuiet = false;
     const Voice* newestVoice = nullptr;
-    struct Fading { Voice voice; int ticks = 0; };
-    Fading fading[maxVoices];
-    uint32_t fadingSlots = 0; // a bit a slot fading
+    VoiceRenderState fading[maxVoices];
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // Only short event fragments need these gains. Full ticks scan the compact voice state.
+    alignas (16) float shortPanStorage[2 * maxVoices][2 * maxStreams] {};
+#endif
+    uint32_t fadingSlots = 0;
+    // A steal on a tick boundary survives two tick updates. A mid-tick steal survives one.
+    uint32_t fadesNextTick = 0, fadesFollowingTick = 0;
     static_assert (maxVoices <= 32, "a bit a slot");
     uint32_t noise = 0x1234567u;
     float airLp[2] {}, airHp[2] {};
+
+    static constexpr int motionRouteCount = 4;
 
     // What every voice reads each tick (from the smoothed knobs).
     struct Shared
@@ -658,19 +805,50 @@ private:
         bool retrig = false, sync = false;
         float depth = 0.0f, spreadPath = 0.0f, mx = 0.0f, my = 0.0f, motionRate = 0.0f;
         double divBeats = 16.0;
-        int dest[4] {};
-        float amt[4] {};
+        uint8_t routeSlot[motionRouteCount] {}, routeIndex[Dest::count] {};
+        float amt[motionRouteCount] {};
         float unisonGain[2] { 1.0f, 1.0f };
         float at[maxUnison][maxUnison] {}; // each unison voice's place, -1 .. 1, for 1 to 4 of them
         float volume = 0.7f, ensHz = 0.35f, decay = 5.0f, damp = 5500.0f, predelay = 20.0f;
     } sh;
 
+    // Voices at a shared Motion point use the same knob and route calculations.
+    struct VoiceModulation
+    {
+        float lfoDepth, detune, width, damping, level, air, oscGain[2];
+    };
+
+#if defined(REVERIE_SP16) && defined(__arm__)
+    __attribute__((noinline))
+#endif
+    VoiceModulation voiceModulation (const float* mod) const
+    {
+        const float mix = std::clamp (mod[sh.routeIndex[Dest::oscMix]], -1.0f, 1.0f);
+        return {
+            std::clamp (1.0f + mod[sh.routeIndex[Dest::lfoDepth]], 0.0f, 2.0f),
+            std::clamp (1.0f + mod[sh.routeIndex[Dest::detune]], 0.0f, 3.0f),
+            std::clamp (sh.width + mod[sh.routeIndex[Dest::width]], 0.0f, 1.0f),
+            2.0f - 1.94f * std::clamp (sh.reso + mod[sh.routeIndex[Dest::resonance]], 0.0f, 1.0f),
+            std::clamp (1.0f + mod[sh.routeIndex[Dest::level]] * 0.5f, 0.0f, 1.5f),
+            std::clamp (sh.air + mod[sh.routeIndex[Dest::air]] * 0.15f, 0.0f, 0.5f),
+            { (sh.level[0] * (1.0f - std::max (0.0f, mix))) * sh.unisonGain[0],
+              (sh.level[1] * (1.0f + std::min (0.0f, mix))) * sh.unisonGain[1] }
+        };
+    }
+
     struct MotionRoutes
     {
         float x, y;
-        float amount[Dest::count];
+        float amount[motionRouteCount + 1]; // slot zero supplies every unmapped destination
+#if defined(REVERIE_SP16) && defined(__arm__)
+        VoiceModulation voice;
+        uint32_t fpMode;
+#endif
     };
 
+#if defined(REVERIE_SP16) && defined(__arm__)
+    __attribute__((noinline))
+#endif
     void routeMotion (MotionRoutes& routes, float px, float py) const
     {
         routes.x = sh.mx;
@@ -680,37 +858,72 @@ private:
             routes.x = std::clamp (sh.mx + sh.depth * px, -1.0f, 1.0f);
             routes.y = std::clamp (sh.my + sh.depth * py, -1.0f, 1.0f);
         }
-        std::fill_n (routes.amount, Dest::count, 0.0f);
-        for (int i = 0; i < 4; ++i)
-            routes.amount[sh.dest[i]] += sh.amt[i] * (i < 2 ? routes.x : routes.y);
+        std::fill_n (routes.amount, motionRouteCount + 1, 0.0f);
+        for (int i = 0; i < motionRouteCount; ++i)
+            routes.amount[sh.routeSlot[i]] += sh.amt[i] * (i < 2 ? routes.x : routes.y);
+#if defined(REVERIE_SP16) && defined(__arm__)
+        routes.fpMode = ~0u;
+#endif
     }
 
 #if defined(REVERIE_SP16) && defined(__arm__)
     const WaveBank* waveBank = nullptr;
-    struct MotionPoint { float x, y; MotionRoutes routes; };
-    MotionPoint motionPoints[maxChordNotes * (maxChordNotes + 1) / 2] {};
-    static_assert (sizeof (motionPoints) / sizeof (MotionPoint) <= 64, "one bit per chord position");
+    float motionPathX = 0.0f, motionPathY = 0.0f;
+    MotionRoutes motionPoints[maxChordNotes * (maxChordNotes + 1) / 2] {};
+    static_assert (sizeof (motionPoints) / sizeof (motionPoints[0]) <= 64, "one bit per chord position");
     uint64_t motionPointsReady = 0;
     float motionTickPhase = 0.0f;
 
-    const MotionPoint& sharedMotionPoint (int size, int index)
+    __attribute__((noinline))
+    MotionRoutes& sharedMotionPoint (int size, int index)
     {
         // Free-running Motion has one point for each position in a chord of a given size.
         const int slot = index == 0 || sh.spreadPath == 0.0f ? 0 : size * (size - 1) / 2 + index;
         const uint64_t bit = uint64_t (1) << slot;
-        MotionPoint& point = motionPoints[slot];
+        MotionRoutes& point = motionPoints[slot];
         if ((motionPointsReady & bit) == 0)
         {
             if (motionPointsReady == 0)
                 motionTickPhase = (float) (motionPhase - std::floor (motionPhase));
             const float place = slot == 0 ? 0.0f : sh.spreadPath * (float) index / (float) size;
-            motionPoint (sh.motion, motionTickPhase + place, point.x, point.y);
-            routeMotion (point.routes, point.x, point.y);
+            float x, y;
+            motionPoint (sh.motion, motionTickPhase + place, x, y);
+            routeMotion (point, x, y);
+            // The Motion panel follows the origin of the path.
+            if (slot == 0)
+            {
+                motionPathX = x;
+                motionPathY = y;
+            }
             motionPointsReady |= bit;
         }
         return point;
     }
 #endif
+
+#if defined(REVERIE_SP16) && defined(__arm__)
+    __attribute__((noinline))
+#endif
+    void replayStrike (int key, int channel, float velocity)
+    {
+        for (auto& v : voices)
+            if (v.active && v.pressed && v.key == key && v.channel == channel && v.noteId < 0)
+            {
+                if (velocity <= v.strikeVelocity) continue;
+                v.strikeVelocity = velocity;
+                v.velocity = std::clamp (velocity * v.jitter, 0.02f, 1.0f);
+                v.gain = velocityGain (v.velocity, target[ParamId::velocity]) * v.level;
+                // A voice born between ticks already has its first filter and gain ramps.
+                // Recreate only that unheard attack, with exactly its original random draws.
+                if (tickPos != 0 && v.born == now && v.group == v.birthGroup && v.waitTicks == 0)
+                {
+                    const Rng next = rng;
+                    rng.s = v.birthSeed;
+                    start (v, key, v.group, (int) v.target, v.velocity, v.gain, v.index, v.size, v.isBass, 0, v.latched);
+                    rng = next;
+                }
+            }
+    }
 
     void replaceKey (int key, int channel)
     {
@@ -766,9 +979,7 @@ private:
     // click) and it starts clean.
     Voice& allocate (uint32_t group)
     {
-        for (auto& v : voices)
-            if (! v.active) return v;
-        auto rather = [group] (const Voice& v, const Voice* best, bool quieter) {
+        const auto rather = [group] (const Voice& v, const Voice* best, bool quieter) {
             if (best == nullptr) return true;
             if ((v.group == group) != (best->group == group)) return best->group == group;
             if (quieter) return v.amp.level < best->amp.level;
@@ -776,7 +987,10 @@ private:
         };
         Voice* best = nullptr;
         for (auto& v : voices)
+        {
+            if (! v.active) return v;
             if (! v.gated && rather (v, best, true)) best = &v;
+        }
         if (best == nullptr)
             for (auto& v : voices)
                 if (rather (v, best, false)) best = &v;
@@ -785,22 +999,123 @@ private:
         return *best;
     }
 
+#if defined(REVERIE_SP16) && defined(__arm__)
+    struct ChordSlots
+    {
+        static_assert (maxChordNotes <= maxVoices, "every chord note has an original slot candidate");
+        uint32_t free = 0, releasing = 0, held = 0;
+        bool overlaps = false;
+    };
+
+    ChordSlots chordSlots (uint32_t group) const
+    {
+        ChordSlots slots;
+        for (int i = 0; i < maxVoices; ++i)
+        {
+            const Voice& voice = voices[i];
+            const uint32_t bit = 1u << i;
+            if (! voice.active) slots.free |= bit;
+            else
+            {
+                slots.overlaps |= voice.group == group;
+                if (voice.gated) slots.held |= bit;
+                else slots.releasing |= bit;
+            }
+        }
+        return slots;
+    }
+
+    int selectReleasing (uint32_t candidates) const
+    {
+        int best = __builtin_ctz (candidates);
+        float level = voices[best].amp.level;
+        for (uint32_t rest = candidates & (candidates - 1); rest != 0; rest &= rest - 1)
+        {
+            const int index = __builtin_ctz (rest);
+            const float other = voices[index].amp.level;
+            if (other < level)
+            {
+                best = index;
+                level = other;
+            }
+        }
+        return best;
+    }
+
+    int selectHeld (uint32_t candidates) const
+    {
+        int best = __builtin_ctz (candidates);
+        uint64_t born = voices[best].born;
+        uint32_t group = voices[best].group;
+        for (uint32_t rest = candidates & (candidates - 1); rest != 0; rest &= rest - 1)
+        {
+            const int index = __builtin_ctz (rest);
+            const Voice& v = voices[index];
+            if (v.born < born || (v.born == born && (int32_t) (v.group - group) < 0))
+            {
+                best = index;
+                born = v.born;
+                group = v.group;
+            }
+        }
+        return best;
+    }
+
+    Voice& allocate (uint32_t group, ChordSlots& slots)
+    {
+        // Glide can put existing voices in this chord before the first
+        // allocation. Keep the per-voice group preference in that case.
+        if (slots.overlaps) return allocate (group);
+        if (slots.free != 0)
+        {
+            const int index = __builtin_ctz (slots.free);
+            slots.free &= slots.free - 1;
+            return voices[index];
+        }
+
+        const bool releasing = slots.releasing != 0;
+        uint32_t& candidates = releasing ? slots.releasing : slots.held;
+        const int best = releasing ? selectReleasing (candidates) : selectHeld (candidates);
+
+        // The incoming chord uses fewer than maxVoices slots. Its new held
+        // voices cannot outrank any untouched voice from a different chord.
+        candidates &= ~(1u << best);
+        Voice& voice = voices[best];
+        fadeOut (voice);
+        voice.active = false;
+        return voice;
+    }
+#endif
+
     // A stolen voice's sound, ramped to silence by the end of the next tick, in a free slot (a busy one is never
     // taken: with all of them fading, the voice stops at once). On a tick's first sample that tick has yet to run and
     // count down: the ramp is 32 samples, over it and the next.
-    void fadeOut (const Voice& v)
+    void fadeOut (Voice& v)
     {
         constexpr uint32_t all = maxVoices == 32 ? ~0u : (1u << maxVoices) - 1u;
         if (v.waitTicks > 0 || (v.ampNow <= 1e-6f && v.airNow <= 1e-6f) || fadingSlots == all) return;
         const int slot = __builtin_ctz (~fadingSlots);
-        Fading& f = fading[slot];
-        f.voice = v;
+        VoiceRenderState& f = fading[slot];
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        // Transfer the live pan row and its short-span gains to the new fade.
+        // The incoming note can use the old fade slot's short-span storage.
+        const uint8_t spare = f.shortPanSlot;
+        releasePan (f.pan);
+#endif
+        f = v;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        v.pan = nullptr;
+        v.shortPanSlot = spare;
+        v.shortPan = ShortPan::empty;
+#endif
         const float samples = (float) (2 * tickSize - tickPos);
-        f.voice.ampStep = -v.ampNow / samples;
-        f.voice.airStep = -v.airNow / samples;
-        f.voice.morphStep[0] = f.voice.morphStep[1] = 0.0f;
-        f.ticks = tickPos == 0 ? 3 : 2;
-        fadingSlots |= 1u << slot;
+        f.ampStep = -v.ampNow / samples;
+        f.airStep = -v.airNow / samples;
+        f.morphStep[0] = f.morphStep[1] = 0.0f;
+        const uint32_t bit = 1u << slot;
+        fadingSlots |= bit;
+        fadesNextTick |= bit;
+        if (tickPos == 0) fadesFollowingTick |= bit;
     }
 
     void start (Voice& v, int key, uint32_t group, int note, float vel, float gain, int index, int size, bool isBass, int wait, bool latching)
@@ -815,15 +1130,23 @@ private:
         v.born = now;
         v.amp = Envelope {}, v.flt = Envelope {};
         v.ampNow = 0.0f, v.airNow = 0.0f, v.airStep = 0.0f;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        for (auto& f : v.filterState) f.clear();
+#else
         for (auto& f : v.fl) f.clear();
         for (auto& f : v.fr) f.clear();
+#endif
         v.ampStep = 0.0f;
         v.amp.level = 0.0f;
         v.frame[0] = v.frame[1] = -1;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        v.panUnison[0] = 0;
+#else
         v.panAt = -9.0f;
+#endif
         v.lfoPhase = rng.unit();
         v.lfoRandom = v.lfoRandomTarget = rng.bipolar();
-        v.lfoTicks = 0, v.ticks = 0;
+        v.ticks = 0;
         v.drift[0] = rng.bipolar() * 0.5f, v.drift[1] = rng.bipolar() * 0.5f;
         v.startBeat = beatClock;
         for (int s = 0; s < maxStreams; ++s)
@@ -848,11 +1171,9 @@ private:
     // --- The control tick ------------------------------------------------------------------------------------------
     void tick()
     {
-        for (uint32_t m = fadingSlots; m != 0; m &= m - 1)
-        {
-            const int slot = __builtin_ctz (m);
-            if (--fading[slot].ticks == 0) fadingSlots &= ~(1u << slot);
-        }
+        fadingSlots = fadesNextTick;
+        fadesNextTick = fadesFollowingTick;
+        fadesFollowingTick = 0;
         // Asleep (nothing sounds, the tails are gone): the knobs go straight to their values and the clocks run on.
         if (! fxAwake && activeCount == 0)
         {
@@ -891,8 +1212,8 @@ private:
         {
             float px = 0.0f, py = 0.0f; // the path's own point, for the page
 #if defined(REVERIE_SP16) && defined(__arm__)
-            const MotionPoint& point = sharedMotionPoint (1, 0);
-            px = point.x, py = point.y;
+            sharedMotionPoint (1, 0);
+            px = motionPathX, py = motionPathY;
 #else
             motionPoint (sh.motion, (float) (motionPhase - std::floor (motionPhase)), px, py);
 #endif
@@ -901,19 +1222,23 @@ private:
         }
 
         // Latch turned off: latched chords whose pads are up let go.
-        if (target[ParamId::latch] < 0.5f)
+        if (mayHaveLatchedVoices && target[ParamId::latch] < 0.5f)
+        {
+            mayHaveLatchedVoices = false;
             for (auto& v : voices)
                 if (v.active && v.latched)
                 {
                     v.latched = false;
                     if (!v.pressed) v.releaseNow();
                 }
+        }
         newestVoice = nullptr;
         for (const auto& v : voices)
             if (v.active && (v.waitTicks == 0 || v.waitTicks == 1)
                 && (newestVoice == nullptr || v.born > newestVoice->born || (v.born == newestVoice->born && v.index < newestVoice->index)))
                 newestVoice = &v;
         int active = 0;
+        const uint32_t fpMode = scalarFpMode();
         for (auto& v : voices)
         {
             if (! v.active) continue;
@@ -924,12 +1249,12 @@ private:
                 if (--v.waitTicks != 0) continue;
                 v.ticks = 0;
                 begin (v);
-                control (v, true);
+                control (v, true, fpMode);
                 continue;
             }
             // (A note let go on the sample it struck, on this tick's, waits for this first tick before counting.)
             if (v.releaseIn > 0 && v.ticks > 0 && --v.releaseIn == 0) v.releaseNow();
-            control (v, false);
+            control (v, false, fpMode);
             if (v.active) ++active;
         }
         activeCount = active;
@@ -989,14 +1314,83 @@ private:
 #endif
     }
 
+#if defined(REVERIE_SP16) && defined(__arm__)
+    struct CurveInputs
+    {
+        uint32_t mode = ~0u;
+        float airTone = -1.0f, cutoff = -1.0f, lfoRate = -1.0f, motionRate = -1.0f,
+              ensRate = -1.0f, decay = -1.0f, damp = -1.0f;
+    } curveInputs;
+#endif
+
+    void deriveCurves (const float* p)
+    {
+        using namespace ParamId;
+#if defined(REVERIE_SP16) && defined(__arm__)
+        const uint32_t mode = fast::armScalarFpMode();
+        const bool refresh = mode != curveInputs.mode;
+        curveInputs.mode = mode;
+        // Most edits leave these nonlinear curves alone. Match the scalar FP mode
+        // as well as the knob value when reusing a result.
+        const auto changed = [refresh] (float value, float& previous)
+        {
+            const bool update = refresh || value != previous;
+            previous = value;
+            return update;
+        };
+        if (changed (p[airTone], curveInputs.airTone))
+            sh.airCoef = onePoleCoef (900.0f * std::pow (18.0f, p[airTone]), rate);
+        if (refresh) sh.airHigh = onePoleCoef (350.0f, rate);
+        if (changed (p[cutoff], curveInputs.cutoff)) sh.cutoffOct = std::log2 (cutoffHz (p[cutoff]));
+        if (changed (p[lfoRate], curveInputs.lfoRate)) sh.lfoInc = lfoHz (p[lfoRate]) / tickRate;
+        if (changed (p[motionRate], curveInputs.motionRate)) sh.motionRate = motionHz (p[motionRate]);
+        if (changed (p[ensRate], curveInputs.ensRate)) sh.ensHz = ensHz (p[ensRate]);
+        if (changed (p[revDecay], curveInputs.decay)) sh.decay = decaySeconds (p[revDecay]);
+        if (changed (p[revDamp], curveInputs.damp)) sh.damp = dampHz (p[revDamp]);
+#else
+        sh.airCoef = onePoleCoef (900.0f * std::pow (18.0f, p[airTone]), rate);
+        sh.airHigh = onePoleCoef (350.0f, rate);
+        sh.cutoffOct = std::log2 (cutoffHz (p[cutoff]));
+        sh.lfoInc = lfoHz (p[lfoRate]) / tickRate;
+        sh.motionRate = motionHz (p[motionRate]);
+        sh.ensHz = ensHz (p[ensRate]);
+        sh.decay = decaySeconds (p[revDecay]);
+        sh.damp = dampHz (p[revDamp]);
+#endif
+    }
+
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    static constexpr int panCacheSize = 16;
+    alignas (16) PanGains pans[2 * maxVoices];
+    uint8_t panCache[panCacheSize] {}, panRefs[2 * maxVoices] {};
+    uint64_t freePans = 0;
+
+    void releasePan (const PanGains* pan)
+    {
+        if (pan == nullptr) return;
+        const unsigned slot = (unsigned) (pan - pans);
+        if (--panRefs[slot] == 0) freePans |= uint64_t (1) << slot;
+    }
+
+    void retainPan (uint8_t index)
+    {
+        if (panRefs[index]++ == 0) freePans &= ~(uint64_t (1) << index);
+    }
+#endif
+
     void derive()
     {
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        // Unison counts and positions are derived here as well.
+        std::fill_n (panCache, panCacheSize, noPan);
+#endif
 #if defined(REVERIE_SP16) && defined(__arm__)
         // A note can wake the engine between ticks, with a freshly derived shape or spread.
         motionPointsReady = 0;
 #endif
         using namespace ParamId;
         const float* p = smooth;
+        deriveCurves (p);
         for (int o = 0; o < 2; ++o)
         {
             const uint32_t b = ParamId::osc (o, 0);
@@ -1009,11 +1403,8 @@ private:
         }
         sh.width = p[width];
         sh.air = p[air] * p[air] * 0.35f;
-        sh.airCoef = onePoleCoef (900.0f * std::pow (18.0f, p[airTone]), rate);
-        sh.airHigh = onePoleCoef (350.0f, rate);
         sh.drift = driftCents (p[drift]) * 0.01f;
         sh.filter = (int) p[filterType];
-        sh.cutoffOct = std::log2 (cutoffHz (p[cutoff]));
         sh.reso = p[resonance];
         sh.envAmt = p[filterEnv] * 6.0f;
         sh.keyTrack = p[keyTrack];
@@ -1022,13 +1413,11 @@ private:
         sh.amp.update (p[ampAttack], p[ampDecay], p[ampSustain], p[ampRelease], tickMs);
         sh.flt.update (p[fltAttack], p[fltDecay], p[fltSustain], p[fltRelease], tickMs);
         sh.lfoShape = (int) p[lfoShape];
-        sh.lfoInc = lfoHz (p[lfoRate]) / tickRate;
         sh.lfoFadeTicks = std::max (1.0f, lfoDelayMs (p[lfoDelay]) * 0.001f * tickRate);
         sh.lfoPitch = p[lfoPitch] * 0.5f; // up to 50 cents
         sh.lfoCutoff = p[lfoCutoff] * 2.0f;
         sh.lfoWave = p[lfoWave] * 0.5f;
         sh.motion = (int) p[motionShape];
-        sh.motionRate = motionHz (p[motionRate]);
         sh.sync = p[motionSync] >= 0.5f;
         sh.divBeats = motionDivBeats[std::clamp ((int) p[motionDiv], 0, 6)];
         sh.depth = sh.motion == Motion::off ? 0.0f : p[motionDepth];
@@ -1036,15 +1425,21 @@ private:
         sh.retrig = p[motionRetrig] >= 0.5f;
         sh.mx = p[motionX];
         sh.my = std::clamp (p[motionY] + wheel, -1.0f, 1.0f);
-        const uint32_t dests[4] = { xDest1, xDest2, yDest1, yDest2 };
-        for (int i = 0; i < 4; ++i) sh.dest[i] = std::clamp ((int) p[dests[i]], 0, Dest::count - 1), sh.amt[i] = p[dests[i] + 1];
+        const uint32_t dests[motionRouteCount] = { xDest1, xDest2, yDest1, yDest2 };
+        std::fill_n (sh.routeIndex, Dest::count, uint8_t (0));
+        // Routes assigned to the same destination accumulate in their original order.
+        for (int i = 0; i < motionRouteCount; ++i)
+        {
+            const int dest = std::clamp ((int) p[dests[i]], 0, Dest::count - 1);
+            uint8_t& index = sh.routeIndex[dest];
+            if (index == 0) index = (uint8_t) (i + 1);
+            sh.routeSlot[i] = index;
+            sh.amt[i] = p[dests[i] + 1];
+        }
         for (int o = 0; o < 2; ++o) sh.unisonGain[o] = 1.0f / std::sqrt ((float) sh.unison[o]);
         for (int n = 1; n <= maxUnison; ++n)
             for (int s = 0; s < n; ++s) sh.at[n - 1][s] = n == 1 ? 0.0f : -1.0f + 2.0f * (float) s / (float) (n - 1);
         sh.volume = p[ParamId::volume];
-        sh.ensHz = ensHz (p[ParamId::ensRate]);
-        sh.decay = decaySeconds (p[ParamId::revDecay]);
-        sh.damp = dampHz (p[ParamId::revDamp]);
         sh.predelay = predelayMs (p[ParamId::revPredelay]);
     }
 
@@ -1069,14 +1464,69 @@ private:
         x = vbslq_f32 (vcltq_f32 (x, vnegq_f32 (halfPi)), vsubq_f32 (vnegq_f32 (pi), x), x);
         return panPolynomial (x);
     }
+
+    void setVoicePan (Voice& voice, float width, float home)
+    {
+        uint32_t bits;
+        std::memcpy (&bits, &width, sizeof (bits));
+        const unsigned side = voice.isBass ? 2u : (unsigned) voice.index & 1u;
+        const unsigned index = ((bits >> 8) ^ (bits >> 15) ^ side) & (panCacheSize - 1);
+        const uint8_t cached = panCache[index];
+        // Use the exact inputs: the per-voice pan threshold is still applied
+        // before looking here, even when a different voice reused the cache.
+        if (cached != noPan && std::memcmp (&pans[cached].width, &width, sizeof (width)) == 0
+            && std::memcmp (&pans[cached].home, &home, sizeof (home)) == 0)
+        {
+            if (voice.pan != &pans[cached])
+            {
+                releasePan (voice.pan);
+                retainPan (cached);
+                voice.pan = &pans[cached];
+            }
+            return;
+        }
+        // Release this voice's old row before claiming one. Even with all
+        // fade slots occupied, at most 2 * maxVoices - 1 owners remain here.
+        releasePan (voice.pan);
+        const uint8_t slot = (uint8_t) __builtin_ctzll (freePans);
+        panCache[index] = slot;
+        retainPan (slot);
+        PanGains& pan = pans[slot];
+        voice.pan = &pan;
+        pan.width = width;
+        pan.home = home;
+        fillVoicePan (pan, width, home);
+    }
+
+    // Keep construction of a new row out of the common pan-cache hit path.
+    __attribute__((noinline)) void fillVoicePan (PanGains& pan, float width, float home) const
+    {
+        for (int o = 0; o < 2; ++o)
+        {
+            const int n = sh.unison[o], stream = o * maxUnison;
+            const float32x4_t spread = vmulq_n_f32 (vld1q_f32 (sh.at[n - 1]), width);
+            float32x4_t position = vmlaq_n_f32 (vdupq_n_f32 (home), spread, o == 0 ? 0.8f : -0.8f);
+            position = vminq_f32 (vmaxq_f32 (position, vdupq_n_f32 (-1.0f)), vdupq_n_f32 (1.0f));
+            const float32x4_t angle = vmulq_n_f32 (vaddq_f32 (position, vdupq_n_f32 (1.0f)), 0.78539816f);
+            vst1q_f32 (pan.left + stream, panCosine (angle));
+            vst1q_f32 (pan.right + stream, panPolynomial (angle));
+            // A fade can still use these lanes when unison increases.
+            for (int j = n; j < maxUnison; ++j)
+            {
+                pan.left[stream + j] = pan.left[stream + n - 1];
+                pan.right[stream + j] = pan.right[stream + n - 1];
+            }
+        }
+    }
+
 #endif
 
-    const MotionRoutes& voiceMotion (const Voice& v, MotionRoutes& local)
+    MotionRoutes& voiceMotion (const Voice& v, MotionRoutes& local)
     {
 #if defined(REVERIE_SP16) && defined(__arm__)
         // Free-running voices at the same chord position share all four route sums.
-        if (sh.depth == 0.0f) return sharedMotionPoint (1, 0).routes;
-        if (!sh.retrig) return sharedMotionPoint (v.size, v.index).routes;
+        if (sh.depth == 0.0f) return sharedMotionPoint (1, 0);
+        if (!sh.retrig) return sharedMotionPoint (v.size, v.index);
 #endif
         float px = 0.0f, py = 0.0f;
         if (sh.depth > 0.0f)
@@ -1092,10 +1542,10 @@ private:
     }
 
     // A voice's controls for the coming tick (or, `starting`, the rest of this one).
-    void control (Voice& v, bool starting)
+    void control (Voice& v, bool starting, [[maybe_unused]] uint32_t fpMode = scalarFpMode())
     {
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        v.shortPanReady = 0;
+        v.shortPan = ShortPan::empty;
 #endif
         const int left = starting ? tickSize - tickPos : tickSize; // samples until the next tick
         const float amp = v.amp.step (sh.amp);
@@ -1136,43 +1586,58 @@ private:
                 break;
             default: lfo = fast::sin (6.2831853f * v.lfoPhase); break;
         }
-        ++v.lfoTicks;
-        lfo *= std::min (1.0f, (float) v.lfoTicks / sh.lfoFadeTicks);
+#if defined(REVERIE_SP16) && defined(__arm__)
+        const float lfoTicks = (float) v.ticks;
+        if (lfoTicks < sh.lfoFadeTicks) lfo *= lfoTicks / sh.lfoFadeTicks;
+#else
+        lfo *= std::min (1.0f, (float) v.ticks / sh.lfoFadeTicks);
+#endif
 
         // Drift: each oscillator's own slow wander (an Ornstein-Uhlenbeck walk, about half a hertz)
         for (int o = 0; o < 2; ++o) v.drift[o] += 0.0775f * rng.bipolar() - 0.001f * v.drift[o];
 
         MotionRoutes localRoutes;
-        const MotionRoutes& routes = voiceMotion (v, localRoutes);
+        MotionRoutes& routes = voiceMotion (v, localRoutes);
         const int slot = (int) (&v - voices);
         tel->x[slot].store (routes.x, std::memory_order_relaxed);
         tel->y[slot].store (routes.y, std::memory_order_relaxed);
         const float* mod = routes.amount;
-        const float lfoDepth = std::clamp (1.0f + mod[Dest::lfoDepth], 0.0f, 2.0f);
-        lfo *= lfoDepth;
+#if defined(REVERIE_SP16) && defined(__arm__)
+        // A host can change its scalar rounding mode between events within one tick.
+        if (routes.fpMode != fpMode)
+        {
+            routes.voice = voiceModulation (mod);
+            routes.fpMode = fpMode;
+        }
+        const VoiceModulation& voiceMod = routes.voice;
+#else
+        const VoiceModulation voiceMod = voiceModulation (mod);
+#endif
+        lfo *= voiceMod.lfoDepth;
 
         // Oscillators
-        const float detuneScale = std::clamp (1.0f + mod[Dest::detune], 0.0f, 3.0f) * (v.isBass ? 0.4f : 1.0f);
-        const float mix = std::clamp (mod[Dest::oscMix], -1.0f, 1.0f);
-        const float oscGain[2] = { sh.level[0] * (1.0f - std::max (0.0f, mix)), sh.level[1] * (1.0f + std::min (0.0f, mix)) };
-        const float pitchMod = v.pitch + bend + lfo * sh.lfoPitch + mod[Dest::pitch] * 2.0f;
-        float width = std::clamp (sh.width + mod[Dest::width], 0.0f, 1.0f) * (v.isBass ? 0.2f : 1.0f);
+        const float detuneScale = voiceMod.detune * (v.isBass ? 0.4f : 1.0f);
+        const float pitchMod = v.pitch + bend + lfo * sh.lfoPitch + mod[sh.routeIndex[Dest::pitch]] * 2.0f;
+        float width = voiceMod.width * (v.isBass ? 0.2f : 1.0f);
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        // A zero unison count marks a new or moved voice until it owns a pan row.
+        if (v.panUnison[0] != sh.unison[0] || v.panUnison[1] != sh.unison[1] || std::fabs (width - v.pan->width) > 1e-4f)
+#else
         if (std::fabs (width - v.panAt) > 1e-4f || v.panUnison[0] != sh.unison[0] || v.panUnison[1] != sh.unison[1])
+#endif
         {
-            v.panAt = width, v.panUnison[0] = sh.unison[0], v.panUnison[1] = sh.unison[1];
+#if ! (defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON))
+            v.panAt = width;
+#endif
+            v.panUnison[0] = sh.unison[0], v.panUnison[1] = sh.unison[1];
             // the voice's own place (upper notes alternate sides), then its unison across the width
             const float home = v.isBass ? 0.0f : 0.3f * width * ((v.index & 1) ? 1.0f : -1.0f);
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            setVoicePan (v, width, home);
+#else
             for (int o = 0; o < 2; ++o)
             {
                 const int n = sh.unison[o], stream = o * maxUnison;
-#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-                const float32x4_t spread = vmulq_n_f32 (vld1q_f32 (sh.at[n - 1]), width);
-                float32x4_t pan = vmlaq_n_f32 (vdupq_n_f32 (home), spread, o == 0 ? 0.8f : -0.8f);
-                pan = vminq_f32 (vmaxq_f32 (pan, vdupq_n_f32 (-1.0f)), vdupq_n_f32 (1.0f));
-                const float32x4_t angle = vmulq_n_f32 (vaddq_f32 (pan, vdupq_n_f32 (1.0f)), 0.78539816f);
-                vst1q_f32 (v.panL + stream, panCosine (angle));
-                vst1q_f32 (v.panR + stream, panPolynomial (angle));
-#else
                 for (int s = 0; s < n; ++s)
                 {
                     const float at = sh.at[n - 1][s];
@@ -1181,7 +1646,6 @@ private:
                     v.panL[stream + s] = fast::cos (angle);
                     v.panR[stream + s] = fast::sin (angle);
                 }
-#endif
                 // A stolen voice can still read these lanes if unison changes during its fade.
                 for (int s = n; s < maxUnison; ++s)
                 {
@@ -1189,11 +1653,25 @@ private:
                     v.panR[stream + s] = v.panR[stream + n - 1];
                 }
             }
+#endif
         }
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        float frequencies[2];
+        if (fast::neonMatchesScalar (fpMode))
+        {
+            float32x2_t pitch = vadd_f32 (vld1_f32 (sh.offset), vdup_n_f32 (pitchMod));
+            pitch = vmla_n_f32 (pitch, vld1_f32 (v.drift), sh.drift);
+            const float32x2_t exponent = vmul_n_f32 (vsub_f32 (pitch, vdup_n_f32 (69.0f)), 1.0f / 12.0f);
+            vst1_f32 (frequencies, vmul_n_f32 (fast::exp2 (exponent), 440.0f));
+        }
+        else
+            for (int o = 0; o < 2; ++o)
+                frequencies[o] = 440.0f * fast::exp2 ((pitchMod + sh.offset[o] + v.drift[o] * sh.drift - 69.0f) * (1.0f / 12.0f));
+#endif
         for (int o = 0; o < 2; ++o)
         {
             const int n = sh.unison[o];
-            float pos = sh.pos[o] + lfo * sh.lfoWave + mod[Dest::waves] + mod[o == 0 ? Dest::wave1 : Dest::wave2];
+            float pos = sh.pos[o] + lfo * sh.lfoWave + mod[sh.routeIndex[Dest::waves]] + mod[sh.routeIndex[o == 0 ? Dest::wave1 : Dest::wave2]];
             pos = std::clamp (pos, 0.0f, 1.0f);
             const float x = pos * (float) (waveFrames - 1);
             const int frame = std::min ((int) x, waveFrames - 2);
@@ -1204,8 +1682,12 @@ private:
                 v.morphNow[o] = frac, v.morphStep[o] = 0.0f;
             }
             else
-                v.morphStep[o] = (frac - v.morphNow[o]) / (float) left;
+                v.morphStep[o] = (frac - v.morphNow[o]) / (float) tickSize;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            const float noteHz = frequencies[o];
+#else
             const float noteHz = 440.0f * fast::exp2 ((pitchMod + sh.offset[o] + v.drift[o] * sh.drift - 69.0f) * (1.0f / 12.0f));
+#endif
             const float base = noteHz / rate;
             const float spread = sh.detune[o] * detuneScale;
             float top = base;
@@ -1220,23 +1702,27 @@ private:
                 const float32x4_t cycles = vminq_f32 (vmulq_n_f32 (ratio, base), vdupq_n_f32 (0.49f));
                 const uint32x4_t increments = vcvtq_n_u32_f32 (cycles, 32);
                 uint32_t* dst = v.inc + o * maxUnison;
-                float32x2_t pairs = vget_low_f32 (cycles);
+                // The ordered unison positions are at least 2/3 apart; wobble adds at
+                // most 0.08 either way. Nonnegative spread puts the highest frequency
+                // in the last active lane. Above the clamp both pick the last band.
+                // Preserve inactive increments for a steal across a unison change.
+                float edge;
                 if (n == maxUnison)
                 {
                     vst1q_u32 (dst, increments);
-                    pairs = vmax_f32 (pairs, vget_high_f32 (cycles));
+                    edge = vgetq_lane_f32 (cycles, 3);
                 }
                 else
                 {
-                    // Inactive increments belong to the old sound if a steal overlaps a unison change.
                     vst1_u32 (dst, vget_low_u32 (increments));
                     if (n == 3)
                     {
-                        vst1q_lane_u32 (dst + 2, increments, 2);
-                        pairs = vmax_f32 (pairs, vdup_lane_f32 (vget_high_f32 (cycles), 0));
+                        dst[2] = vgetq_lane_u32 (increments, 2);
+                        edge = vgetq_lane_f32 (cycles, 2);
                     }
+                    else edge = vgetq_lane_f32 (cycles, 1);
                 }
-                top = std::max (top, vget_lane_f32 (vpmax_f32 (pairs, pairs), 0));
+                top = edge;
             }
             else
 #endif
@@ -1249,36 +1735,59 @@ private:
                 top = std::max (top, cycles);
             }
             // one band limit for the unison: the highest of them
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            const int level = WaveBank::levelForOscillator (top, fpMode);
+#else
             const int level = WaveBank::levelFor (top);
+#endif
 #if defined(REVERIE_SP16) && defined(__arm__)
-            const WaveBank& bank = *waveBank;
+            v.table[o] = waveBank->view (sh.wave[o], frame, level);
 #else
             const WaveBank& bank = WaveBank::get();
-#endif
             v.seg[o] = bank.segment (sh.wave[o], frame, level);
             v.shift[o] = WaveBank::shiftAt (level);
-            v.oscGain[o] = oscGain[o] * sh.unisonGain[o];
+#endif
+            v.oscGain[o] = voiceMod.oscGain[o];
         }
         if (&v == newestVoice)
         {
-            tel->morph[0].store (std::clamp (sh.pos[0] + lfo * sh.lfoWave + mod[Dest::waves] + mod[Dest::wave1], 0.0f, 1.0f), std::memory_order_relaxed);
-            tel->morph[1].store (std::clamp (sh.pos[1] + lfo * sh.lfoWave + mod[Dest::waves] + mod[Dest::wave2], 0.0f, 1.0f), std::memory_order_relaxed);
+            tel->morph[0].store (std::clamp (sh.pos[0] + lfo * sh.lfoWave + mod[sh.routeIndex[Dest::waves]] + mod[sh.routeIndex[Dest::wave1]], 0.0f, 1.0f), std::memory_order_relaxed);
+            tel->morph[1].store (std::clamp (sh.pos[1] + lfo * sh.lfoWave + mod[sh.routeIndex[Dest::waves]] + mod[sh.routeIndex[Dest::wave2]], 0.0f, 1.0f), std::memory_order_relaxed);
         }
 
         // Filter
         float oct = sh.cutoffOct + sh.envAmt * flt + sh.keyTrack * (v.pitch - 60.0f) / 12.0f + sh.velCut * (v.velocity - 1.0f) * 3.0f
-                    + lfo * sh.lfoCutoff + mod[Dest::cutoff] * 4.0f;
+                    + lfo * sh.lfoCutoff + mod[sh.routeIndex[Dest::cutoff]] * 4.0f;
         const float hz = std::clamp (fast::exp2 (oct), 16.0f, std::min (20000.0f, 0.45f * rate));
-        const float reso = std::clamp (sh.reso + mod[Dest::resonance], 0.0f, 1.0f);
         // LP 24's second stage runs only in LP 24. Coming back to it, the stage starts clean, as on a first switch
         // (the voice's start cleared it), not from where it stopped when the filter left LP 24.
-        if (sh.filter == Filter::lp24 && v.filterMode != Filter::lp24) v.fl[1].clear(), v.fr[1].clear();
+        if (sh.filter == Filter::lp24 && v.filterMode != Filter::lp24)
+        {
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            v.filterState[1].clear();
+#else
+            v.fl[1].clear(), v.fr[1].clear();
+#endif
+        }
         v.filterMode = sh.filter;
-        v.g = fast::tan (3.14159265f * hz / rate);
-        v.k = 2.0f - 1.94f * reso;
-        v.a1 = 1.0f / (1.0f + v.g * (v.g + v.k));
-        v.a2 = v.g * v.a1;
-        v.a3 = v.g * v.a2;
+        const float g = fast::tan (3.14159265f * hz / rate);
+        const float k = voiceMod.damping;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        v.cutoffOrDamping = sh.filter == Filter::lp24 ? g : k;
+#else
+        v.g = g, v.k = k;
+#endif
+        v.a1 = 1.0f / (1.0f + g * (g + k));
+        v.a2 = g * v.a1;
+        v.a3 = g * v.a2;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        if (v.filterMode == Filter::lp24)
+        {
+            // The normalization is shared by event fragments and the steal fade.
+            v.firstA1 = 1.0f / (1.0f + g * (g + 1.4142136f));
+            v.filterFpMode = fpMode;
+        }
+#endif
         if (&v == newestVoice)
         {
             tel->cutoff.store (hz, std::memory_order_relaxed);
@@ -1287,12 +1796,13 @@ private:
         }
 
         // Amplitude and air
-        const float level = std::clamp (1.0f + mod[Dest::level] * 0.5f, 0.0f, 1.5f);
+        const float level = voiceMod.level;
         const float goal = amp * v.gain * level;
         if (starting) v.ampStep = (goal - v.ampNow) / (float) left;
         else v.ampStep = (goal - v.ampNow) / (float) tickSize;
-        const float airGoal = std::clamp (sh.air + mod[Dest::air] * 0.15f, 0.0f, 0.5f) * goal;
-        v.airStep = (airGoal - v.airNow) / (float) left;
+        const float airGoal = voiceMod.air * goal;
+        const float airChange = airGoal - v.airNow;
+        v.airStep = starting ? airChange / (float) left : airChange / (float) tickSize;
 
         if (v.amp.stage == Envelope::idle && v.ampNow <= 1e-6f && ! v.gated)
         {
@@ -1302,26 +1812,73 @@ private:
     }
 
     // --- A voice's samples -----------------------------------------------------------------------------------------
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // The two channels have independent filter histories and share one noise draw.
+    __attribute__((noinline)) void addStereoAir (float* left, float* right, const float* air, int n)
+    {
+        const float c = sh.airCoef, hc = sh.airHigh;
+        uint32_t x = noise;
+        float32x2_t low = vld1_f32 (airLp), high = vld1_f32 (airHp);
+        for (int j = 0; j < n; ++j)
+        {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            const int32x2_t sample = { (int16_t) x, (int16_t) (x >> 16) };
+            const float32x2_t input = vcvt_n_f32_s32 (sample, 15);
+            low = vmla_n_f32 (low, vsub_f32 (input, low), c);
+            high = vmla_n_f32 (high, vsub_f32 (low, high), hc);
+            const float32x2_t dry = { left[j], right[j] };
+            const auto wet = vmla_n_f32 (dry, vsub_f32 (low, high), air[j]);
+            left[j] = vget_lane_f32 (wet, 0);
+            right[j] = vget_lane_f32 (wet, 1);
+        }
+        vst1_f32 (airLp, low);
+        vst1_f32 (airHp, high);
+        noise = x;
+    }
+#endif
+
     void renderVoices (float* left, float* right, int n)
     {
         float air[tickSize] {};
         bool breathing = false;
-        for (auto& v : voices)
-            if (v.active && v.waitTicks == 0)
-            {
-                breathing |= v.airNow > 0.0f || v.airStep > 0.0f;
-                renderVoice (v, left, right, air, n);
-            }
-        for (uint32_t m = fadingSlots; m != 0; m &= m - 1)
+        const uint32_t fpMode = scalarFpMode();
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        // Four samples can be mixed together when the channels do not overlap
+        // and NEON has the same rounding and subnormal behavior as the scalar mix.
+        const uintptr_t l = reinterpret_cast<uintptr_t> (left), r = reinterpret_cast<uintptr_t> (right);
+        const bool vectorMix = n >= 4 && (l < r ? r - l : l - r) >= n * sizeof (float) && fast::neonMatchesScalar (fpMode);
+#else
+        constexpr bool vectorMix = false;
+#endif
+        const MixOptions mix { fpMode, vectorMix };
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        if (vectorMix && (n >= 8 || (n == 4 && fadingSlots != 0)) && (fadingSlots != 0 || activeCount >= 16))
+            breathing = renderStereoMix (left, right, air, fpMode, n);
+        else
+#endif
         {
-            Fading& f = fading[__builtin_ctz (m)];
-            breathing |= f.voice.airNow > 0.0f;
-            renderVoice (f.voice, left, right, air, n);
+            std::fill (left, left + n, 0.0f);
+            std::fill (right, right + n, 0.0f);
+            for (auto& v : voices)
+                if (v.active && v.waitTicks == 0)
+                {
+                    breathing |= v.airNow > 0.0f || v.airStep > 0.0f;
+                    renderVoice (v, left, right, air, n, mix);
+                }
+            for (uint32_t m = fadingSlots; m != 0; m &= m - 1)
+            {
+                VoiceRenderState& f = fading[__builtin_ctz (m)];
+                breathing |= f.airNow > 0.0f;
+                renderVoice (f, left, right, air, n, mix);
+            }
         }
         // Air: one stereo noise in its band, under the sum of the voices' air envelopes (the same sound as a noise
         // a voice, for a twentieth of the work).
         if (breathing)
         {
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            if (vectorMix) return addStereoAir (left, right, air, n);
+#endif
             const float c = sh.airCoef, hc = sh.airHigh;
             uint32_t x = noise;
             for (int j = 0; j < n; ++j)
@@ -1350,29 +1907,140 @@ private:
         return vmla_lane_f32 (vdup_lane_f32 (interpolated, 0), morph, interpolated, 1);
     }
 
-    // Event-split spans can be too short to amortize setup across four samples.
-    static void mixShortOscillator (Voice& v, int o, int u, const float* morph, float* lr, int n)
+    __attribute__((noinline)) static void prepareShortPan (VoiceRenderState& v, float* panStorage, uint32_t fpMode)
     {
-        const float* seg = v.seg[o];
-        const uint32_t shift = v.shift[o], fracShift = 32u - shift;
-        if ((v.shortPanReady & (1u << o)) == 0)
+        const auto& raw = *v.pan;
+        // The unit normally renders with nearest rounding and subnormals flushed.
+        if (__builtin_expect (v.shortPan == ShortPan::deferredNearest || fast::neonMatchesScalar (fpMode), true))
         {
-            const int first = o * maxUnison;
-            for (int i = first; i < first + maxUnison; ++i)
+            for (int o = 0; o < 2; ++o)
             {
-                v.shortPan[2 * i] = v.panL[i] * v.oscGain[o];
-                v.shortPan[2 * i + 1] = v.panR[i] * v.oscGain[o];
+                const int first = o * maxUnison;
+                const float gain = v.oscGain[o];
+                const float32x4x2_t pan = { vmulq_n_f32 (vld1q_f32 (raw.left + first), gain),
+                                            vmulq_n_f32 (vld1q_f32 (raw.right + first), gain) };
+                vst2q_f32 (panStorage + 2 * first, pan);
             }
-            v.shortPanReady |= 1u << o;
         }
+        else
+        {
+            for (int i = 0; i < maxStreams; ++i)
+            {
+                const float gain = v.oscGain[i / maxUnison];
+                panStorage[2 * i] = raw.left[i] * gain;
+                panStorage[2 * i + 1] = raw.right[i] * gain;
+            }
+        }
+        v.shortPan = ShortPan::ready;
+    }
+
+    struct Interpolation { float32x4_t value, difference; };
+
+    __attribute__((always_inline)) static inline Interpolation fourTaps (uintptr_t addr0, uintptr_t addr1,
+        uintptr_t addr2, uintptr_t addr3, float32x4_t f)
+    {
+        // Each load puts one stream's four neighboring floats directly into
+        // their interpolation lanes. VLD4 needs four evenly spaced D registers.
+        using Tap = float[4];
+        register float32x4_t v0 asm ("q2");
+        register float32x4_t d0 asm ("q3");
+        register float32x4_t v1 asm ("q4");
+        register float32x4_t d1 asm ("q5");
+        asm ("vld4.32 {%e0[0], %e1[0], %e2[0], %e3[0]}, %4\n\t"
+             "vld4.32 {%e0[1], %e1[1], %e2[1], %e3[1]}, %5\n\t"
+             "vld4.32 {%f0[0], %f1[0], %f2[0], %f3[0]}, %6\n\t"
+             "vld4.32 {%f0[1], %f1[1], %f2[1], %f3[1]}, %7\n\t"
+             : "=w" (v0), "=w" (d0), "=w" (v1), "=w" (d1)
+             : "Q" (*reinterpret_cast<const Tap*> (addr0)), "Q" (*reinterpret_cast<const Tap*> (addr1)),
+               "Q" (*reinterpret_cast<const Tap*> (addr2)), "Q" (*reinterpret_cast<const Tap*> (addr3)));
+        return { vmlaq_f32 (v0, vsubq_f32 (v1, v0), f),
+                 vmlaq_f32 (d0, vsubq_f32 (d1, d0), f) };
+    }
+
+    // One lane per unison stream. The phase and morph advance once per sample,
+    // and the four stereo contributions are still added in stream order.
+    // Short event spans already carry the scaled stereo gains.
+    template <bool panIsPrepared = false>
+    __attribute__((noinline)) static void renderFourStreams (VoiceRenderState& v, int o, float* lr, int n, const float* pan, uint32_t fpMode)
+    {
+        static_assert (maxUnison == 4, "each unison stream occupies one NEON lane");
+        const int first = o * maxUnison;
+        const auto table = v.table[o];
+        const float* seg = table.data();
+        const uint32_t shift = table.shift(), fracShift = 32u - shift;
+        float morph = v.morphNow[o];
+        const float morphStep = v.morphStep[o];
+        float32x4_t firstGains, lastGains;
+        if (! panIsPrepared && ! pan && fast::neonMatchesScalar (fpMode))
+        {
+            const float32x4_t left = vmulq_n_f32 (vld1q_f32 (v.pan->left + first), v.oscGain[o]);
+            const float32x4_t right = vmulq_n_f32 (vld1q_f32 (v.pan->right + first), v.oscGain[o]);
+            const float32x4x2_t pairs = vzipq_f32 (left, right);
+            firstGains = pairs.val[0];
+            lastGains = pairs.val[1];
+        }
+        else
+        {
+            alignas (16) float direct[2 * maxUnison];
+            if (! panIsPrepared && ! pan)
+            {
+                // The host rounding mode also applies to the stereo gain products.
+                for (int j = 0; j < maxUnison; ++j)
+                {
+                    direct[2 * j] = v.pan->left[first + j] * v.oscGain[o];
+                    direct[2 * j + 1] = v.pan->right[first + j] * v.oscGain[o];
+                }
+                pan = direct;
+            }
+            firstGains = vld1q_f32 (pan);
+            lastGains = vld1q_f32 (pan + 4);
+        }
+        uint32x4_t phase = vld1q_u32 (v.phase + first);
+        const uint32x4_t increment = vld1q_u32 (v.inc + first);
+        const int32x4_t indexShift = vdupq_n_s32 (-int (shift));
+        const int32x4_t fractionShift = vdupq_n_s32 (int (fracShift));
+
+        for (; n > 0; --n)
+        {
+            // Each table point is two floats. Transfer four byte addresses in two register pairs.
+            const uint32x4_t index = vshlq_u32 (phase, indexShift);
+            const uint32x4_t addr = vaddq_u32 (vdupq_n_u32 (reinterpret_cast<uintptr_t> (seg)), vshlq_n_u32 (index, 3));
+            const float32x4_t f = vcvtq_n_f32_u32 (vshlq_u32 (phase, fractionShift), 32);
+            uint32_t addr0, addr1, addr2, addr3;
+            asm ("vmov %0, %1, %P2" : "=r" (addr0), "=r" (addr1) : "w" (vget_low_u32 (addr)));
+            asm ("vmov %0, %1, %P2" : "=r" (addr2), "=r" (addr3) : "w" (vget_high_u32 (addr)));
+            const Interpolation wave = fourTaps (addr0, addr1, addr2, addr3, f);
+            float32x4_t samples = wave.value;
+            // Use the scalar morph register as a NEON lane on Cortex-A9.
+            asm ("vmla.f32 %q0, %q1, %y2" : "+w" (samples) : "w" (wave.difference), "t" (morph));
+            float32x2_t sum = vld1_f32 (lr);
+            sum = vmla_lane_f32 (sum, vget_low_f32 (firstGains), vget_low_f32 (samples), 0);
+            sum = vmla_lane_f32 (sum, vget_high_f32 (firstGains), vget_low_f32 (samples), 1);
+            sum = vmla_lane_f32 (sum, vget_low_f32 (lastGains), vget_high_f32 (samples), 0);
+            sum = vmla_lane_f32 (sum, vget_high_f32 (lastGains), vget_high_f32 (samples), 1);
+            vst1_f32 (lr, sum);
+            lr += 2;
+            phase = vaddq_u32 (phase, increment);
+            morph += morphStep;
+        }
+        v.morphNow[o] = morph;
+        vst1q_u32 (v.phase + first, phase);
+    }
+
+    // Short spans with fewer streams use the cached stereo gains.
+    static void mixShortOscillator (VoiceRenderState& v, int o, int u, const float* morph, const float* panStorage, float* lr, int n)
+    {
+        const auto& view = v.table[o];
+        const float* seg = view.data();
+        const uint32_t shift = view.shift(), fracShift = 32u - shift;
         int s = 0;
         // Two streams can share the morph and mix loads. Add them in the original order.
         for (; s + 1 < u; s += 2)
         {
             const int i = o * maxUnison + s;
             const uint32_t incA = v.inc[i], incB = v.inc[i + 1];
-            const float32x2_t panA = vld1_f32 (v.shortPan + 2 * i);
-            const float32x2_t panB = vld1_f32 (v.shortPan + 2 * (i + 1));
+            const float32x2_t panA = vld1_f32 (panStorage + 2 * i);
+            const float32x2_t panB = vld1_f32 (panStorage + 2 * (i + 1));
             uint32_t phaseA = v.phase[i], phaseB = v.phase[i + 1];
             for (int j = 0; j < n; ++j)
             {
@@ -1390,7 +2058,7 @@ private:
         {
             const int i = o * maxUnison + s;
             uint32_t ph = v.phase[i];
-            const float32x2_t pan = vld1_f32 (v.shortPan + 2 * i);
+            const float32x2_t pan = vld1_f32 (panStorage + 2 * i);
             for (int j = 0; j < n; ++j)
             {
                 const float32x2_t x = oscillatorSample (seg, ph, shift, fracShift, vld1_dup_f32 (morph + j));
@@ -1404,120 +2072,191 @@ private:
 
     // The oscillators into a stereo buffer (pairs), the filter over it, then the amplitude into the output; the voice's
     // air envelope into `air` (one noise for every voice: Engine::render).
-    void renderVoice (Voice& v, float* outL, float* outR, float* air, int n)
+    void renderVoice (VoiceRenderState& v, float* outL, float* outR, float* air, int n, MixOptions mix)
     {
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         // The regular tick and common event fragments have fixed loop bounds on the unit.
         switch (n)
         {
-            case tickSize: return renderVoiceSpan<tickSize> (v, outL, outR, air, n);
-            case 1: return renderVoiceSpan<1> (v, outL, outR, air, n);
-            case 2: return renderVoiceSpan<2> (v, outL, outR, air, n);
-            case 3: return renderVoiceSpan<3> (v, outL, outR, air, n);
-            case 4: return renderVoiceSpan<4> (v, outL, outR, air, n);
+            case tickSize: return renderVoiceSpan<tickSize> (v, outL, outR, air, n, mix);
+            case 1: return renderVoiceSpan<1> (v, outL, outR, air, n, mix);
+            case 2: return renderVoiceSpan<2> (v, outL, outR, air, n, mix);
+            case 3: return renderVoiceSpan<3> (v, outL, outR, air, n, mix);
+            case 4: return renderVoiceSpan<4> (v, outL, outR, air, n, mix);
         }
 #endif
-        renderVoiceSpan<0> (v, outL, outR, air, n);
+        renderVoiceSpan<0> (v, outL, outR, air, n, mix);
+    }
+
+    template <int fixedFrames, bool longSpan = false>
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    __attribute__((always_inline))
+#endif
+    inline void renderOscillator (VoiceRenderState& v, int o, float* lr, int frames, [[maybe_unused]] const float* shortPan = nullptr)
+    {
+        const int n = fixedFrames != 0 ? fixedFrames : frames;
+        const int u = sh.unison[o];
+        float morph[fixedFrames != 0 ? fixedFrames : tickSize];
+        {
+            float m = v.morphNow[o];
+            const float step = v.morphStep[o];
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            if (longSpan && fixedFrames == tickSize && step == 0.0f)
+            {
+                // Steal fades hold their morph position. The first add
+                // preserves the sign and flushing behavior of a zero ramp.
+                const float next = m + step;
+                const float32x4_t first = { m, next, next, next };
+                vst1q_f32 (morph, first);
+                const float32x4_t rest = vdupq_n_f32 (next);
+                for (int j = 4; j < tickSize; j += 4) vst1q_f32 (morph + j, rest);
+                m = next;
+            }
+            else
+#endif
+                for (int j = 0; j < n; ++j) morph[j] = m, m += step;
+            v.morphNow[o] = m;
+        }
+        if (v.oscGain[o] <= 0.0f) return;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        if constexpr (! longSpan)
+        {
+            mixShortOscillator (v, o, u, morph, shortPan, lr, n);
+            return;
+        }
+#endif
+#if defined(REVERIE_SP16) && defined(__arm__)
+        const auto& view = v.table[o];
+        const float* seg = view.data();
+        const uint32_t shift = view.shift(), fracShift = 32u - shift;
+#else
+        const float* seg = v.seg[o];
+        const uint32_t shift = v.shift[o], fracShift = 32u - shift;
+#endif
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        const float* const panL = v.pan->left + o * maxUnison;
+        const float* const panR = v.pan->right + o * maxUnison;
+        const float gain = v.oscGain[o];
+#endif
+        for (int s = 0; s < u; ++s)
+        {
+            const int i = o * maxUnison + s;
+            const uint32_t inc = v.inc[i];
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            const float gl = panL[s] * gain, gr = panR[s] * gain;
+#else
+            const float gl = v.panL[i] * v.oscGain[o], gr = v.panR[i] * v.oscGain[o];
+#endif
+            uint32_t ph = v.phase[i];
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            const uint32x4_t offsets = { 0u, inc, 2u * inc, 3u * inc };
+            uint32x4_t fraction = vshlq_u32 (vaddq_u32 (vdupq_n_u32 (ph), offsets), vdupq_n_s32 ((int) fracShift));
+            const uint32x4_t stride = vdupq_n_u32 ((4u * inc) << fracShift);
+            const int vectorFrames = n & ~3;
+            // Each iteration already renders four samples. Keep one copy of the tap kernel in L1.
+#pragma GCC unroll 1
+            for (int j = 0; j < vectorFrames; j += 4)
+            {
+                const uintptr_t addr0 = reinterpret_cast<uintptr_t> (seg + 2 * (ph >> shift)); ph += inc;
+                const uintptr_t addr1 = reinterpret_cast<uintptr_t> (seg + 2 * (ph >> shift)); ph += inc;
+                const uintptr_t addr2 = reinterpret_cast<uintptr_t> (seg + 2 * (ph >> shift)); ph += inc;
+                const uintptr_t addr3 = reinterpret_cast<uintptr_t> (seg + 2 * (ph >> shift)); ph += inc;
+                const float32x4_t f = vcvtq_n_f32_u32 (fraction, 32);
+                fraction = vaddq_u32 (fraction, stride);
+                const Interpolation wave = fourTaps (addr0, addr1, addr2, addr3, f);
+                const float32x4_t sample = vmlaq_f32 (wave.value, vld1q_f32 (morph + j), wave.difference);
+                float32x4x2_t pair = vld2q_f32 (lr + 2 * j);
+                pair.val[0] = vmlaq_n_f32 (pair.val[0], sample, gl);
+                pair.val[1] = vmlaq_n_f32 (pair.val[1], sample, gr);
+                vst2q_f32 (lr + 2 * j, pair);
+            }
+            const float32x2_t pan = { gl, gr };
+            for (int j = vectorFrames; j < n; ++j)
+            {
+                const float32x2_t x = oscillatorSample (seg, ph, shift, fracShift, vld1_dup_f32 (morph + j));
+                vst1_f32 (lr + 2 * j, vmla_lane_f32 (vld1_f32 (lr + 2 * j), pan, x, 0));
+                ph += inc;
+            }
+#elif defined(__aarch64__)
+            const float32x2_t pan = { gl, gr };
+            for (int j = 0; j < n; ++j)
+            {
+                const uint32_t idx = ph >> shift;
+                const float32x4_t q = vld1q_f32 (seg + 2 * idx); // value, difference at idx and idx + 1
+                const float32x2_t lo = vget_low_f32 (q);
+                const float fr = (float) (ph << fracShift) * 2.3283064e-10f;
+                const float32x2_t vd = vfma_n_f32 (lo, vsub_f32 (vget_high_f32 (q), lo), fr);
+                const float x = vget_lane_f32 (vd, 0) + morph[j] * vget_lane_f32 (vd, 1);
+                vst1_f32 (lr + 2 * j, vfma_n_f32 (vld1_f32 (lr + 2 * j), pan, x));
+                ph += inc;
+            }
+#else
+            for (int j = 0; j < n; ++j)
+            {
+                const uint32_t idx = ph >> shift;
+                const float fr = (float) (ph << fracShift) * 2.3283064e-10f;
+                const float* q = seg + 2 * idx;
+                const float value = q[0] + (q[2] - q[0]) * fr, diff = q[1] + (q[3] - q[1]) * fr;
+                const float x = value + morph[j] * diff;
+                lr[2 * j] += x * gl;
+                lr[2 * j + 1] += x * gr;
+                ph += inc;
+            }
+#endif
+            v.phase[i] = ph;
+        }
+    }
+
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // The planar and paired mixers share one kernel for each long span length.
+    template <int fixedFrames>
+    __attribute__((noinline)) void renderLongOscillator (VoiceRenderState& voice, int o, float* lr, int n)
+    {
+        renderOscillator<fixedFrames, true> (voice, o, lr, n);
     }
 
     template <int fixedFrames>
-    void renderVoiceSpan (Voice& v, float* outL, float* outR, float* air, int frames)
+    void renderLongOscillators (VoiceRenderState& voice, float* lr, int n, uint32_t fpMode)
     {
-        const int n = fixedFrames != 0 ? fixedFrames : frames;
-        alignas (16) float lr[2 * tickSize] {};
         for (int o = 0; o < 2; ++o)
         {
-            const int u = sh.unison[o];
-            float morph[tickSize];
-            {
-                float m = v.morphNow[o];
-                for (int j = 0; j < n; ++j) morph[j] = m, m += v.morphStep[o];
-                v.morphNow[o] = m;
-            }
-            if (v.oscGain[o] <= 0.0f) continue;
-#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-            if (n < 8)
-            {
-                mixShortOscillator (v, o, u, morph, lr, n);
-                continue;
-            }
+            if (sh.unison[o] == maxUnison && voice.oscGain[o] > 0.0f)
+                renderFourStreams (voice, o, lr, n, nullptr, fpMode);
+            else
+                renderLongOscillator<fixedFrames> (voice, o, lr, n);
+        }
+    }
 #endif
-            const float* seg = v.seg[o];
-            const uint32_t shift = v.shift[o], fracShift = 32u - shift;
-            for (int s = 0; s < u; ++s)
-            {
-                const int i = o * maxUnison + s;
-                const uint32_t inc = v.inc[i];
-                const float gl = v.panL[i] * v.oscGain[o], gr = v.panR[i] * v.oscGain[o];
-                uint32_t ph = v.phase[i];
+
+    template <int fixedFrames>
+    void renderVoiceSpan (VoiceRenderState& v, float* outL, float* outR, float* air, int frames, [[maybe_unused]] MixOptions mix)
+    {
+        const int n = fixedFrames != 0 ? fixedFrames : frames;
+        // Common short event spans only need scratch for their own samples.
+        alignas (16) float lr[2 * (fixedFrames != 0 ? fixedFrames : tickSize)] {};
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-                const uint32x4_t offsets = { 0u, inc, 2u * inc, 3u * inc };
-                uint32x4_t fraction = vshlq_u32 (vaddq_u32 (vdupq_n_u32 (ph), offsets), vdupq_n_s32 ((int) fracShift));
-                const uint32x4_t stride = vdupq_n_u32 ((4u * inc) << fracShift);
-                const int vectorFrames = n & ~3;
-                for (int j = 0; j < vectorFrames; j += 4)
-                {
-                    // Gather four samples in two pairs. The first tap fills both lanes of each pair,
-                    // so the second lane can be replaced without first clearing a four-vector tuple.
-                    float32x2x4_t first = vld4_dup_f32 (seg + 2 * (ph >> shift)); ph += inc;
-                    first = vld4_lane_f32 (seg + 2 * (ph >> shift), first, 1); ph += inc;
-                    float32x2x4_t second = vld4_dup_f32 (seg + 2 * (ph >> shift)); ph += inc;
-                    second = vld4_lane_f32 (seg + 2 * (ph >> shift), second, 1); ph += inc;
-                    const float32x4x4_t points {
-                        vcombine_f32 (first.val[0], second.val[0]), vcombine_f32 (first.val[1], second.val[1]),
-                        vcombine_f32 (first.val[2], second.val[2]), vcombine_f32 (first.val[3], second.val[3])
-                    };
-                    const float32x4_t f = vcvtq_n_f32_u32 (fraction, 32);
-                    fraction = vaddq_u32 (fraction, stride);
-                    const float32x4_t value = vmlaq_f32 (points.val[0], vsubq_f32 (points.val[2], points.val[0]), f);
-                    const float32x4_t diff = vmlaq_f32 (points.val[1], vsubq_f32 (points.val[3], points.val[1]), f);
-                    const float32x4_t sample = vmlaq_f32 (value, vld1q_f32 (morph + j), diff);
-                    float32x4x2_t pair = vld2q_f32 (lr + 2 * j);
-                    pair.val[0] = vmlaq_n_f32 (pair.val[0], sample, gl);
-                    pair.val[1] = vmlaq_n_f32 (pair.val[1], sample, gr);
-                    vst2q_f32 (lr + 2 * j, pair);
-                }
-                const float32x2_t pan = { gl, gr };
-                for (int j = vectorFrames; j < n; ++j)
-                {
-                    const float32x2_t x = oscillatorSample (seg, ph, shift, fracShift, vld1_dup_f32 (morph + j));
-                    vst1_f32 (lr + 2 * j, vmla_lane_f32 (vld1_f32 (lr + 2 * j), pan, x, 0));
-                    ph += inc;
-                }
-#elif defined(__aarch64__)
-                const float32x2_t pan = { gl, gr };
-                for (int j = 0; j < n; ++j)
-                {
-                    const uint32_t idx = ph >> shift;
-                    const float32x4_t q = vld1q_f32 (seg + 2 * idx); // value, difference at idx and idx + 1
-                    const float32x2_t lo = vget_low_f32 (q);
-                    const float fr = (float) (ph << fracShift) * 2.3283064e-10f;
-                    const float32x2_t vd = vfma_n_f32 (lo, vsub_f32 (vget_high_f32 (q), lo), fr);
-                    const float x = vget_lane_f32 (vd, 0) + morph[j] * vget_lane_f32 (vd, 1);
-                    vst1_f32 (lr + 2 * j, vfma_n_f32 (vld1_f32 (lr + 2 * j), pan, x));
-                    ph += inc;
-                }
-#else
-                for (int j = 0; j < n; ++j)
-                {
-                    const uint32_t idx = ph >> shift;
-                    const float fr = (float) (ph << fracShift) * 2.3283064e-10f;
-                    const float* q = seg + 2 * idx;
-                    const float value = q[0] + (q[2] - q[0]) * fr, diff = q[1] + (q[3] - q[1]) * fr;
-                    const float x = value + morph[j] * diff;
-                    lr[2 * j] += x * gl;
-                    lr[2 * j + 1] += x * gr;
-                    ph += inc;
-                }
-#endif
-                v.phase[i] = ph;
+        if constexpr (fixedFrames == tickSize) renderLongOscillators<tickSize> (v, lr, n, mix.fpMode);
+        else if (n >= 8) renderLongOscillators<0> (v, lr, n, mix.fpMode);
+        else
+        {
+            float* const shortPan = shortPanStorage[v.shortPanSlot];
+            if (v.shortPan != ShortPan::ready) prepareShortPan (v, shortPan, mix.fpMode);
+            for (int o = 0; o < 2; ++o)
+            {
+                if (sh.unison[o] == maxUnison && v.oscGain[o] > 0.0f)
+                    renderFourStreams<true> (v, o, lr, n, shortPan + 2 * o * maxUnison, mix.fpMode);
+                else
+                    renderOscillator<fixedFrames> (v, o, lr, n, shortPan);
             }
         }
+#else
+        for (int o = 0; o < 2; ++o) renderOscillator<fixedFrames> (v, o, lr, n);
+#endif
         // the filter (two in series for LP 24: the first without resonance)
         if (v.filterMode == Filter::lp24)
         {
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-            filterLp24 (v, lr, n);
+            filterLp24 (v, lr, n, mix.fpMode);
 #else
             filter (v, 0, lr, n, Filter::lp12, true);
             filter (v, 1, lr, n, Filter::lp12, false);
@@ -1527,13 +2266,33 @@ private:
             filter (v, 0, lr, n, v.filterMode, false);
         float a = v.ampNow;
         const float da = v.ampStep;
-        for (int j = 0; j < n; ++j)
+        int j = 0;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        if (mix.vectorGain)
+            for (; j + 4 <= n; j += 4)
+            {
+                const float a0 = a; a += da;
+                const float a1 = a; a += da;
+                const float a2 = a; a += da;
+                const float a3 = a; a += da;
+                const float32x4_t gain = { a0, a1, a2, a3 };
+                const float32x4x2_t filtered = vld2q_f32 (lr + 2 * j);
+                vst1q_f32 (outL + j, vmlaq_f32 (vld1q_f32 (outL + j), filtered.val[0], gain));
+                vst1q_f32 (outR + j, vmlaq_f32 (vld1q_f32 (outR + j), filtered.val[1], gain));
+            }
+#endif
+        for (; j < n; ++j)
         {
             outL[j] += lr[2 * j] * a;
             outR[j] += lr[2 * j + 1] * a;
             a += da;
         }
         v.ampNow = std::max (0.0f, a);
+        mixVoiceAir (v, air, n);
+    }
+
+    static void mixVoiceAir (VoiceRenderState& v, float* air, int n)
+    {
         if (v.airNow > 0.0f || v.airStep > 0.0f)
         {
             float w = v.airNow;
@@ -1543,59 +2302,308 @@ private:
     }
 
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-    struct StereoSvf
+    template <int mode>
+    static void filterIntoMix (VoiceRenderState& voice, const float* lr, float* output, uint32_t fpMode, int n)
     {
-        float32x2_t s1, s2;
-
-        StereoSvf (const Svf& l, const Svf& r) : s1 { l.s1, r.s1 }, s2 { l.s2, r.s2 } {}
-
-        void step (float32x2_t x, float a1, float a2, float a3, float32x2_t& v1, float32x2_t& v2)
+        const StereoSvf::Coefficients resonant (voice.a1, voice.a2, voice.a3);
+        auto firstCoefficients = resonant;
+        if constexpr (mode == Filter::lp24)
+            firstCoefficients = firstStage (voice, fpMode);
+        StereoSvf first (voice.filterState[0]), second (voice.filterState[1]);
+        float32x2_t gain = vdup_n_f32 (voice.ampNow);
+        const float32x2_t gainStep = vdup_n_f32 (voice.ampStep);
+        const auto k = vdup_n_f32 (voice.cutoffOrDamping);
+        for (int j = 0; j < n; ++j)
         {
-            const float32x2_t v3 = vsub_f32 (x, s2);
-            // Cortex-A9 VMLA rounds the product before adding.
-            v1 = vmla_n_f32 (vmul_n_f32 (s1, a1), v3, a2);
-            v2 = vmla_n_f32 (vmla_n_f32 (s2, s1, a2), v3, a3);
-            s1 = vsub_f32 (vadd_f32 (v1, v1), s1);
-            s2 = vsub_f32 (vadd_f32 (v2, v2), s2);
+            const float32x2_t x = vld1_f32 (lr + 2 * j);
+            float32x2_t v1, v2;
+            first.step (x, firstCoefficients, v1, v2);
+            if constexpr (mode == Filter::lp24) second.step (v2, resonant, v1, v2);
+            if constexpr (mode == Filter::bp) v2 = vmul_f32 (v1, k);
+            if constexpr (mode == Filter::hp) v2 = vsub_f32 (vsub_f32 (x, vmul_f32 (v1, k)), v2);
+            float* pair = output + 2 * j;
+            vst1_f32 (pair, vmla_f32 (vld1_f32 (pair), v2, gain));
+            gain = vadd_f32 (gain, gainStep);
+        }
+        voice.filterState[0] = first;
+        if constexpr (mode == Filter::lp24) voice.filterState[1] = second;
+        voice.ampNow = std::max (0.0f, vget_lane_f32 (gain, 0));
+    }
+
+    __attribute__((noinline)) const float* groupedShortPan (VoiceRenderState& voice, uint32_t fpMode)
+    {
+        if (voice.shortPan != ShortPan::ready && sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
+            && voice.oscGain[0] > 0.0f && voice.oscGain[1] > 0.0f)
+        {
+            // This mixer already runs in nearest, flush-to-zero mode. A later short span
+            // can materialize these products even if the host changes its rounding mode.
+            voice.shortPan = ShortPan::deferredNearest;
+            return nullptr;
+        }
+        float* pan = shortPanStorage[voice.shortPanSlot];
+        if (voice.shortPan != ShortPan::ready) prepareShortPan (voice, pan, fpMode);
+        return pan;
+    }
+
+    void renderGroupedOscillators (VoiceRenderState& voice, float* lr, int n, uint32_t fpMode)
+    {
+        const float* pan = n < 8 ? groupedShortPan (voice, fpMode) : nullptr;
+        if (sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
+            && voice.oscGain[0] > 0.0f && voice.oscGain[1] > 0.0f)
+        {
+            renderFourStreams (voice, 0, lr, n, pan, fpMode);
+            renderFourStreams (voice, 1, lr, n, pan ? pan + 2 * maxUnison : nullptr, fpMode);
+            return;
+        }
+        if (! pan)
+        {
+            if (n == tickSize)
+                for (int o = 0; o < 2; ++o) renderLongOscillator<tickSize> (voice, o, lr, n);
+            else
+                for (int o = 0; o < 2; ++o) renderLongOscillator<0> (voice, o, lr, n);
+            return;
+        }
+        for (int o = 0; o < 2; ++o)
+            renderOscillator<0> (voice, o, lr, n, pan);
+    }
+
+    __attribute__((noinline)) void renderIntoMix (VoiceRenderState& voice, float* output, float* air, uint32_t fpMode, int n)
+    {
+        alignas (16) float lr[2 * tickSize] {};
+        renderGroupedOscillators (voice, lr, n, fpMode);
+        switch (voice.filterMode)
+        {
+            case Filter::lp24: filterIntoMix<Filter::lp24> (voice, lr, output, fpMode, n); break;
+            case Filter::bp: filterIntoMix<Filter::bp> (voice, lr, output, fpMode, n); break;
+            case Filter::hp: filterIntoMix<Filter::hp> (voice, lr, output, fpMode, n); break;
+            default: filterIntoMix<Filter::lp12> (voice, lr, output, fpMode, n); break;
+        }
+        mixVoiceAir (voice, air, n);
+    }
+
+    struct PairSvf
+    {
+        struct Coefficients { float32x4_t a1, a2, a3; };
+        float32x4_t s1, s2;
+
+        PairSvf (const StereoSvf& a, const StereoSvf& b)
+            : s1 (vcombine_f32 (a.s1, b.s1)), s2 (vcombine_f32 (a.s2, b.s2)) {}
+
+        void store (StereoSvf& a, StereoSvf& b) const
+        {
+            a = { vget_low_f32 (s1), vget_low_f32 (s2) };
+            b = { vget_high_f32 (s1), vget_high_f32 (s2) };
         }
 
-        void store (Svf& l, Svf& r) const
+        static Coefficients join (const StereoSvf::Coefficients& a, const StereoSvf::Coefficients& b)
         {
-            l.s1 = vget_lane_f32 (s1, 0), r.s1 = vget_lane_f32 (s1, 1);
-            l.s2 = vget_lane_f32 (s2, 0), r.s2 = vget_lane_f32 (s2, 1);
+            return { vcombine_f32 (a.a1, b.a1), vcombine_f32 (a.a2, b.a2), vcombine_f32 (a.a3, b.a3) };
+        }
+
+        float32x4_t step (float32x4_t x, const Coefficients& c)
+        {
+            const float32x4_t v3 = vsubq_f32 (x, s2);
+            const float32x4_t v1 = vmlaq_f32 (vmulq_f32 (s1, c.a1), v3, c.a2);
+            const float32x4_t v2 = vmlaq_f32 (vmlaq_f32 (s2, s1, c.a2), v3, c.a3);
+            s1 = vsubq_f32 (vaddq_f32 (v1, v1), s1);
+            s2 = vsubq_f32 (vaddq_f32 (v2, v2), s2);
+            return v2;
         }
     };
 
-    static void filterLp24 (Voice& v, float* lr, int n)
+    template <bool twoStages>
+    static void filterPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, uint32_t fpMode, int n)
     {
-        const float a1 = 1.0f / (1.0f + v.g * (v.g + 1.4142136f)); // the first stage's Butterworth damping
-        const float a2 = v.g * a1, a3 = v.g * a2;
-        StereoSvf first (v.fl[0], v.fr[0]), second (v.fl[1], v.fr[1]);
+        const auto resonant = PairSvf::join ({ a.a1, a.a2, a.a3 }, { b.a1, b.a2, b.a3 });
+        auto firstCoefficients = resonant;
+        if constexpr (twoStages)
+        {
+            // This paired mixer is entered only with nearest rounding and FZ.
+            if (__builtin_expect (a.filterFpMode == fpMode && b.filterFpMode == fpMode, true))
+            {
+                const float32x4_t c1 = vcombine_f32 (vdup_n_f32 (a.firstA1), vdup_n_f32 (b.firstA1));
+                const float32x4_t g = vcombine_f32 (vdup_n_f32 (a.cutoffOrDamping), vdup_n_f32 (b.cutoffOrDamping));
+                const float32x4_t c2 = vmulq_f32 (c1, g);
+                firstCoefficients = { c1, c2, vmulq_f32 (c2, g) };
+            }
+            else firstCoefficients = PairSvf::join (firstStage (a, fpMode), firstStage (b, fpMode));
+        }
+        PairSvf first (a.filterState[0], b.filterState[0]);
+        PairSvf second (a.filterState[1], b.filterState[1]);
+        float32x4_t gain = vcombine_f32 (vdup_n_f32 (a.ampNow), vdup_n_f32 (b.ampNow));
+        const float32x4_t step = vcombine_f32 (vdup_n_f32 (a.ampStep), vdup_n_f32 (b.ampStep));
+        for (int j = 0; j < n; ++j)
+        {
+            const float32x4_t x = vcombine_f32 (vld1_f32 (lrA + 2 * j), vld1_f32 (lrB + 2 * j));
+            float32x4_t y = first.step (x, firstCoefficients);
+            if constexpr (twoStages) y = second.step (y, resonant);
+            float* pair = mix + 2 * j;
+            // Add the first voice before the second, as in the planar mixer.
+            const float32x2_t withA = vmla_f32 (vld1_f32 (pair), vget_low_f32 (y), vget_low_f32 (gain));
+            vst1_f32 (pair, vmla_f32 (withA, vget_high_f32 (y), vget_high_f32 (gain)));
+            gain = vaddq_f32 (gain, step);
+        }
+        first.store (a.filterState[0], b.filterState[0]);
+        if constexpr (twoStages) second.store (a.filterState[1], b.filterState[1]);
+        a.ampNow = std::max (0.0f, vgetq_lane_f32 (gain, 0));
+        b.ampNow = std::max (0.0f, vgetq_lane_f32 (gain, 2));
+    }
+
+    static void mixPairAir (VoiceRenderState& a, VoiceRenderState& b, float* air, int n)
+    {
+        if (! (a.airNow > 0.0f || a.airStep > 0.0f))
+        {
+            mixVoiceAir (b, air, n);
+            return;
+        }
+        if (! (b.airNow > 0.0f || b.airStep > 0.0f))
+        {
+            mixVoiceAir (a, air, n);
+            return;
+        }
+
+        // These voices are already paired for nearest-rounding NEON. Advance
+        // each ramp sample by sample and preserve the two additions to the mix.
+        float32x2_t amount = { a.airNow, b.airNow };
+        const float32x2_t step = { a.airStep, b.airStep };
+        int j = 0;
+        for (; j + 4 <= n; j += 4)
+        {
+            const float32x2_t second = vadd_f32 (amount, step);
+            const float32x2_t third = vadd_f32 (second, step);
+            const float32x2_t fourth = vadd_f32 (third, step);
+            const float32x4x2_t gains = vuzpq_f32 (vcombine_f32 (amount, second), vcombine_f32 (third, fourth));
+            vst1q_f32 (air + j, vaddq_f32 (vaddq_f32 (vld1q_f32 (air + j), gains.val[0]), gains.val[1]));
+            amount = vadd_f32 (fourth, step);
+        }
+        for (; j < n; ++j)
+        {
+            air[j] = (air[j] + vget_lane_f32 (amount, 0)) + vget_lane_f32 (amount, 1);
+            amount = vadd_f32 (amount, step);
+        }
+        a.airNow = std::max (0.0f, vget_lane_f32 (amount, 0));
+        b.airNow = std::max (0.0f, vget_lane_f32 (amount, 1));
+    }
+
+    void renderPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, float* output, float* air, uint32_t fpMode, int n)
+    {
+        alignas (16) float lrA[4 * tickSize];
+        // A chord or automation event can split a tick after any sample.
+        float* const lrB = lrA + 2 * n;
+        std::fill_n (lrA, 4 * n, 0.0f);
+        // Render each oscillator for both voices while its wavetable data is still warm.
+        if (sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
+            && a.oscGain[0] > 0.0f && a.oscGain[1] > 0.0f && b.oscGain[0] > 0.0f && b.oscGain[1] > 0.0f)
+        {
+            const float* panA = n < 8 ? groupedShortPan (a, fpMode) : nullptr;
+            const float* panB = n < 8 ? groupedShortPan (b, fpMode) : nullptr;
+            renderFourStreams (a, 0, lrA, n, panA, fpMode);
+            renderFourStreams (b, 0, lrB, n, panB, fpMode);
+            renderFourStreams (a, 1, lrA, n, panA ? panA + 2 * maxUnison : nullptr, fpMode);
+            renderFourStreams (b, 1, lrB, n, panB ? panB + 2 * maxUnison : nullptr, fpMode);
+        }
+        else
+        {
+            renderGroupedOscillators (a, lrA, n, fpMode);
+            renderGroupedOscillators (b, lrB, n, fpMode);
+        }
+        if (a.filterMode == Filter::lp24)
+            filterPairIntoMix<true> (a, b, lrA, lrB, output, fpMode, n);
+        else
+            filterPairIntoMix<false> (a, b, lrA, lrB, output, fpMode, n);
+        mixPairAir (a, b, air, n);
+    }
+
+    __attribute__((noinline)) bool renderStereoMix (float* left, float* right, float* air, uint32_t fpMode, int n)
+    {
+        // Mix directly into stereo pairs and split the channels once,
+        // after all active and fading voices have been added.
+        alignas (16) float output[2 * tickSize] {};
+        bool breathing = false;
+        VoiceRenderState* pending = nullptr;
+        const auto add = [&] (VoiceRenderState& voice)
+        {
+            if (pending != nullptr)
+            {
+                if (pending->filterMode == voice.filterMode
+                    && (voice.filterMode == Filter::lp12 || voice.filterMode == Filter::lp24))
+                {
+                    renderPairIntoMix (*pending, voice, output, air, fpMode, n);
+                    pending = nullptr;
+                    return;
+                }
+                renderIntoMix (*pending, output, air, fpMode, n);
+            }
+            pending = &voice;
+        };
+        for (auto& v : voices)
+            if (v.active && v.waitTicks == 0)
+            {
+                breathing |= v.airNow > 0.0f || v.airStep > 0.0f;
+                add (v);
+            }
+        for (uint32_t mask = fadingSlots; mask != 0; mask &= mask - 1)
+        {
+            VoiceRenderState& v = fading[__builtin_ctz (mask)];
+            breathing |= v.airNow > 0.0f;
+            add (v);
+        }
+        if (pending != nullptr) renderIntoMix (*pending, output, air, fpMode, n);
+        const int vectorFrames = n & ~3;
+        for (int j = 0; j < vectorFrames; j += 4)
+        {
+            const float32x4x2_t channels = vld2q_f32 (output + 2 * j);
+            vst1q_f32 (left + j, channels.val[0]);
+            vst1q_f32 (right + j, channels.val[1]);
+        }
+        for (int j = vectorFrames; j < n; ++j)
+        {
+            left[j] = output[2 * j];
+            right[j] = output[2 * j + 1];
+        }
+        return breathing;
+    }
+
+    static void filterLp24 (VoiceRenderState& v, float* lr, int n, uint32_t fpMode)
+    {
+        const auto firstCoefficients = firstStage (v, fpMode);
+        const StereoSvf::Coefficients resonant (v.a1, v.a2, v.a3);
+        StereoSvf first (v.filterState[0]), second (v.filterState[1]);
         for (int j = 0; j < n; ++j)
         {
             float32x2_t v1, v2;
-            first.step (vld1_f32 (lr + 2 * j), a1, a2, a3, v1, v2);
-            second.step (v2, v.a1, v.a2, v.a3, v1, v2);
+            first.step (vld1_f32 (lr + 2 * j), firstCoefficients, v1, v2);
+            second.step (v2, resonant, v1, v2);
             vst1_f32 (lr + 2 * j, v2);
         }
-        first.store (v.fl[0], v.fr[0]), second.store (v.fl[1], v.fr[1]);
+        v.filterState[0] = first;
+        v.filterState[1] = second;
     }
 #endif
 
     // The TPT state-variable filter over a stereo buffer (pairs): mode LP 12, BP or HP; `firstOfTwo` makes LP 24's
     // first stage (Butterworth's damping, no resonance).
-    void filter (Voice& v, int stage, float* lr, int n, int mode, bool firstOfTwo)
+    void filter (VoiceRenderState& v, int stage, float* lr, int n, int mode, bool firstOfTwo)
     {
-        float a1 = v.a1, a2 = v.a2, a3 = v.a3, k = v.k;
+        float a1 = v.a1, a2 = v.a2, a3 = v.a3;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        float k = v.cutoffOrDamping;
+        const float g = v.cutoffOrDamping;
+#else
+        float k = v.k;
+        const float g = v.g;
+#endif
         if (firstOfTwo)
         {
             k = 1.4142136f;
-            a1 = 1.0f / (1.0f + v.g * (v.g + k));
-            a2 = v.g * a1;
-            a3 = v.g * a2;
+            a1 = 1.0f / (1.0f + g * (g + k));
+            a2 = g * a1;
+            a3 = g * a2;
         }
+#if !(defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON))
         Svf& L = v.fl[stage];
         Svf& R = v.fr[stage];
+#endif
 #if defined(__aarch64__)
         float32x2_t s1 = { L.s1, R.s1 }, s2 = { L.s2, R.s2 };
         for (int j = 0; j < n; ++j)
@@ -1615,17 +2623,18 @@ private:
         L.s1 = vget_lane_f32 (s1, 0), R.s1 = vget_lane_f32 (s1, 1);
         L.s2 = vget_lane_f32 (s2, 0), R.s2 = vget_lane_f32 (s2, 1);
 #elif defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        StereoSvf state (L, R);
+        StereoSvf state (v.filterState[stage]);
+        const StereoSvf::Coefficients coefficients (a1, a2, a3);
         for (int j = 0; j < n; ++j)
         {
             const float32x2_t x = vld1_f32 (lr + 2 * j);
             float32x2_t v1, v2;
-            state.step (x, a1, a2, a3, v1, v2);
+            state.step (x, coefficients, v1, v2);
             if (mode == Filter::bp) v2 = vmul_n_f32 (v1, k);
             else if (mode == Filter::hp) v2 = vsub_f32 (vsub_f32 (x, vmul_n_f32 (v1, k)), v2);
             vst1_f32 (lr + 2 * j, v2);
         }
-        state.store (L, R);
+        v.filterState[stage] = state;
 #else
         for (int c = 0; c < 2; ++c)
         {
@@ -1646,13 +2655,30 @@ private:
 #endif
     }
 
+    static constexpr float limiterKnee = 0.8f;
+
     static float limit (float x)
     {
-        constexpr float t = 0.8f;
+        constexpr float t = limiterKnee;
         const float a = std::fabs (x);
         if (a <= t) return x;
         const float y = t + (1.0f - t) * fast::tanh ((a - t) / (1.0f - t));
         return x < 0.0f ? -y : y;
+    }
+
+#if defined(REVERIE_SP16) && defined(__arm__)
+    __attribute__((noinline, cold))
+#endif
+    void finishOutput (float* left, float* right, int i, int n)
+    {
+        for (; i < n; ++i)
+        {
+            left[i] = limit (left[i] * volumeNow);
+            right[i] = limit (right[i] * volumeNow);
+            volumeNow += volumeStep;
+            const float a = std::max (std::fabs (left[i]), std::fabs (right[i]));
+            tickPeak = std::max (tickPeak, a);
+        }
     }
 
     void publish()
@@ -1676,11 +2702,24 @@ private:
                 const PadKey pad = padOf (v.key);
                 held |= 1u << pad.slot;
             }
-            tel->notes[i].store (on ? (int) std::lround (v.pitch) : -1, std::memory_order_relaxed);
+            int note = -1;
+            if (on)
+            {
+#if defined(REVERIE_SP16) && defined(__arm__)
+                // The target is a MIDI note number. Only a gliding pitch needs rounding.
+                if (v.pitch == v.target) note = (int) v.pitch;
+                else
+#endif
+                    note = (int) std::lround (v.pitch);
+            }
+            tel->notes[i].store (note, std::memory_order_relaxed);
             tel->levels[i].store (on ? v.ampNow : 0.0f, std::memory_order_relaxed);
         }
         tel->sounding.store (sounding, std::memory_order_relaxed);
         tel->padsHeld.store (held, std::memory_order_relaxed);
     }
+
+    // voicings() fills this snapshot on request. Keep it outside the live mixer state.
+    VoicingSet shown {};
 };
 } // namespace reverie
