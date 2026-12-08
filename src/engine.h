@@ -216,8 +216,7 @@ public:
         publishedQuiet = false;
         sh.amp = {};
         sh.flt = {};
-        for (auto& f : fading) f.ticks = 0;
-        fadingSlots = 0;
+        fadingSlots = expiringFades = boundaryFades = 0;
         wokeAt = ~0ull;
         dirty = true, smoothing = false;
         derive();
@@ -487,32 +486,30 @@ private:
     {
         uint32_t phase[maxStreams] {}, inc[maxStreams] {};
         const float* seg[2] {}; // each oscillator's segment (waves.h): its unison share it
-        uint32_t shift[2] {};
         float panL[maxStreams] {}, panR[maxStreams] {}, oscGain[2] {};
         float morphNow[2] {}, morphStep[2] {};
         float ampNow = 0.0f, ampStep = 0.0f, airNow = 0.0f, airStep = 0.0f;
         Svf filterState[2]; // adjacent stereo samples for each integrator
         float g = 0.5f, k = 2.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        int filterMode = 0;
+        uint8_t shift[2] {}, filterMode = 0;
     };
 
     struct Voice : VoiceRenderState
     {
-        bool active = false, gated = false, latched = false, sustained = false, isBass = false, choking = false;
-        int key = -1, channel = 0;
+        bool active = false, gated = false, latched = false, sustained = false, isBass = false, choking = false, pressed = false;
+        int8_t key = -1;
+        uint8_t channel = 0, index = 0, size = 1;
+        uint8_t panUnison[2] {};
+        int8_t frame[2] { -1, -1 };
         int32_t noteId = -1;
-        bool pressed = false;
         float strikeVelocity = 0.0f;
         uint32_t group = 0, birthGroup = 0, birthSeed = 0;
-        int index = 0, size = 1;
         int waitTicks = 0;
         float velocity = 1.0f, gain = 1.0f, jitter = 1.0f, level = 1.0f;
         float pitch = 60.0f, target = 60.0f;
         uint64_t born = 0;
         float wobble[maxStreams] {};
         float panAt = -9.0f;
-        int panUnison[2] {};
-        int frame[2] { -1, -1 };
         Envelope amp, flt;
         float lfoPhase = 0.0f, lfoRandom = 0.0f, lfoRandomTarget = 0.0f;
         uint32_t lfoTicks = 0, ticks = 0;
@@ -597,9 +594,9 @@ private:
     bool volumePrimed = false;
     bool publishedQuiet = false;
     const Voice* newestVoice = nullptr;
-    struct Fading { VoiceRenderState voice; int ticks = 0; };
-    Fading fading[maxVoices];
-    uint32_t fadingSlots = 0; // a bit a slot fading
+    VoiceRenderState fading[maxVoices];
+    uint32_t expiringFades = 0, boundaryFades = 0; // due this tick, or just started at its boundary
+    uint32_t fadingSlots = 0; // one bit for each occupied fade slot
     static_assert (maxVoices <= 32, "a bit a slot");
     uint32_t noise = 0x1234567u;
     float airLp[2] {}, airHp[2] {};
@@ -816,14 +813,15 @@ private:
         constexpr uint32_t all = maxVoices == 32 ? ~0u : (1u << maxVoices) - 1u;
         if (v.waitTicks > 0 || (v.ampNow <= 1e-6f && v.airNow <= 1e-6f) || fadingSlots == all) return;
         const int slot = __builtin_ctz (~fadingSlots);
-        Fading& f = fading[slot];
-        f.voice = v;
+        VoiceRenderState& f = fading[slot];
+        f = v;
         const float samples = (float) (2 * tickSize - tickPos);
-        f.voice.ampStep = -v.ampNow / samples;
-        f.voice.airStep = -v.airNow / samples;
-        f.voice.morphStep[0] = f.voice.morphStep[1] = 0.0f;
-        f.ticks = tickPos == 0 ? 3 : 2;
-        fadingSlots |= 1u << slot;
+        f.ampStep = -v.ampNow / samples;
+        f.airStep = -v.airNow / samples;
+        f.morphStep[0] = f.morphStep[1] = 0.0f;
+        const uint32_t bit = 1u << slot;
+        fadingSlots |= bit;
+        if (tickPos == 0) boundaryFades |= bit;
     }
 
     void start (Voice& v, int key, uint32_t group, int note, float vel, float gain, int index, int size, bool isBass, int wait, bool latching)
@@ -870,10 +868,13 @@ private:
     // --- The control tick ------------------------------------------------------------------------------------------
     void tick()
     {
-        for (uint32_t m = fadingSlots; m != 0; m &= m - 1)
+        if (fadingSlots != 0)
         {
-            const int slot = __builtin_ctz (m);
-            if (--fading[slot].ticks == 0) fadingSlots &= ~(1u << slot);
+            // A steal between ticks lasts through the next full tick. One arriving
+            // on this boundary also plays the tick that is about to start.
+            fadingSlots &= ~expiringFades;
+            expiringFades = fadingSlots & ~boundaryFades;
+            boundaryFades = 0;
         }
         // Asleep (nothing sounds, the tails are gone): the knobs go straight to their values and the clocks run on.
         if (! fxAwake && activeCount == 0)
@@ -1327,9 +1328,9 @@ private:
             }
         for (uint32_t m = fadingSlots; m != 0; m &= m - 1)
         {
-            Fading& f = fading[__builtin_ctz (m)];
-            breathing |= f.voice.airNow > 0.0f;
-            renderVoice (f.voice, left, right, air, n);
+            VoiceRenderState& f = fading[__builtin_ctz (m)];
+            breathing |= f.airNow > 0.0f;
+            renderVoice (f, left, right, air, n);
         }
         // Air: one stereo noise in its band, under the sum of the voices' air envelopes (the same sound as a noise
         // a voice, for a twentieth of the work).
@@ -1363,9 +1364,26 @@ private:
         return vfma_lane_f32 (vdup_lane_f32 (interpolated, 0), morph, interpolated, 1);
     }
 
-    // Short spans with four unison voices use one lane per stream. Add each stereo
+    // Interpolate the value and morph difference together for two pairs of table
+    // points. Unzip once to morph all four samples.
+    static float32x4_t fourSamples (const float* t0, const float* t1, const float* t2, const float* t3,
+                                    float32x4_t fraction, float32x4_t morph)
+    {
+        const auto interpolatePair = [] (const float* a, const float* b, float32x4_t f)
+        {
+            const auto x = vld1q_f32 (a), y = vld1q_f32 (b);
+            const auto lo = vcombine_f32 (vget_low_f32 (x), vget_low_f32 (y));
+            const auto hi = vcombine_f32 (vget_high_f32 (x), vget_high_f32 (y));
+            return vfmaq_f32 (lo, vsubq_f32 (hi, lo), f);
+        };
+        const auto a = interpolatePair (t0, t1, vzip1q_f32 (fraction, fraction));
+        const auto b = interpolatePair (t2, t3, vzip2q_f32 (fraction, fraction));
+        return vfmaq_f32 (vuzp1q_f32 (a, b), morph, vuzp2q_f32 (a, b));
+    }
+
+    // Four-way unison uses one lane per stream at every span length. Add each stereo
     // contribution in stream order to preserve the full-span renderer’s rounding.
-    static void mixFourStreams (VoiceRenderState& v, int o, const float* morph, float* lr, int n)
+    static void mixFourStreams (VoiceRenderState& v, int o, float* lr, int n)
     {
         static_assert (maxUnison == 4);
         const int first = o * maxUnison;
@@ -1377,18 +1395,15 @@ private:
                                       vmulq_n_f32 (vld1q_f32 (v.panR + first), v.oscGain[o]));
         auto phase = vld1q_u32 (v.phase + first);
         const auto increment = vld1q_u32 (v.inc + first);
+        float morph = v.morphNow[o];
+        const float step = v.morphStep[o];
         for (int j = 0; j < n; ++j)
         {
             const auto ix = vshlq_u32 (phase, indexShift);
-            float32x4x4_t taps {};
-            taps = vld4q_lane_f32 (seg + 2 * vgetq_lane_u32 (ix, 0), taps, 0);
-            taps = vld4q_lane_f32 (seg + 2 * vgetq_lane_u32 (ix, 1), taps, 1);
-            taps = vld4q_lane_f32 (seg + 2 * vgetq_lane_u32 (ix, 2), taps, 2);
-            taps = vld4q_lane_f32 (seg + 2 * vgetq_lane_u32 (ix, 3), taps, 3);
             const auto frac = vcvtq_n_f32_u32 (vshlq_u32 (phase, fractionShift), 32);
-            const auto lo = vfmaq_f32 (taps.val[0], vsubq_f32 (taps.val[2], taps.val[0]), frac);
-            const auto diff = vfmaq_f32 (taps.val[1], vsubq_f32 (taps.val[3], taps.val[1]), frac);
-            const auto value = vfmaq_n_f32 (lo, diff, morph[j]);
+            const auto value = fourSamples (seg + 2 * vgetq_lane_u32 (ix, 0), seg + 2 * vgetq_lane_u32 (ix, 1),
+                                            seg + 2 * vgetq_lane_u32 (ix, 2), seg + 2 * vgetq_lane_u32 (ix, 3),
+                                            frac, vdupq_n_f32 (morph));
             auto sum = vld1_f32 (lr);
             sum = vfma_laneq_f32 (sum, vget_low_f32 (gains.val[0]), value, 0);
             sum = vfma_laneq_f32 (sum, vget_high_f32 (gains.val[0]), value, 1);
@@ -1396,18 +1411,15 @@ private:
             vst1_f32 (lr, vfma_laneq_f32 (sum, vget_high_f32 (gains.val[1]), value, 3));
             phase = vaddq_u32 (phase, increment);
             lr += 2;
+            morph += step;
         }
+        v.morphNow[o] = morph;
         vst1q_u32 (v.phase + first, phase);
     }
 
     // Event-split spans can be too short to amortize setup across four samples.
     static void mixShortOscillator (VoiceRenderState& v, int o, int u, const float* morph, float* lr, int n)
     {
-        if (u == maxUnison)
-        {
-            mixFourStreams (v, o, morph, lr, n);
-            return;
-        }
         const float* seg = v.seg[o];
         const uint32_t shift = v.shift[o], fracShift = 32u - shift;
         int s = 0;
@@ -1487,16 +1499,12 @@ private:
             for (int j = 0; j < vectorFrames; j += 4)
             {
                 // Gather adjacent wavetable points for four consecutive output samples.
-                float32x4x4_t points {};
-                points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 0); ph += inc;
-                points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 1); ph += inc;
-                points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 2); ph += inc;
-                points = vld4q_lane_f32 (seg + 2 * (ph >> shift), points, 3); ph += inc;
-                const float32x4_t f = vcvtq_n_f32_u32 (fraction, 32);
+                const float* t0 = seg + 2 * (ph >> shift); ph += inc;
+                const float* t1 = seg + 2 * (ph >> shift); ph += inc;
+                const float* t2 = seg + 2 * (ph >> shift); ph += inc;
+                const float* t3 = seg + 2 * (ph >> shift); ph += inc;
+                const auto sample = fourSamples (t0, t1, t2, t3, vcvtq_n_f32_u32 (fraction, 32), vld1q_f32 (morph + j));
                 fraction = vaddq_u32 (fraction, stride);
-                const float32x4_t value = vfmaq_f32 (points.val[0], vsubq_f32 (points.val[2], points.val[0]), f);
-                const float32x4_t diff = vfmaq_f32 (points.val[1], vsubq_f32 (points.val[3], points.val[1]), f);
-                const float32x4_t sample = vfmaq_f32 (value, vld1q_f32 (morph + j), diff);
                 float32x4x2_t pair = vld2q_f32 (lr + 2 * j);
                 pair.val[0] = vfmaq_n_f32 (pair.val[0], sample, gl);
                 pair.val[1] = vfmaq_n_f32 (pair.val[1], sample, gr);
@@ -1534,6 +1542,13 @@ private:
         for (int o = 0; o < 2; ++o)
         {
             const int u = sh.unison[o];
+#if defined(__aarch64__)
+            if (u == maxUnison && v.oscGain[o] > 0.0f)
+            {
+                mixFourStreams (v, o, lr, n);
+                continue;
+            }
+#endif
             float morph[fixedFrames == 0 ? tickSize : fixedFrames];
             {
                 float m = v.morphNow[o];
