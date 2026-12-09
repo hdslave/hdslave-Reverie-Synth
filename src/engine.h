@@ -261,7 +261,7 @@ public:
     // Start chord dispatch on a Cortex-A9 instruction-cache line.
     __attribute__((aligned (32)))
 #endif
-    void noteOn (int key, float velocity, int channel = 0, int32_t noteId = -1)
+    REVERIE_AUDIO_CODE (noteOn) void noteOn (int key, float velocity, int channel = 0, int32_t noteId = -1)
     {
         if (key < 0 || key >= noteKeyCount || channel < 0 || channel >= 16) return;
         auto& input = channels[channel];
@@ -479,7 +479,7 @@ public:
     void pitchBend (float amount) { bend = std::clamp (amount, -1.0f, 1.0f) * 2.0f; } // two semitones
 
     // --- Rendering -------------------------------------------------------------------------------------------------
-    void render (float* left, float* right, uint32_t frames)
+    REVERIE_AUDIO_CODE (render) void render (float* left, float* right, uint32_t frames)
     {
         while (frames > 0)
         {
@@ -748,6 +748,9 @@ private:
     int tickPos = 0;
     uint64_t now = 0;
     double motionPhase = 0.0, tempo = 120.0, beatClock = 0.0, hostBeats = 0.0;
+    // The delay's division in beats, read from its table when the choice moves and kept beside the clocks.
+    double delayDivision = delayBeats[0];
+    int delayDivisionAt = 0;
     uint64_t hostAt = 0;
     bool songPlaying = false;
     uint32_t groups = 0;
@@ -826,7 +829,7 @@ private:
 #if defined(REVERIE_SP16) && defined(__arm__)
     __attribute__((noinline))
 #endif
-    VoiceModulation voiceModulation (const float* mod) const
+    REVERIE_AUDIO_CODE (voiceModulation) VoiceModulation voiceModulation (const float* mod) const
     {
         const float mix = std::clamp (mod[sh.routeIndex[Dest::oscMix]], -1.0f, 1.0f);
         return {
@@ -854,7 +857,7 @@ private:
 #if defined(REVERIE_SP16) && defined(__arm__)
     __attribute__((noinline))
 #endif
-    void routeMotion (MotionRoutes& routes, float px, float py) const
+    REVERIE_AUDIO_CODE (routeMotion) void routeMotion (MotionRoutes& routes, float px, float py) const
     {
         routes.x = sh.mx;
         routes.y = sh.my;
@@ -880,7 +883,7 @@ private:
     float motionTickPhase = 0.0f;
 
     __attribute__((noinline))
-    MotionRoutes& sharedMotionPoint (int size, int index)
+    REVERIE_AUDIO_CODE (sharedMotionPoint) MotionRoutes& sharedMotionPoint (int size, int index)
     {
         // Free-running Motion has one point for each position in a chord of a given size.
         const int slot = index == 0 || sh.spreadPath == 0.0f ? 0 : size * (size - 1) / 2 + index;
@@ -889,7 +892,7 @@ private:
         if ((motionPointsReady & bit) == 0)
         {
             if (motionPointsReady == 0)
-                motionTickPhase = (float) (motionPhase - std::floor (motionPhase));
+                motionTickPhase = (float) (motionPhase - fast::floorPhase (motionPhase));
             const float place = slot == 0 ? 0.0f : sh.spreadPath * (float) index / (float) size;
             float x, y;
             motionPoint (sh.motion, motionTickPhase + place, x, y);
@@ -1008,8 +1011,11 @@ private:
     struct ChordSlots
     {
         static_assert (maxChordNotes <= maxVoices, "every chord note has an original slot candidate");
+        static_assert (maxVoices < 32, "the top bit of tied is not a voice");
+        static constexpr uint32_t overlaps = 1u << 31;
         uint32_t free = 0, releasing = 0, held = 0;
-        bool overlaps = false;
+        // The candidates still tied with the last steal, or `overlaps` when glide already gave this chord voices.
+        uint32_t tied = 0;
     };
 
     ChordSlots chordSlots (uint32_t group) const
@@ -1022,7 +1028,7 @@ private:
             if (! voice.active) slots.free |= bit;
             else
             {
-                slots.overlaps |= voice.group == group;
+                if (voice.group == group) slots.tied = ChordSlots::overlaps;
                 if (voice.gated) slots.held |= bit;
                 else slots.releasing |= bit;
             }
@@ -1030,64 +1036,68 @@ private:
         return slots;
     }
 
-    int selectReleasing (uint32_t candidates) const
+    // Each search returns every candidate tied for its choice. The scan runs in slot order and keeps the first of
+    // equals, so the lowest of them is the choice. Rescans would take the rest next, in slot order: nothing between
+    // a chord's allocations moves another voice's level or age.
+    uint32_t selectReleasing (uint32_t candidates) const
     {
-        int best = __builtin_ctz (candidates);
-        float level = voices[best].amp.level;
+        const int first = __builtin_ctz (candidates);
+        uint32_t same = 1u << first;
+        float level = voices[first].amp.level;
         for (uint32_t rest = candidates & (candidates - 1); rest != 0; rest &= rest - 1)
         {
             const int index = __builtin_ctz (rest);
             const float other = voices[index].amp.level;
-            if (other < level)
+            if (other <= level)
             {
-                best = index;
-                level = other;
+                if (other < level) level = other, same = 1u << index;
+                else same |= 1u << index;
             }
         }
-        return best;
+        return same;
     }
 
-    int selectHeld (uint32_t candidates) const
+    uint32_t selectHeld (uint32_t candidates) const
     {
-        int best = __builtin_ctz (candidates);
-        uint64_t born = voices[best].born;
-        uint32_t group = voices[best].group;
+        const int first = __builtin_ctz (candidates);
+        uint32_t same = 1u << first;
+        uint64_t born = voices[first].born;
+        uint32_t group = voices[first].group;
         for (uint32_t rest = candidates & (candidates - 1); rest != 0; rest &= rest - 1)
         {
             const int index = __builtin_ctz (rest);
             const Voice& v = voices[index];
             if (v.born < born || (v.born == born && (int32_t) (v.group - group) < 0))
-            {
-                best = index;
-                born = v.born;
-                group = v.group;
-            }
+                born = v.born, group = v.group, same = 1u << index;
+            else if (v.born == born && v.group == group) same |= 1u << index;
         }
-        return best;
+        return same;
     }
 
     Voice& allocate (uint32_t group, ChordSlots& slots)
     {
         // Glide can put existing voices in this chord before the first
         // allocation. Keep the per-voice group preference in that case.
-        if (slots.overlaps) return allocate (group);
-        if (slots.free != 0)
+        if ((int32_t) slots.tied < 0) return allocate (group);
+        if (__builtin_expect (slots.tied == 0, 1))
         {
-            const int index = __builtin_ctz (slots.free);
-            slots.free &= slots.free - 1;
-            return voices[index];
+            if (slots.free != 0)
+            {
+                const int index = __builtin_ctz (slots.free);
+                slots.free &= slots.free - 1;
+                return voices[index];
+            }
+            // The incoming chord uses fewer than maxVoices slots. Its new held
+            // voices cannot outrank any untouched voice from a different chord.
+            uint32_t& candidates = slots.releasing != 0 ? slots.releasing : slots.held;
+            slots.tied = slots.releasing != 0 ? selectReleasing (candidates) : selectHeld (candidates);
+            candidates &= ~slots.tied;
         }
-
-        const bool releasing = slots.releasing != 0;
-        uint32_t& candidates = releasing ? slots.releasing : slots.held;
-        const int best = releasing ? selectReleasing (candidates) : selectHeld (candidates);
-
-        // The incoming chord uses fewer than maxVoices slots. Its new held
-        // voices cannot outrank any untouched voice from a different chord.
-        candidates &= ~(1u << best);
+        const int best = __builtin_ctz (slots.tied);
+        slots.tied &= slots.tied - 1;
         Voice& voice = voices[best];
+        voice.active = false; // fadeOut copies only the render state
         fadeOut (voice);
-        voice.active = false;
         return voice;
     }
 #endif
@@ -1174,7 +1184,7 @@ private:
     }
 
     // --- The control tick ------------------------------------------------------------------------------------------
-    void tick()
+    REVERIE_AUDIO_CODE (tick) void tick()
     {
         fadingSlots = fadesNextTick;
         fadesNextTick = fadesFollowingTick;
@@ -1220,7 +1230,7 @@ private:
             sharedMotionPoint (1, 0);
             px = motionPathX, py = motionPathY;
 #else
-            motionPoint (sh.motion, (float) (motionPhase - std::floor (motionPhase)), px, py);
+            motionPoint (sh.motion, (float) (motionPhase - fast::floorPhase (motionPhase)), px, py);
 #endif
             tel->pathX.store (std::clamp (sh.mx + sh.depth * px, -1.0f, 1.0f), std::memory_order_relaxed);
             tel->pathY.store (std::clamp (sh.my + sh.depth * py, -1.0f, 1.0f), std::memory_order_relaxed);
@@ -1271,7 +1281,8 @@ private:
         ensemble.control (smooth[ParamId::ensMix], smooth[ParamId::ensDepth], sh.ensHz);
         const double beat = 60.0 / tempo; // the delay line limits the selected duration to its capacity
         const int dlyAt = std::clamp ((int) smooth[ParamId::dlyTime], 0, (int) (sizeof (delayBeats) / sizeof (delayBeats[0])) - 1);
-        delay.control (smooth[ParamId::dlyMix], (float) (delayBeats[dlyAt] * beat), smooth[ParamId::dlyFeedback]);
+        if (dlyAt != delayDivisionAt) delayDivisionAt = dlyAt, delayDivision = delayBeats[dlyAt];
+        delay.control (smooth[ParamId::dlyMix], (float) (delayDivision * beat), smooth[ParamId::dlyFeedback]);
         reverb.control (smooth[ParamId::revMix], smooth[ParamId::revSize], sh.decay, sh.damp, sh.predelay, smooth[ParamId::shimmer]);
         // Asleep once nothing sounds and the tails have been quiet for four seconds (the longest delay fits in it).
         if (fxAwake)
@@ -1303,8 +1314,7 @@ private:
         if (songPlaying) beatClock = hostBeats + (double) (now - hostAt) * tempo / 60.0 / (double) rate;
         else beatClock += tempo / 60.0 * (double) tickSize / (double) rate;
         const bool sync = target[ParamId::motionSync] >= 0.5f;
-        const double div = motionDivBeats[std::clamp ((int) target[ParamId::motionDiv], 0, 6)];
-        if (sync) motionPhase = beatClock / div;
+        if (sync) motionPhase = beatClock / motionDivBeats[std::clamp ((int) target[ParamId::motionDiv], 0, 6)];
         else
         {
             // The rate at the knob's exact smoothed value, worked out once a value (the derived snapshot's copy
@@ -1313,7 +1323,7 @@ private:
             if (k != motionHzAt) motionHzFor = motionHz (k), motionHzAt = k;
             motionPhase += (double) (motionHzFor / tickRate);
         }
-        if (motionPhase > 1e6) motionPhase -= std::floor (motionPhase);
+        if (motionPhase > 1e6) motionPhase -= fast::floorPhase (motionPhase);
 #if defined(REVERIE_SP16) && defined(__arm__)
         motionPointsReady = 0;
 #endif
@@ -1383,7 +1393,7 @@ private:
     }
 #endif
 
-    void derive()
+    REVERIE_AUDIO_CODE (derive) void derive()
     {
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         // Unison counts and positions are derived here as well.
@@ -1470,8 +1480,8 @@ private:
         angle = vaddq_f32 (angle, vdupq_n_f32 (1.5707963f));
         const float32x4_t turns = vmlaq_n_f32 (vdupq_n_f32 (0.5f), angle, 0.15915494f);
         float32x4_t x = vmlsq_n_f32 (angle, vcvtq_f32_s32 (vcvtq_s32_f32 (turns)), 6.2831853f);
-        x = vbslq_f32 (vcgtq_f32 (x, halfPi), vsubq_f32 (pi, x), x);
-        x = vbslq_f32 (vcltq_f32 (x, vnegq_f32 (halfPi)), vsubq_f32 (vnegq_f32 (pi), x), x);
+        x = vbslq_f32 (fast::greaterThan (x, halfPi), vsubq_f32 (pi, x), x);
+        x = vbslq_f32 (fast::greaterThan (fast::negated (halfPi), x), vsubq_f32 (fast::negated (pi), x), x);
         return panPolynomial (x);
     }
 
@@ -1509,7 +1519,7 @@ private:
     }
 
     // Keep construction of a new row out of the common pan-cache hit path.
-    __attribute__((noinline)) void fillVoicePan (PanGains& pan, float width, float home) const
+    REVERIE_AUDIO_CODE (fillVoicePan) __attribute__((noinline)) void fillVoicePan (PanGains& pan, float width, float home) const
     {
         for (int o = 0; o < 2; ++o)
         {
@@ -1545,14 +1555,14 @@ private:
                 ? (sh.sync ? (beatClock - v.startBeat) / sh.divBeats : (double) v.ticks * (double) sh.motionRate / (double) tickRate)
                 : motionPhase;
             const float place = v.size > 1 ? sh.spreadPath * (float) v.index / (float) v.size : 0.0f;
-            motionPoint (sh.motion, (float) (t - std::floor (t)) + place, px, py);
+            motionPoint (sh.motion, (float) (t - fast::floorPhase (t)) + place, px, py);
         }
         routeMotion (local, px, py);
         return local;
     }
 
     // A voice's controls for the coming tick (or, `starting`, the rest of this one).
-    void control (Voice& v, bool starting, [[maybe_unused]] uint32_t fpMode = scalarFpMode())
+    REVERIE_AUDIO_CODE (control) void control (Voice& v, bool starting, [[maybe_unused]] uint32_t fpMode = scalarFpMode())
     {
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         v.shortPan = ShortPan::empty;
@@ -1855,7 +1865,7 @@ private:
     // --- A voice's samples -----------------------------------------------------------------------------------------
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
     // The two channels have independent filter histories and share one noise draw.
-    __attribute__((noinline)) void addStereoAir (float* left, float* right, const float* air, int n)
+    REVERIE_AUDIO_CODE (addStereoAir) __attribute__((noinline)) void addStereoAir (float* left, float* right, const float* air, int n)
     {
         const float c = sh.airCoef, hc = sh.airHigh;
         uint32_t x = noise;
@@ -1880,7 +1890,12 @@ private:
 
     void renderVoices (float* left, float* right, int n)
     {
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        float air[tickSize];
+        fast::clear (air, tickSize);
+#else
         float air[tickSize] {};
+#endif
         bool breathing = false;
         const uint32_t fpMode = scalarFpMode();
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
@@ -1898,8 +1913,13 @@ private:
         else
 #endif
         {
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            fast::clear (left, n);
+            fast::clear (right, n);
+#else
             std::fill (left, left + n, 0.0f);
             std::fill (right, right + n, 0.0f);
+#endif
             for (auto& v : voices)
                 if (v.active && v.waitTicks == 0)
                 {
@@ -1948,7 +1968,7 @@ private:
         return vmla_lane_f32 (vdup_lane_f32 (interpolated, 0), morph, interpolated, 1);
     }
 
-    __attribute__((noinline)) static void prepareShortPan (VoiceRenderState& v, float* panStorage, uint32_t fpMode)
+    REVERIE_AUDIO_CODE (prepareShortPan) __attribute__((noinline)) static void prepareShortPan (VoiceRenderState& v, float* panStorage, uint32_t fpMode)
     {
         const auto& raw = *v.pan;
         // The unit normally renders with nearest rounding and subnormals flushed.
@@ -2113,7 +2133,7 @@ private:
 
     // The oscillators into a stereo buffer (pairs), the filter over it, then the amplitude into the output; the voice's
     // air envelope into `air` (one noise for every voice: Engine::render).
-    void renderVoice (VoiceRenderState& v, float* outL, float* outR, float* air, int n, MixOptions mix)
+    REVERIE_AUDIO_CODE (renderVoice) void renderVoice (VoiceRenderState& v, float* outL, float* outR, float* air, int n, MixOptions mix)
     {
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         // The regular tick and common event fragments have fixed loop bounds on the unit.
@@ -2274,7 +2294,12 @@ private:
     {
         const int n = fixedFrames != 0 ? fixedFrames : frames;
         // Common short event spans only need scratch for their own samples.
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        alignas (16) float lr[2 * (fixedFrames != 0 ? fixedFrames : tickSize)];
+        fast::clear (lr, 2 * (fixedFrames != 0 ? fixedFrames : tickSize));
+#else
         alignas (16) float lr[2 * (fixedFrames != 0 ? fixedFrames : tickSize)] {};
+#endif
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         if constexpr (fixedFrames == tickSize) renderLongOscillators<tickSize> (v, lr, n, mix.fpMode);
         else if (n >= 8) renderLongOscillators<0> (v, lr, n, mix.fpMode);
@@ -2371,7 +2396,7 @@ private:
         voice.ampNow = std::max (0.0f, vget_lane_f32 (gain, 0));
     }
 
-    __attribute__((noinline)) const float* groupedShortPan (VoiceRenderState& voice, uint32_t fpMode)
+    REVERIE_AUDIO_CODE (groupedShortPan) __attribute__((noinline)) const float* groupedShortPan (VoiceRenderState& voice, uint32_t fpMode)
     {
         if (voice.shortPan != ShortPan::ready && sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
             && voice.oscGain[0] > 0.0f && voice.oscGain[1] > 0.0f)
@@ -2408,9 +2433,10 @@ private:
             renderOscillator<0> (voice, o, lr, n, pan);
     }
 
-    __attribute__((noinline)) void renderIntoMix (VoiceRenderState& voice, float* output, float* air, uint32_t fpMode, int n)
+    REVERIE_AUDIO_CODE (renderIntoMix) __attribute__((noinline)) void renderIntoMix (VoiceRenderState& voice, float* output, float* air, uint32_t fpMode, int n)
     {
-        alignas (16) float lr[2 * tickSize] {};
+        alignas (16) float lr[2 * tickSize];
+        fast::clear (lr, 2 * tickSize);
         renderGroupedOscillators (voice, lr, n, fpMode);
         switch (voice.filterMode)
         {
@@ -2526,12 +2552,12 @@ private:
         b.airNow = std::max (0.0f, vget_lane_f32 (amount, 1));
     }
 
-    void renderPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, float* output, float* air, uint32_t fpMode, int n)
+    REVERIE_AUDIO_CODE (renderPairIntoMix) void renderPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, float* output, float* air, uint32_t fpMode, int n)
     {
         alignas (16) float lrA[4 * tickSize];
         // A chord or automation event can split a tick after any sample.
         float* const lrB = lrA + 2 * n;
-        std::fill_n (lrA, 4 * n, 0.0f);
+        fast::clear (lrA, 4 * n);
         // Render each oscillator for both voices while its wavetable data is still warm.
         if (sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
             && a.oscGain[0] > 0.0f && a.oscGain[1] > 0.0f && b.oscGain[0] > 0.0f && b.oscGain[1] > 0.0f)
@@ -2555,11 +2581,12 @@ private:
         mixPairAir (a, b, air, n);
     }
 
-    __attribute__((noinline)) bool renderStereoMix (float* left, float* right, float* air, uint32_t fpMode, int n)
+    REVERIE_AUDIO_CODE (renderStereoMix) __attribute__((noinline)) bool renderStereoMix (float* left, float* right, float* air, uint32_t fpMode, int n)
     {
         // Mix directly into stereo pairs and split the channels once,
         // after all active and fading voices have been added.
-        alignas (16) float output[2 * tickSize] {};
+        alignas (16) float output[2 * tickSize];
+        fast::clear (output, 2 * tickSize);
         bool breathing = false;
         VoiceRenderState* pending = nullptr;
         const auto add = [&] (VoiceRenderState& voice)
@@ -2698,7 +2725,7 @@ private:
 
     static constexpr float limiterKnee = 0.8f;
 
-    static float limit (float x)
+    REVERIE_AUDIO_CODE (limit) static float limit (float x)
     {
         constexpr float t = limiterKnee;
         const float a = std::fabs (x);
@@ -2710,7 +2737,7 @@ private:
 #if defined(REVERIE_SP16) && defined(__arm__)
     __attribute__((noinline, cold))
 #endif
-    void finishOutput (float* left, float* right, int i, int n)
+    REVERIE_AUDIO_CODE (finishOutput) void finishOutput (float* left, float* right, int i, int n)
     {
         for (; i < n; ++i)
         {

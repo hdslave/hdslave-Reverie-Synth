@@ -671,6 +671,64 @@ at the fixture’s reporting precision. The pad, layered and default-chord peak 
 and 52 instructions respectively. Physical SP-16 callback timing and audible crackling remain
 unmeasured.
 
+### Effect control, vector comparisons and code placement
+
+This pass changes no sound. Each vector path keeps the scalar code's operations in their order and runs only
+where the scalar unit rounds to nearest and flushes subnormals, as NEON does. Elsewhere the scalar loops remain.
+
+- **Voice steals.** A search for the quietest releasing voice, or the oldest held one, also returns the voices
+  tied with its choice. The chord's next steals take those in slot order without searching again.
+- **Scratch buffers.** The voice mixers zero their short stereo scratch with NEON stores in line. Each used a
+  libc call, about 100 calls in a dense callback.
+- **Ensemble.** The wet loop handles one channel a lane and loads each tap's two neighbouring samples at once. One
+  slot past each ring mirrors the ring's first sample for the pair across the wrap. The control tick forms the
+  six taps' twelve LFO sines in three vectors.
+- **Reverb.** With Size at rest the eight lines' modulation runs four lanes at a time. The lines' length and gain
+  updates, which run only while Size or Decay moves, are separate functions.
+- **Comparisons.** The unit toolchain's `arm_neon.h` writes float comparisons and negation with C operators,
+  and the compiler turned each into a scalar operation a lane. The pitch exponent, the pan gains and the new
+  sines now use the single NEON instructions.
+- **Lookups.** The Motion clock's floor no longer calls libm for a positive phase. The delay reads its beat
+  division from its table when the choice moves. The reverb's line tables moved to namespace scope: as class
+  members they were reached through the clap's offset table, one more cache line a tick.
+- **Code placement.** The functions the audio thread runs carry `REVERIE_AUDIO_CODE` and sit together in the
+  clap, in the order of the `REVERIE_PLACE_*` numbers in [fx.h](../src/fx.h): the link sorts their sections by
+  name. A callback with a chord strike runs 730 to 800 of the instruction cache's 1,024 lines, so a set that
+  receives more than its four lines reloads them every span. [tools/sp16-code-order.sh](../tools/sp16-code-order.sh) lists the code
+  that callback 128 of ten benchmark scenes runs and searches for the order with the fewest lines past four a
+  set. A marker function closes the group on a 64-byte boundary, so the code after it stays in place whatever
+  the order. Functions made from templates cannot be placed and follow the group.
+
+The table compares the .27 build, SHA-256
+`66519b3109ec39bfbd8f2e16adf0485559539128e9abbe788e5fde75c3718892`, with
+`b7a32d49bc546aedcb63348e2e61e0203ece86b8a911a78886c4292d39305e87` under Cortex-A9 QEMU at 44.1 kHz with
+64-frame callbacks and the short guest stack.
+
+| Chord hit | Distinct 32-byte data lines | L1 data misses | L1 instruction misses | Guest instructions |
+|---|---:|---:|---:|---:|
+| Five simultaneous replacements | 2,947 → 2,945 | 7,006 → 6,901 | 213 → 198 | 369,238 → 349,815 |
+| Second strike 12 samples later | 2,989 → 2,984 | 6,915 → 6,877 | 238 → 219 | 413,251 → 384,820 |
+| Replacement seven samples into the callback | 2,987 → 2,983 | 6,897 → 6,744 | 288 → 274 | 377,719 → 357,080 |
+
+With the longer stack the three hits recorded 6,893, 6,883 and 6,747 L1 data misses, down from 7,011, 6,919
+and 6,880, with the same instruction misses as above. All four measures fell for each hit in both layouts.
+
+All 17 benchmark scenes used fewer guest instructions on average and at their peak. A held default pad fell
+from 93,242 to 84,370 on average (9.5%), five layered pads from 270,962 to 258,514, and the sustained 4+4
+unison patch from 264,302 to 251,406. With an unchanged parameter every 1, 2, 3, 4, 7 or 15 samples the peaks
+fell by 2.1%, 3.2%, 2.9%, 7.5%, 5.9% and 5.7%. In the 192-chord passage all 3,467 callbacks used fewer
+instructions and the stereo render matched bit for bit. Its 64 follow-up strikes fell from 450,391 to 421,050
+instructions at the 95th percentile and from 454,626 to 423,533 at the maximum.
+
+All 81 reference audio fingerprints, including the 25 factory sounds, matched bit for bit, and the SP-16
+contract test and the glibc 2.13 check passed. `make test-sp16-reverb` now also renders the ensemble with and
+without flush-to-zero, which selects its vector or scalar paths, and requires identical output. Five
+deliberately broken copies of the vector code each failed that check. The reverb's reference hashes for both
+modes are unchanged. A DriftOS host comparison of the two builds matched the stereo audio, all 25 factory
+preset renders, 14 panel draws and the plug-in probe apart from the version. The AArch64 host suite and its
+reference hashes passed with the shared sources. These are Cortex-A9 QEMU instruction counts and a cache
+model. Physical SP-16 callback times, cache counters and audible crackling remain unverified.
+
 ### Reproduce the comparison
 
 Run these commands inside the unit toolchain image after generating the artwork as described in the [build instructions](../README.md#build-and-check-the-sp-16-clap). `tests/fingerprint-sp16.txt` uses the original bundled binary with SHA-256 `18bf21a66f12e5f8d268a213ff180598735171fd0b467ec486bb4a2f41d40893` for its original 74 scenes, sp16.24 for the five added chord-hit scenes, and the preceding chord-hit build for the width/unison fade scene. The latch/steal scene was checked against the bundled sp16.24 binary. The sp16.21 binary measured above has SHA-256 `94b90b2ee797bb89007ffa8755a27a87705ba7d69ff31a6f3a7b749bf0c76c8c`.
@@ -700,6 +758,17 @@ To reproduce the mean and maximum counts, supply a directory containing the matc
 ```sh
 QEMU_PLUGIN_INCLUDE=/path/to/qemu/include/qemu \
     tools/bench-sp16.sh /path/to/released/Reverie.clap build/Reverie-sp16.clap
+```
+
+After a change that grows or shrinks one of the placed functions, propose their order again and paste the
+printed `REVERIE_PLACE_*` table into [fx.h](../src/fx.h). The script builds the clap, a copy with its symbol
+table and the plug-in's object, runs ten scenes, and prints each scene's code lines past four a set as built
+and as proposed. Rebuild and confirm with the `--cache` comparison above: the search only counts lines, and
+orders with equal counts can differ by a few misses. [Search](../tools/sp16-code-order.py) ·
+[Executed-code listing](../tools/qemu-callback-lines.c)
+
+```sh
+QEMU_PLUGIN_INCLUDE=/path/to/qemu/include/qemu tools/sp16-code-order.sh
 ```
 
 For a unit comparison, replay the same project passage with the same host revision, track effects, voice settings, buffer geometry and open panel. Identify each plug-in file by digest. Count audible gaps and compare callback peaks and reported xruns where available. This separates the bench result for Reverie from the deadline of the full playback system.

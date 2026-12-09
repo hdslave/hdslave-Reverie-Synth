@@ -416,7 +416,7 @@ The page draws nothing while nothing changes; while notes sound it moves at 25 f
 
 The [SP-16 software map](docs/sp16-software-map.md) traces a pad strike through the host, voices, effects and panel, and gives the ARM audio comparison commands.
 
-The SP-16 source build, version **0.4.4-sp16.27**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. The 780 × 285 Reverie panel sits between the
+The SP-16 source build, version **0.4.4-sp16.28**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. The 780 × 285 Reverie panel sits between the
 host's track header and its six-encoder strip on the 800 × 480 display.
 
 In the track menu, choose **TRACK TYPE → PLUGIN → SELECT PLUGIN → hdslave
@@ -490,7 +490,7 @@ To create a stick ZIP after building, use a local [sp16plugins checkout](https:/
 The ZIP contains `Plugins/Reverie.clap` and `PluginDocs/hdslave Reverie-docs/`.
 
 ```sh
-tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.27-SP-16.zip
+tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.28-SP-16.zip
 ```
 
 ## Sounds
@@ -502,6 +502,8 @@ Deep Ocean, Starfield, Lo-Fi Dream, Gospel Glow, Breath of Angels, Velour Swell,
 Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
+
+The SP-16 .28 source build runs the ensemble's taps and the effects' control-tick sines in Cortex-A9 NEON, uses single NEON instructions where the compiler had emitted a scalar comparison a lane, clears short scratch buffers in line, takes the voices tied for a steal without searching again, and keeps the audio thread's functions together in an order that spreads one callback's code over the instruction cache. Against .27, the dense second-strike callback used 384,820 guest instructions, down from 413,251, and a held default pad averaged 84,370, down from 93,242. The second strike touched 2,984 distinct data lines, down from 2,989. Across two stack layouts its modeled L1 data misses fell by 36–38 and its instruction misses fell from 238 to 219. Average and peak guest instructions fell in all 17 benchmark scenes, and the peak across 64 follow-up strikes fell from 454,626 to 423,533. Physical SP-16 callback timing and audible crackling remain unmeasured. The tests use the emulated setup below. [What changed and how it was measured](docs/sp16-software-map.md#effect-control-vector-comparisons-and-code-placement)
 
 The SP-16 .27 source build aligns the reverb feedback rings to Cortex-A9 cache lines and loads and stores each tap directly in a NEON lane. Against .26, the dense second-strike callback used 413,251 guest instructions, down from 416,770. It touched 2,989 distinct data lines, down from 2,996. Across two stack layouts, modeled L1 data misses fell by 63–68 and instruction misses rose by four. Peak guest instructions fell in all six unchanged-parameter workloads, and the peak across 64 follow-up strikes fell from 458,222 to 454,626. The tests use the emulated setup below.
 

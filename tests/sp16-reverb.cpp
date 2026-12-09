@@ -1,4 +1,5 @@
-// Check ARMv7 reverb reflections, ring wraps and tail resets against reference audio.
+// Check ARMv7 reverb reflections, ring wraps and tail resets against reference audio, and the ensemble's vector paths
+// against its scalar loops.
 #include "fx.h"
 #include <cstdio>
 #include <cstdint>
@@ -81,10 +82,70 @@ static bool firstPingPongEcho()
     return true;
 }
 
+// The ensemble's vector paths (its control tick and its wet loop) follow flush-to-zero with nearest rounding; any
+// other mode keeps the scalar loops. This signal never comes near a subnormal, so both must agree to the bit.
+// Event-sized spans change each tick, the rings wrap many times, and the effect is cleared, bypassed and resumed.
+// One last span is longer than the rings: its taps read samples the same call wrote, across the wrap too.
+static uint64_t ensembleRun (float rate)
+{
+    reverie::Ensemble effect;
+    effect.prepare (rate);
+    uint64_t hash = 14695981039346656037ull;
+    uint32_t noise = 0x2545f491u;
+    const auto addToHash = [&hash] (const float* left, const float* right, int n)
+    {
+        for (int i = 0; i < n; ++i)
+            for (float sample : { left[i], right[i] })
+            {
+                uint32_t bits;
+                std::memcpy (&bits, &sample, sizeof (bits));
+                hash = (hash ^ bits) * 1099511628211ull;
+            }
+    };
+    const auto fillNoise = [&noise] (float* left, float* right, int n)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            noise ^= noise << 13, noise ^= noise >> 17, noise ^= noise << 5;
+            left[i] = 0.25f + (float) (noise & 0xffffu) * (1.0f / 131072.0f);
+            right[i] = (float) (noise >> 16) * (1.0f / 131072.0f) - 0.75f;
+        }
+    };
+    for (int tick = 0; tick < 1500; ++tick)
+    {
+        if (tick == 600) effect.reset();
+        const float mix = tick >= 900 && tick < 930 ? 0.0f : 0.6f;
+        effect.control (mix, 0.2f + 0.012f * (float) (tick % 50), 0.4f + 0.01f * (float) (tick % 7));
+        float left[reverie::tickSize], right[reverie::tickSize];
+        fillNoise (left, right, reverie::tickSize);
+        const int first = 1 + tick % reverie::tickSize;
+        effect.process (left, right, first);
+        if (first < reverie::tickSize) effect.process (left + first, right + first, reverie::tickSize - first);
+        addToHash (left, right, reverie::tickSize);
+    }
+    static float longLeft[6000], longRight[6000];
+    fillNoise (longLeft, longRight, 6000);
+    effect.control (0.6f, 0.5f, 0.45f);
+    effect.process (longLeft, longRight, 6000);
+    addToHash (longLeft, longRight, 6000);
+    return hash;
+}
+
 int main()
 {
     const uint32_t saved = fpscr();
     bool passed = true;
+    for (int rate : { 8000, 44100 })
+    {
+        uint64_t hash[2];
+        for (int flush = 0; flush <= 1; ++flush)
+        {
+            setFpscr ((saved & ~(7u << 22)) | ((uint32_t) flush << 24));
+            hash[flush] = ensembleRun ((float) rate);
+        }
+        passed &= hash[0] == hash[1];
+        std::printf ("ensemble at %d Hz: scalar %016llx, vector %016llx\n", rate, (unsigned long long) hash[0], (unsigned long long) hash[1]);
+    }
     for (int flush = 0; flush <= 1; ++flush)
     {
         const uint32_t mask = 7u << 22; // FZ and the two rounding bits

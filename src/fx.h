@@ -20,6 +20,53 @@
 #include <arm_neon.h>
 #endif
 
+
+#if defined(REVERIE_SP16) && defined(__arm__)
+// The audio thread's functions sit together in the SP-16 clap, in the order of these numbers: its link sorts these
+// sections by name. The order spreads the code one callback runs evenly over the instruction cache's 256 sets of
+// four lines (docs/sp16-software-map.md has the search and how to run it again after a function grows). A function
+// made from a template cannot be placed and stays after the group. `end` is reverie.cpp's marker and stays last.
+#define REVERIE_AUDIO_SECTION_NAME(place) ".text.sorted.reverie." #place
+#define REVERIE_AUDIO_SECTION(place) __attribute__((section (REVERIE_AUDIO_SECTION_NAME (place))))
+#define REVERIE_AUDIO_CODE(function) REVERIE_AUDIO_SECTION (REVERIE_PLACE_##function)
+#define REVERIE_PLACE_handle 10
+#define REVERIE_PLACE_renderPairIntoMix 11
+#define REVERIE_PLACE_requestPaint 12
+#define REVERIE_PLACE_noteOn 13
+#define REVERIE_PLACE_voiceModulation 14
+#define REVERIE_PLACE_routeMotion 15
+#define REVERIE_PLACE_fillVoicePan 16
+#define REVERIE_PLACE_pluginProcess 17
+#define REVERIE_PLACE_groupedShortPan 18
+#define REVERIE_PLACE_sinesOfPhases 19
+#define REVERIE_PLACE_control 20
+#define REVERIE_PLACE_delayProcess 21
+#define REVERIE_PLACE_renderStereoMix 22
+#define REVERIE_PLACE_limit 23
+#define REVERIE_PLACE_tick 24
+#define REVERIE_PLACE_renderIntoMix 25
+#define REVERIE_PLACE_derive 26
+#define REVERIE_PLACE_renderVoice 27
+#define REVERIE_PLACE_render 28
+#define REVERIE_PLACE_prepareShortPan 29
+#define REVERIE_PLACE_sharedMotionPoint 30
+#define REVERIE_PLACE_finishOutput 31
+#define REVERIE_PLACE_playAudition 32
+#define REVERIE_PLACE_tellHost 33
+#define REVERIE_PLACE_addStereoAir 34
+#define REVERIE_PLACE_reverbControl 35
+#define REVERIE_PLACE_end 99
+#else
+#define REVERIE_AUDIO_CODE(function)
+#endif
+// The scalar loops the SP-16 leaves for its vector paths stay out of line there, which keeps the audio thread's code
+// small. Elsewhere they are part of their callers, as before.
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+#define REVERIE_RARE_PATH __attribute__((noinline))
+#else
+#define REVERIE_RARE_PATH __attribute__((always_inline))
+#endif
+
 namespace reverie
 {
 constexpr int tickSize = 16;
@@ -31,6 +78,15 @@ inline float floorPhase (float x)
 {
 #if defined(REVERIE_SP16) && defined(__arm__)
     if (x > 0.0f && x < 0x1p31f) return (float) (int32_t) x;
+#endif
+    return std::floor (x);
+}
+
+// The clocks' phases too: positive, far below 2^31, so the conversion's truncation is the floor exactly.
+inline double floorPhase (double x)
+{
+#if defined(REVERIE_SP16) && defined(__arm__)
+    if (x > 0.0 && x < 0x1p31) return (double) (int32_t) x;
 #endif
     return std::floor (x);
 }
@@ -47,6 +103,58 @@ inline float sin (float x)
     return x * (sineCoefficients[0] + x2 * (sineCoefficients[1] + x2 * sineCoefficients[2]));
 }
 inline float cos (float x) { return sin (x + 1.5707963f); }
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+// The SP-16 toolchain's arm_neon.h writes the float comparisons and negation with C operators, and the compiler
+// turns those into one scalar operation a lane. These are the single NEON instructions, with the same results
+// wherever the scalar unit flushes subnormals as NEON does (and for values that are never subnormal anywhere).
+inline uint32x4_t greaterThan (float32x4_t a, float32x4_t b)
+{
+    uint32x4_t mask;
+    asm ("vcgt.f32 %q0, %q1, %q2" : "=w" (mask) : "w" (a), "w" (b));
+    return mask;
+}
+inline uint32x2_t greaterThan (float32x2_t a, float32x2_t b)
+{
+    uint32x2_t mask;
+    asm ("vcgt.f32 %P0, %P1, %P2" : "=w" (mask) : "w" (a), "w" (b));
+    return mask;
+}
+inline float32x4_t negated (float32x4_t a)
+{
+    float32x4_t result;
+    asm ("vneg.f32 %q0, %q1" : "=w" (result) : "w" (a));
+    return result;
+}
+// One value in every lane, from a single literal word: a constant vector would take four in the function's pool.
+inline float32x4_t lanes (float value)
+{
+    asm ("" : "+w" (value));
+    return vdupq_n_f32 (value);
+}
+// sin (x) of `vectors` groups of four phases, in place: each lane with the scalar's reduction and polynomial in its
+// order. For phases that are not negative, where the conversion's truncation is the scalar's floor. Out of line:
+// the control ticks share one copy. (Static: the compiler refuses a placed section for an inline function here.)
+REVERIE_AUDIO_CODE (sinesOfPhases) __attribute__((noinline, unused)) static void sinesOfPhases (float* phases, int vectors)
+{
+    constexpr float invTwoPi = 0.15915494f, twoPi = 6.2831853f, pi = 3.14159265f;
+    const float32x4_t quarter = lanes (pi * 0.5f), half = lanes (pi);
+    const float32x4_t first = lanes (sineCoefficients[0]), second = lanes (sineCoefficients[1]);
+    const float32x4_t minusQuarter = negated (quarter), minusHalf = negated (half);
+    asm ("" : "+r" (vectors)); // a count the compiler cannot see: one copy of the loop's body, not one a vector
+    do
+    {
+        float32x4_t x = vld1q_f32 (phases);
+        const float32x4_t turns = vmlaq_n_f32 (vdupq_n_f32 (0.5f), x, invTwoPi);
+        x = vmlsq_n_f32 (x, vcvtq_f32_s32 (vcvtq_s32_f32 (turns)), twoPi); // -pi..pi
+        x = vbslq_f32 (greaterThan (x, quarter), vsubq_f32 (half, x), x);
+        x = vbslq_f32 (greaterThan (minusQuarter, x), vsubq_f32 (minusHalf, x), x);
+        const float32x4_t x2 = vmulq_f32 (x, x);
+        const float32x4_t inner = vmlaq_n_f32 (second, x2, sineCoefficients[2]);
+        vst1q_f32 (phases, vmulq_f32 (x, vmlaq_f32 (first, x2, inner)));
+        phases += 4;
+    } while (--vectors > 0);
+}
+#endif
 #if defined(REVERIE_SP16) && defined(__arm__)
 inline uint32_t armScalarFpMode()
 {
@@ -92,7 +200,7 @@ inline float32x2_t exp2 (float32x2_t x)
 {
     x = vmin_f32 (vmax_f32 (x, vdup_n_f32 (-126.0f)), vdup_n_f32 (126.0f));
     const int32x2_t truncated = vcvt_s32_f32 (x);
-    const int32x2_t below = vreinterpret_s32_u32 (vclt_f32 (x, vcvt_f32_s32 (truncated)));
+    const int32x2_t below = vreinterpret_s32_u32 (greaterThan (vcvt_f32_s32 (truncated), x));
     const int32x2_t whole = vadd_s32 (truncated, below);
     const float32x2_t f = vsub_f32 (x, vcvt_f32_s32 (whole));
     const auto& c = exp2Coefficients;
@@ -104,6 +212,16 @@ inline float32x2_t exp2 (float32x2_t x)
     p = vmla_f32 (vdup_n_f32 (1.0f), f, p);
     const uint32x2_t exponent = vshl_n_u32 (vreinterpret_u32_s32 (whole), 23);
     return vreinterpret_f32_u32 (vadd_u32 (vreinterpret_u32_f32 (p), exponent));
+}
+#endif
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+// Zeroes a short scratch buffer in line. A libc call costs more than these few stores.
+inline void clear (float* samples, int count)
+{
+    float32x4_t zero = vdupq_n_f32 (0.0f);
+    asm ("" : "+w" (zero)); // opaque: the compiler would turn known zero stores back into the call
+    for (int vectors = count >> 2; vectors > 0; --vectors, samples += 4) vst1q_f32 (samples, zero);
+    for (int rest = count & 3; rest > 0; --rest, ++samples) vst1q_lane_f32 (samples, zero, 0);
 }
 #endif
 // 2^x for |x| up to about 0.5 (detune, drift: an error under 0.1 cent).
@@ -310,6 +428,15 @@ private:
 };
 
 // --- Ensemble ---------------------------------------------------------------------------------------------------
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+// Each tap's place on the slow LFO, as Ensemble::controlTaps() forms it (taps 0..2 left, 3..5 right). One cache line.
+constexpr float ensembleTapThird = 2.0943951f, ensembleTapSixth = 1.0471976f;
+alignas (32) constexpr float ensembleTapPhases[8] = {
+    ensembleTapThird * 0.0f + 0.0f, ensembleTapThird * 1.0f + 0.0f, ensembleTapThird * 2.0f + 0.0f,
+    ensembleTapThird * 0.0f + ensembleTapSixth, ensembleTapThird * 1.0f + ensembleTapSixth,
+    ensembleTapThird * 2.0f + ensembleTapSixth
+};
+#endif
 class Ensemble
 {
 public:
@@ -318,7 +445,12 @@ public:
         rate = sampleRate;
         clean = false;
         reset();
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        // One slot past each ring mirrors its first sample for runWetPaired().
+        for (auto& d : line) d.allocate ((size_t) (0.04f * rate) + 4, 1);
+#else
         for (auto& d : line) d.allocate ((size_t) (0.04f * rate) + 4);
+#endif
         filled = true; // zeros: nothing stale to read
     }
     // Silence: the lines cleared and the LFOs back at their start. Nothing to do if nothing ran since the last.
@@ -346,6 +478,38 @@ public:
         if (slow > 6.2831853f) slow -= 6.2831853f;
         if (fastPhase > 6.2831853f) fastPhase -= 6.2831853f;
         const float base = 0.0075f * rate, swing = (0.0006f + 0.0032f * depth) * rate, quick = 0.00018f * rate * (0.3f + depth);
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        if (primed && slow >= 0.0f && fastPhase >= 0.0f && fast::neonMatchesScalar())
+        {
+            // The six taps' two sines each, as controlTaps() forms them: the slow LFO of taps 0..3, the slow then the
+            // quick LFO of taps 4 and 5, the quick LFO of taps 0..3.
+            alignas (16) float sines[12];
+            const float32x4_t slowPhase = vdupq_n_f32 (slow), quickPhase = vdupq_n_f32 (fastPhase);
+            const float32x4_t first = vld1q_f32 (ensembleTapPhases);
+            const float32x2_t last = vld1_f32 (ensembleTapPhases + 4);
+            vst1q_f32 (sines, vaddq_f32 (slowPhase, first));
+            vst1q_f32 (sines + 4, vcombine_f32 (vadd_f32 (vget_low_f32 (slowPhase), last),
+                                                vadd_f32 (vget_low_f32 (quickPhase), vmul_n_f32 (last, 1.7f))));
+            vst1q_f32 (sines + 8, vaddq_f32 (quickPhase, vmulq_n_f32 (first, 1.7f)));
+            fast::sinesOfPhases (sines, 3);
+            const float32x4_t half = vdupq_n_f32 (0.5f);
+            float32x4_t d = vmlaq_n_f32 (vdupq_n_f32 (base), vmlaq_f32 (half, vld1q_f32 (sines), half), swing);
+            d = vmlaq_n_f32 (d, vld1q_f32 (sines + 8), quick);
+            const float32x4_t rest = vld1q_f32 (sines + 4);
+            const float32x2_t lastSwing = vmla_f32 (vget_low_f32 (half), vget_low_f32 (rest), vget_low_f32 (half));
+            float32x2_t lastTaps = vmla_n_f32 (vdup_n_f32 (base), lastSwing, swing);
+            lastTaps = vmla_n_f32 (lastTaps, vget_high_f32 (rest), quick);
+            vst1q_f32 (step, vmulq_n_f32 (vsubq_f32 (d, vld1q_f32 (now)), 1.0f / (float) tickSize));
+            vst1_f32 (step + 4, vmul_n_f32 (vsub_f32 (lastTaps, vld1_f32 (now + 4)), 1.0f / (float) tickSize));
+            return;
+        }
+#endif
+        controlTaps (base, swing, quick);
+        primed = true;
+    }
+
+    REVERIE_RARE_PATH void controlTaps (float base, float swing, float quick)
+    {
         for (int s = 0; s < 2; ++s)
             for (int v = 0; v < 3; ++v)
             {
@@ -355,7 +519,6 @@ public:
                 step[i] = primed ? (d - now[i]) / (float) tickSize : 0.0f;
                 if (! primed) now[i] = d;
             }
-        primed = true;
     }
 
     void process (float* l, float* r, int n)
@@ -393,30 +556,112 @@ private:
                 for (int v = 0; v < 6; ++v) now[v] += step[v];
             }
         }
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        else if (fast::neonMatchesScalar())
+        {
+            runWetPaired (l, r, n);
+            return;
+        }
+#endif
         else
         {
-            const float wetGain = wet * 0.3333f;
-            float taps[6];
-            std::memcpy (taps, now, sizeof (taps));
-            for (int i = 0; i < n; ++i, ++at)
-            {
-                left[at & mask] = l[i];
-                right[at & mask] = r[i];
-                const auto tap = [mask, at] (const float* buffer, float delay)
-                {
-                    const auto offset = (uint32_t) delay;
-                    return DelayLine::interpolate (buffer, mask, at - offset, delay - (float) offset);
-                };
-                const float a = tap (left, taps[0]) + tap (left, taps[1]) + tap (left, taps[2]);
-                const float b = tap (right, taps[3]) + tap (right, taps[4]) + tap (right, taps[5]);
-                for (int v = 0; v < 6; ++v) taps[v] += step[v];
-                l[i] = l[i] * dry + a * wetGain;
-                r[i] = r[i] * dry + b * wetGain;
-            }
-            std::memcpy (now, taps, sizeof (now));
+            runWet (l, r, n);
+            return;
         }
         line[0].at = line[1].at = at & mask;
     }
+
+    REVERIE_RARE_PATH void runWet (float* l, float* r, int n)
+    {
+        float* const left = line[0].data();
+        float* const right = line[1].data();
+        const uint32_t mask = line[0].mask;
+        uint32_t at = line[0].at;
+        const float wetGain = wet * 0.3333f;
+        float taps[6];
+        std::memcpy (taps, now, sizeof (taps));
+        for (int i = 0; i < n; ++i, ++at)
+        {
+            left[at & mask] = l[i];
+            right[at & mask] = r[i];
+            const auto tap = [mask, at] (const float* buffer, float delay)
+            {
+                const auto offset = (uint32_t) delay;
+                return DelayLine::interpolate (buffer, mask, at - offset, delay - (float) offset);
+            };
+            const float a = tap (left, taps[0]) + tap (left, taps[1]) + tap (left, taps[2]);
+            const float b = tap (right, taps[3]) + tap (right, taps[4]) + tap (right, taps[5]);
+            for (int v = 0; v < 6; ++v) taps[v] += step[v];
+            l[i] = l[i] * dry + a * wetGain;
+            r[i] = r[i] * dry + b * wetGain;
+        }
+        std::memcpy (now, taps, sizeof (now));
+        line[0].at = line[1].at = at & mask;
+    }
+
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // The wet loop with one channel a lane: tap v of each side together, each with the scalar loop's operations in
+    // its order. A tap loads its two neighbouring samples at once; the slot past the ring holds a copy of the
+    // ring's first sample for the pair that spans the wrap.
+    void runWetPaired (float* l, float* r, int n)
+    {
+        float* const left = line[0].data();
+        float* const right = line[1].data();
+        const uint32_t mask = line[0].mask;
+        uint32_t at = line[0].at;
+        // The scalar loop and the stale-slot clears do not keep the copies.
+        left[mask + 1u] = left[0], right[mask + 1u] = right[0];
+        const float wetGain = wet * 0.3333f;
+        float32x2_t taps[3], steps[3];
+        for (int v = 0; v < 3; ++v)
+        {
+            taps[v] = vset_lane_f32 (now[v + 3], vld1_dup_f32 (now + v), 1);
+            steps[v] = vset_lane_f32 (step[v + 3], vld1_dup_f32 (step + v), 1);
+        }
+        static_assert (sizeof (uintptr_t) == sizeof (uint32_t), "ring addresses fit a lane");
+        uint32x2_t bases = vdup_n_u32 ((uint32_t) reinterpret_cast<uintptr_t> (left));
+        bases = vset_lane_u32 ((uint32_t) reinterpret_cast<uintptr_t> (right), bases, 1);
+        const uint32x2_t ringMask = vdup_n_u32 (mask);
+        for (int i = 0; i < n; ++i, ++at)
+        {
+            const uint32_t slot = at & mask;
+            const float32x2_t in = vset_lane_f32 (r[i], vld1_dup_f32 (l + i), 1);
+            vst1_lane_f32 (left + slot, in, 0);
+            vst1_lane_f32 (right + slot, in, 1);
+            if (slot == 0)
+            {
+                vst1_lane_f32 (left + mask + 1u, in, 0);
+                vst1_lane_f32 (right + mask + 1u, in, 1);
+            }
+            const uint32x2_t newest = vdup_n_u32 (at - 1u);
+            float32x2_t sum = vdup_n_f32 (0.0f);
+            for (int v = 0; v < 3; ++v)
+            {
+                const uint32x2_t offset = vcvt_u32_f32 (taps[v]);
+                const float32x2_t fraction = vsub_f32 (taps[v], vcvt_f32_u32 (offset));
+                const uint32x2_t older = vand_u32 (vsub_u32 (newest, offset), ringMask);
+                const uint32x2_t addresses = vadd_u32 (bases, vshl_n_u32 (older, 2));
+                uint32_t leftAddress, rightAddress;
+                asm ("vmov %0, %1, %P2" : "=r" (leftAddress), "=r" (rightAddress) : "w" (addresses));
+                // each pair: the older sample, then the newer one
+                const float32x2x2_t pair = vtrn_f32 (vld1_f32 (reinterpret_cast<const float*> (leftAddress)),
+                                                     vld1_f32 (reinterpret_cast<const float*> (rightAddress)));
+                const float32x2_t value = vmla_f32 (pair.val[1], vsub_f32 (pair.val[0], pair.val[1]), fraction);
+                sum = v == 0 ? value : vadd_f32 (sum, value);
+                taps[v] = vadd_f32 (taps[v], steps[v]);
+            }
+            const float32x2_t out = vmla_n_f32 (vmul_n_f32 (in, dry), sum, wetGain);
+            vst1_lane_f32 (l + i, out, 0);
+            vst1_lane_f32 (r + i, out, 1);
+        }
+        for (int v = 0; v < 3; ++v)
+        {
+            vst1_lane_f32 (now + v, taps[v], 0);
+            vst1_lane_f32 (now + v + 3, taps[v], 1);
+        }
+        line[0].at = line[1].at = at & mask;
+    }
+#endif
 
     float rate = 48000.0f;
     DelayLine line[2];
@@ -467,7 +712,7 @@ public:
         step = (next - time) / (float) tickSize;
     }
     bool active() const { return wet > 0.0f; }
-    void process (float* l, float* r, int n)
+    REVERIE_AUDIO_CODE (delayProcess) void process (float* l, float* r, int n)
     {
         clean = false;
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
@@ -580,6 +825,15 @@ private:
 #endif
 };
 
+// The feedback lines' lengths (samples at 48 kHz) and modulation rates. At namespace scope: a class's own tables are
+// reached through the SP-16 clap's offset table, one more cache line a tick.
+struct ReverbLines
+{
+    float baseLength[8] = { 1693.0f, 1997.0f, 2333.0f, 2711.0f, 3109.0f, 3527.0f, 3967.0f, 4421.0f };
+    float modHz[8] = { 0.11f, 0.17f, 0.23f, 0.31f, 0.13f, 0.19f, 0.29f, 0.37f };
+};
+alignas (32) constexpr ReverbLines reverbLines;
+
 // --- Reverb -----------------------------------------------------------------------------------------------------
 class Reverb
 {
@@ -642,7 +896,7 @@ public:
         clearLines();
         for (int i = 0; i < lines; ++i) mod[i] = 0.0f;
         mixNow = 0.0f;
-        lastDecay = lastDamp = -1.0f;
+        lastDecay = lastDamp = settledSize = -1.0f;
         primed = false;
         clean = true;
         ++resets;
@@ -666,7 +920,7 @@ public:
     }
 
     // Once a tick. size 0..1, decay in seconds (to -60 dB), dampHz the lines' low-pass, predelay in ms.
-    void control (float mix, float size, float decay, float dampHz, float predelayMs, float shimmer)
+    REVERIE_AUDIO_CODE (reverbControl) void control (float mix, float size, float decay, float dampHz, float predelayMs, float shimmer)
     {
         clean = false;
         wetGain = std::sqrt (mix) * 0.62f;
@@ -676,6 +930,45 @@ public:
         const float tickSeconds = (float) tickSize / rate;
         predelay = std::clamp (predelayMs * 0.001f * rate, 0.0f, 0.25f * rate);
         if (dampHz != lastDamp) dampCoef = onePoleCoef (std::min (dampHz, 0.45f * rate), rate), lastDamp = dampHz;
+        bool lengths = false;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        // With Size at rest no length moves: the eight lines' modulation then runs four lanes at a time, each lane
+        // with the loop's operations in its order.
+        if (primed && size == settledSize && fast::neonMatchesScalar())
+        {
+            const float depth = (3.0f + 9.0f * size) * scale;
+            const float32x4_t turn = fast::lanes (6.2831853f);
+            alignas (16) float sines[lines];
+            for (int j = 0; j < lines; j += 4)
+            {
+                const float32x4_t turnRate = vmulq_n_f32 (vld1q_f32 (modHz + j), 6.2831853f);
+                float32x4_t at = vmlaq_n_f32 (vld1q_f32 (phase + j), turnRate, tickSeconds);
+                at = vbslq_f32 (fast::greaterThan (at, turn), vsubq_f32 (at, turn), at);
+                vst1q_f32 (phase + j, at);
+                vst1q_f32 (sines + j, at);
+            }
+            fast::sinesOfPhases (sines, lines / 4);
+            for (int j = 0; j < lines; j += 4)
+            {
+                const float32x4_t swing = vaddq_f32 (vdupq_n_f32 (1.0f), vld1q_f32 (sines + j));
+                const float32x4_t d = vmlaq_n_f32 (vld1q_f32 (length + j), swing, depth);
+                vst1q_f32 (modStep + j, vmulq_n_f32 (vsubq_f32 (d, vld1q_f32 (mod + j)), 1.0f / (float) tickSize));
+            }
+        }
+        else
+#endif
+            lengths = controlLines (size, s, scale, tickSeconds);
+        if (lengths || decay != lastDecay || ! primed) controlGains (decay);
+        shimmerGain = shimmer * 0.55f;
+        if (mix > 0.0f && mixNow <= 0.0f && primed) clearLines(); // turned on again: no stale tail
+        mixNow = mix;
+        primed = true;
+    }
+
+    // The lines' lengths and modulation, one at a time: while Size glides, on the first tick, and wherever the
+    // vector path does not run. True when a length moved.
+    REVERIE_RARE_PATH bool controlLines (float size, float s, float scale, float tickSeconds)
+    {
         bool lengths = false;
         for (int i = 0; i < lines; ++i)
         {
@@ -694,23 +987,23 @@ public:
             modStep[i] = primed ? (d - mod[i]) / (float) tickSize : 0.0f;
             if (! primed) mod[i] = d;
         }
-        if (lengths || decay != lastDecay || ! primed)
+        settledSize = lengths ? -1.0f : size;
+        return lengths;
+    }
+
+    // The lines' feedback gains for a decay time, after a length or Decay moved.
+    REVERIE_RARE_PATH void controlGains (float decay)
+    {
+        lastDecay = decay;
+        float sumG = 0.0f;
+        for (int i = 0; i < lines; ++i)
         {
-            lastDecay = decay;
-            float sumG = 0.0f;
-            for (int i = 0; i < lines; ++i)
-            {
-                gain[i] = std::pow (10.0f, -3.0f * (length[i] / rate) / std::max (decay, 0.05f));
-                sumG += gain[i] * gain[i];
-            }
-            // Longer decays gather more energy: the input is turned down part of the way to keep the level even.
-            const float energy = 1.0f / std::max (1e-3f, 1.0f - sumG / (float) lines);
-            inputGain = 0.45f * std::pow (energy, -0.3f);
+            gain[i] = std::pow (10.0f, -3.0f * (length[i] / rate) / std::max (decay, 0.05f));
+            sumG += gain[i] * gain[i];
         }
-        shimmerGain = shimmer * 0.55f;
-        if (mix > 0.0f && mixNow <= 0.0f && primed) clearLines(); // turned on again: no stale tail
-        mixNow = mix;
-        primed = true;
+        // Longer decays gather more energy: the input is turned down part of the way to keep the level even.
+        const float energy = 1.0f / std::max (1e-3f, 1.0f - sumG / (float) lines);
+        inputGain = 0.45f * std::pow (energy, -0.3f);
     }
 
     void process (float* l, float* r, int n)
@@ -1013,8 +1306,8 @@ private:
 
     static constexpr int diffusers = 3;
     static constexpr float minSize = 0.3f, maxSize = 1.6f;
-    static constexpr float baseLength[lines] = { 1693.0f, 1997.0f, 2333.0f, 2711.0f, 3109.0f, 3527.0f, 3967.0f, 4421.0f };
-    static constexpr float modHz[lines] = { 0.11f, 0.17f, 0.23f, 0.31f, 0.13f, 0.19f, 0.29f, 0.37f };
+    static constexpr auto& baseLength = reverbLines.baseLength;
+    static constexpr auto& modHz = reverbLines.modHz;
     static constexpr float diffMs[2][diffusers] = { { 4.77f, 3.59f, 12.73f }, { 4.31f, 3.11f, 11.23f } };
     float rate = 48000.0f;
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
@@ -1042,6 +1335,7 @@ private:
     float shimmerGain = 0.0f, shimFeed = 0.0f, shimLp = 0.0f, shimHp = 0.0f, shimLow = 0.0f, shimHigh = 0.0f;
     float shiftPhase = 0.0f, window = 3000.0f;
     float lastDecay = -1.0f, lastDamp = -1.0f;
+    float settledSize = -1.0f; // the Size at which controlLines() last found every length on its target
     bool primed = false, clean = false, filled = true, shiftFilled = true;
 };
 } // namespace reverie

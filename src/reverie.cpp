@@ -206,7 +206,7 @@ void pushScreenEvent (Plugin& p, Plugin::ScreenEvKind kind, uint32_t paramId, fl
 }
 #endif
 
-void requestPaint (Plugin& p, uint32_t flags = 0)
+REVERIE_AUDIO_CODE (requestPaint) void requestPaint (Plugin& p, uint32_t flags = 0)
 {
     if (p.hostScreen != nullptr && p.hostScreen->redraw != nullptr)
         p.hostScreen->redraw (p.host, flags);
@@ -257,7 +257,7 @@ bool pushValue (const clap_output_events* out, uint32_t time, clap_id id, double
 
 // The values the page set, told to the host (its copy, its automation and its knobs follow). Retried if the queue is
 // full.
-void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
+REVERIE_AUDIO_CODE (tellHost) void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
 {
     if (out == nullptr)
         return;
@@ -376,7 +376,7 @@ void midi (Plugin& p, const uint8_t* data)
     }
 }
 
-void handle (Plugin& p, const clap_event_header* e)
+REVERIE_AUDIO_CODE (handle) void handle (Plugin& p, const clap_event_header* e)
 {
     if (e->space_id != CLAP_CORE_EVENT_SPACE_ID)
         return;
@@ -771,7 +771,7 @@ struct FlushDenormals
 };
 
 #ifdef REVERIE_SP16
-void playAudition (Plugin& p, uint32_t frames)
+REVERIE_AUDIO_CODE (playAudition) void playAudition (Plugin& p, uint32_t frames)
 {
     uint32_t touch = p.audition.load (std::memory_order_acquire);
     if (touch & auditionStrike)
@@ -799,7 +799,14 @@ void playAudition (Plugin& p, uint32_t frames)
 }
 #endif
 
-clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process* process)
+#if defined(REVERIE_SP16) && defined(__arm__)
+// Closes the audio thread's group of functions (REVERIE_AUDIO_CODE in fx.h) on a 64-byte boundary. Whatever order
+// the group takes, the code after it then stays where it was, and tools/sp16-code-order.py can tell where every
+// line of every function will sit. entryInit() calls it once, which keeps it in the link.
+REVERIE_AUDIO_CODE (end) __attribute__((noinline, aligned (64))) void audioCodeEnd() { asm (""); }
+#endif
+
+REVERIE_AUDIO_CODE (pluginProcess) clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process* process)
 {
     auto& p = of (plugin);
     FlushDenormals flush;
@@ -1343,7 +1350,13 @@ const clap_preset_discovery_provider* presetFactoryCreate (const clap_preset_dis
 
 const clap_preset_discovery_factory presetFactory { presetFactoryCount, presetFactoryDescriptor, presetFactoryCreate };
 
-bool entryInit (const char*) { return true; }
+bool entryInit (const char*)
+{
+#if defined(REVERIE_SP16) && defined(__arm__)
+    audioCodeEnd();
+#endif
+    return true;
+}
 void entryDeinit() {}
 const void* entryFactory (const char* id)
 {

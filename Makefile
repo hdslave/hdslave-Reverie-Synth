@@ -96,6 +96,14 @@ $(OUT)/Reverie-sp16.clap: $(SP16_DEPS)
 $(OUT)/Reverie-sp16-preview.clap: $(SP16_DEPS)
 	$(CXX) $(CXXFLAGS) $(WARN) $(SP16_FLAGS) $(SP16_SOURCES) $(LDFLAGS) -o $@
 
+# For tools/sp16-code-order.sh. The same link with its symbol table has the code at the same addresses and tells
+# where each function landed. The plug-in's own object lists each placed function's size and alignment.
+$(OUT)/Reverie-sp16-symbols.clap: $(SP16_DEPS)
+	$(SP16_CXX) $(BASE) $(SP16_OPT) $(WARN) $(SP16_FLAGS) $(SP16_SOURCES) $(filter-out -s,$(LDFLAGS)) -o $@
+
+$(OUT)/reverie-sp16.o: $(SP16_DEPS)
+	$(SP16_CXX) $(BASE) $(SP16_OPT) $(WARN) $(SP16_FLAGS) -c src/reverie.cpp -o $@
+
 $(OUT)/sp16-test: tests/sp16.cpp tests/png.h tests/mood_notes.h $(HEADERS) Makefile
 	$(CXX) -std=c++17 -O2 $(WARN) -Ithird_party/clap/include -Ithird_party/sp16plugins -Isrc -I$(OUT) -DREVERIE_SP16 $< -ldl -o $@
 
