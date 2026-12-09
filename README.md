@@ -8,7 +8,7 @@
   <tr>
     <th width="25%">MPC Sample</th>
     <th width="48%">macOS and Windows · CLAP and VST3</th>
-    <th width="27%">SP-16 · hdslaveOS-SP16</th>
+    <th width="27%">SP-16 · DriftOS</th>
   </tr>
   <tr>
     <td align="center"><a href="docs/reverie-pages.webp"><img src="docs/reverie-chords.webp" alt="Reverie playing Velvet Night chords on the MPC Sample"></a></td>
