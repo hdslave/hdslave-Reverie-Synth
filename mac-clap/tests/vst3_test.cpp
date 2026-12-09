@@ -1424,6 +1424,44 @@ int main (int argc, char** argv)
         std::printf ("ok  a %zu-byte state crosses between CLAP and VST3 both ways, the same sound after\n", clapState.size());
     }
 
+    // 3b. A project the host opens: the adapter brings the host's copy of every value up to date inside setState, so
+    //     nothing follows the load, processing or not: no parameter restart (the CLAP build's rescan after a state
+    //     load is for CLAP hosts) and no dirty project.
+    if (section ("3b"))
+    {
+        auto project = initState;
+        ClapParam moved {};
+        {
+            ClapSynth clap;
+            for (const auto& p : clap.list)
+                if (!p.stepped() && p.max > p.min)
+                {
+                    moved = p;
+                    break;
+                }
+        }
+        CHECK (moved.max > moved.min);
+        setValue (project, moved.id, float (moved.min + 0.37 * (moved.max - moved.min)));
+        for (const bool active : { false, true })
+        {
+            VstSynth vst (active);
+            auto* units = query<IUnitInfo> (vst.component, IUnitInfo_iid);
+            programList (units); // the preset list is complete, and its own restart has gone out
+            units->release();
+            pumpMainThread (0.2);
+            const int restarts = vst.handler.restarts, dirty = vst.handler.dirty;
+            loadVst (vst, project);
+            CHECK (std::fabs (vst.controller->getParamNormalized (moved.id) - 0.37) < 1.0e-6);
+            for (int i = 0; i < 10; ++i)
+            {
+                if (active) processVst (vst, 512, {}, {}, nullptr);
+                pumpMainThread (0.03);
+            }
+            CHECK (vst.handler.restarts == restarts && vst.handler.dirty == dirty);
+        }
+        std::printf ("ok  a project the host opens: its values in the host's copy at once, then no restart and no dirty project\n");
+    }
+
     // 4. The factory presets as a host's program list; a pick loads; a project's state is kept over the selector the
     //    host sends with it, and a host that sends the selector only when the user picks gets that first pick.
     if (section ("4"))
