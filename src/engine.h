@@ -212,6 +212,7 @@ public:
         groups = 0;
         fxAwake = false;
         mayHaveLatchedVoices = false;
+        mayHaveFollowers = false;
         activeCount = 0;
         tickPeak = 0.0f;
         noise = 0x1234567u;
@@ -365,6 +366,7 @@ public:
         }
 
         const float strumTicks = strumMs (chordSet[ParamId::strum]) * 0.001f * tickRate;
+        const int notLetGo = strumTicks > 0.0f ? strumHeld : -1; // each new note's releaseIn
         const float human = chordSet[ParamId::humanize];
         const float norm = 1.0f / std::sqrt ((float) std::max (count, 1));
 #if defined(REVERIE_SP16) && defined(__arm__)
@@ -401,7 +403,7 @@ public:
 #endif
             int wait = strumTicks == 0.0f ? 0 : (int) std::lround (strumTicks * (float) i);
             if (human > 0.0f) wait += (int) (human * human * 0.02f * tickRate * rng.unit()); // up to 20 ms late
-            start (v, key, group, notes[i], vel, gain, i, count, isBass, wait, latching);
+            start (v, key, group, notes[i], vel, gain, i, count, isBass, wait, latching, notLetGo);
             v.jitter = jitter, v.level = level;
             v.pressed = true, v.channel = channel, v.noteId = noteId, v.strikeVelocity = velocity;
         }
@@ -689,9 +691,14 @@ private:
         float drift[2] {};
         double startBeat = 0.0;
 
+        // releaseIn: a note let go before it was heard plays this many ticks from its turn, then lets go. Below zero
+        // it has not been let go: -1, or strumHeld when it was struck with Strum on (let go before its turn, it joins
+        // the chord's release). The voice has no byte to spare for a flag of its own.
+
         // Let go (its pad up, the pedal up, Latch off). A note not heard yet plays as long as the pad was held, at
-        // least its first tick: one before its strum turn, or one let go on the sample it struck, before its first
-        // tick (hdslaveOS sends a note shorter than its 128-frame block so, its on and off both at frame 0).
+        // least its first tick: one Humanize delays, or one let go on the sample it struck, before its first tick
+        // (hdslaveOS sends a note shorter than its 128-frame block so, its on and off both at frame 0). A strummed
+        // note yet to sound goes through releaseVoice() instead.
         void releaseNow()
         {
             latched = false, sustained = false;
@@ -771,6 +778,8 @@ private:
     bool fxAwake = false;
     // Only a latched strike can leave voices for the latch-off scan.
     bool mayHaveLatchedVoices = false;
+    // Only a strummed note let go before its turn leaves voices for followChords().
+    bool mayHaveFollowers = false;
     uint64_t wokeAt = ~0ull; // the sample a note woke the engine on
     uint32_t silentTicks = 0;
     float tickPeak = 0.0f;
@@ -940,8 +949,77 @@ private:
             {
                 v.pressed = false;
                 v.noteId = -1;
-                if (v.gated) v.replaceNow();
+                if (v.gated || v.waitTicks > 0) v.replaceNow();
             }
+    }
+
+    static constexpr int strumHeld = -2; // a Voice's releaseIn: struck with Strum on, not let go yet
+
+    // A strummed note let go before its turn joins its chord's release. It takes the envelopes of the chord's loudest
+    // sounding note, now letting go, and they fall together while it waits, so it enters the tail with no attack of
+    // its own: a short Release ends the strum early, a long one lets it trail off. Let go before any of the chord has
+    // sounded (on the tick it struck), it follows the first note, which plays that tick and lets go at the next, so the
+    // chord sounds as one let go a tick later. If Humanize delays the first note too, that note plays as long as the
+    // pad was held and the rest never start.
+    void releaseVoice (Voice& v)
+    {
+        if (v.waitTicks == 0 || v.releaseIn != strumHeld) v.releaseNow();
+        else joinRelease (v);
+    }
+    // (Out of line on the unit, as followChords(): rare, and kept out of the event handler and the control tick.)
+#if defined(REVERIE_SP16) && defined(__arm__)
+    __attribute__((noinline))
+#endif
+    void joinRelease (Voice& v)
+    {
+        const Voice* source = nullptr;
+        const Voice* first = &v;
+        for (const auto& other : voices)
+        {
+            if (!other.active || other.group != v.group) continue;
+            if (other.waitTicks < first->waitTicks || (other.waitTicks == first->waitTicks && other.index < first->index))
+                first = &other;
+            if (other.waitTicks == 0 && other.amp.level > 0.0f && (!source || other.amp.level > source->amp.level))
+                source = &other;
+        }
+        if (source)
+        {
+            v.letGoNow();
+            v.amp = { Envelope::release, source->amp.level };
+            v.flt = { Envelope::release, source->flt.level };
+            mayHaveFollowers = true;
+        }
+        else if (first == &v) v.releaseNow();
+        else if (first->waitTicks > 0) v.replaceNow();
+        else
+        {
+            v.letGoNow();
+            v.amp = first->amp, v.flt = first->flt;
+            v.releaseIn = 2; // followChords() counts this one down: off with the first note, after its first tick
+            mayHaveFollowers = true;
+        }
+    }
+
+    // Notes let go while they wait for their strum turn: their envelopes fall with their chords' until the turn, where
+    // control() takes them over. One whose chord's tail ends first never sounds. A pass of its own before the voices'
+    // controls, run only while there are any, keeps the control tick's voice loop as it was.
+#if defined(REVERIE_SP16) && defined(__arm__)
+    __attribute__((noinline))
+#endif
+    void followChords()
+    {
+        bool waiting = false;
+        for (auto& v : voices)
+        {
+            if (!v.active || v.waitTicks == 0 || v.gated) continue;
+            if (v.releaseIn > 0 && --v.releaseIn == 0) v.amp.off(), v.flt.off();
+            if (v.waitTicks == 1) continue; // its turn: control() takes its envelopes over this tick
+            v.amp.step (sh.amp);
+            v.flt.step (sh.flt);
+            if (v.amp.stage == Envelope::idle) v.active = false;
+            else waiting = true;
+        }
+        mayHaveFollowers = waiting;
     }
 
     // Match the full CLAP note address. An ID-only release can find its sounding chord even
@@ -957,7 +1035,7 @@ private:
             else if (v.gated && !v.latched)
             {
                 if (channels[v.channel].sustain) v.sustained = true;
-                else v.releaseNow();
+                else releaseVoice (v);
             }
         }
         // An identified release cannot clear the same-frame marker for an unaddressed strike.
@@ -977,7 +1055,7 @@ private:
     {
         channels[channel].sustain = false;
         for (auto& v : voices)
-            if (v.active && v.channel == channel && v.sustained) v.releaseNow();
+            if (v.active && v.channel == channel && v.sustained) releaseVoice (v);
     }
 
     // A voice for a note of chord `group`: a free one, else the quietest letting go, else the oldest held, each
@@ -1133,13 +1211,14 @@ private:
         if (tickPos == 0) fadesFollowingTick |= bit;
     }
 
-    void start (Voice& v, int key, uint32_t group, int note, float vel, float gain, int index, int size, bool isBass, int wait, bool latching)
+    void start (Voice& v, int key, uint32_t group, int note, float vel, float gain, int index, int size, bool isBass, int wait, bool latching,
+                int notLetGo = -1)
     {
         v.active = true, v.gated = true, v.latched = latching, v.sustained = false, v.choking = false;
         v.key = key, v.group = group, v.index = index, v.size = size, v.isBass = isBass;
         v.birthGroup = group, v.birthSeed = rng.s;
         v.waitTicks = wait;
-        v.releaseIn = -1;
+        v.releaseIn = notLetGo; // -1, or strumHeld
         v.velocity = vel, v.gain = gain;
         v.pitch = v.target = (float) note;
         v.born = now;
@@ -1244,7 +1323,7 @@ private:
                 if (v.active && v.latched)
                 {
                     v.latched = false;
-                    if (!v.pressed) v.releaseNow();
+                    if (!v.pressed) releaseVoice (v);
                 }
         }
         newestVoice = nullptr;
@@ -1252,6 +1331,7 @@ private:
             if (v.active && (v.waitTicks == 0 || v.waitTicks == 1)
                 && (newestVoice == nullptr || v.born > newestVoice->born || (v.born == newestVoice->born && v.index < newestVoice->index)))
                 newestVoice = &v;
+        if (mayHaveFollowers) followChords();
         int active = 0;
         const uint32_t fpMode = scalarFpMode();
         for (auto& v : voices)
@@ -1263,7 +1343,7 @@ private:
                 ++v.ticks;
                 if (--v.waitTicks != 0) continue;
                 v.ticks = 0;
-                begin (v);
+                if (v.gated) begin (v); // one let go while it waited is already falling with its chord
                 control (v, true, fpMode);
                 continue;
             }

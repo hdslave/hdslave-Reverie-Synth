@@ -31,7 +31,8 @@ You may use these plug-ins to make, perform, record and sell music, including pa
 A chord sounds while its pad is held. A pad struck again while it still holds its chord (Melodee sends on, on, off
 when a step repeats) starts the chord fresh and lets the old one ring out. Two strikes of one pad on the same sample
 play once, at the louder velocity; one struck, let go and struck again all on one sample plays its second strike.
-A pad released on its strike sample plays for one control tick before release, including the first note of a strum.
+A pad released on its strike sample sounds as one released a control tick later: its first notes play that tick, the
+first note of a strum too, and the notes yet to strum follow their release (see STRUM below).
 A step the sequencer ties (or slides) goes on with no new attack, travelling at Chord Glide's pace — at once while
 the legato pedal is down.
 
@@ -56,7 +57,7 @@ the progressions.
 | VOICING | how the chords are spread (below) |
 | KEY | the key, C to B. The progressions are written in C (major or minor) and move to it; the chord names on the page are spelled in it (G# minor, not Ab minor). KEY itself reads that way too, on the page and in the host: Ab with a major progression, G# with a minor one. Factory bass lines are voice-led between G1 and C3 in every key |
 | OCT | the whole chord up or down, -2 to +2 octaves |
-| STRUM | the notes enter one after another, bass first, 0 to 150 ms apart. Let go of the pad before the strum is through and the late notes still play their turn, as long as the pad was held |
+| STRUM | the notes enter one after another, bass first, 0 to 150 ms apart. From 0.4.4-sp16.29, let go of the pad before the strum is through and the notes yet to strum join the chord's release at its level: a short amp envelope Release ends the strum there, a long one lets it trail off. LATCH and the sustain pedal hold it open |
 | HUMAN | a little velocity and timing jitter per note (up to about 20 ms late) |
 | BASS | the bass note's level; at 0 there is no bass note at all |
 | VEL | how much velocity sets the level (0: none, 100 %: all of it) |
@@ -416,7 +417,7 @@ The page draws nothing while nothing changes; while notes sound it moves at 25 f
 
 The [SP-16 software map](docs/sp16-software-map.md) traces a pad strike through the host, voices, effects and panel, and gives the ARM audio comparison commands.
 
-The SP-16 source build, version **0.4.4-sp16.28**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. The 780 × 285 Reverie panel sits between the
+The SP-16 source build, version **0.4.4-sp16.29**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. The 780 × 285 Reverie panel sits between the
 host's track header and its six-encoder strip on the 800 × 480 display.
 
 In the track menu, choose **TRACK TYPE → PLUGIN → SELECT PLUGIN → hdslave
@@ -490,7 +491,7 @@ To create a stick ZIP after building, use a local [sp16plugins checkout](https:/
 The ZIP contains `Plugins/Reverie.clap` and `PluginDocs/hdslave Reverie-docs/`.
 
 ```sh
-tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.28-SP-16.zip
+tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.29-SP-16.zip
 ```
 
 ## Sounds
@@ -502,6 +503,8 @@ Deep Ocean, Starfield, Lo-Fi Dream, Gospel Glow, Breath of Angels, Velour Swell,
 Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
+
+The SP-16 .29 source build adds the strum release described under STRUM. A note struck with Strum on is marked in a value the voice already keeps, and the notes let go before their turn fall with their chord in a pass of their own that runs only while there are any. That pass and the release's search stay out of line, outside the audio thread's placed code, whose order was searched again with `tools/sp16-code-order.sh`. Against .28 (`b7a32d49…`), 15 of the 17 benchmark scenes use 12 more guest instructions per 64-frame callback on average, and the default and cold chord hits 4 and 6 more: the control tick's test for such notes. Peaks rise by 12 to 66 instructions. The dense second strike uses 384,886 instructions, up from 384,820. It touches 2,979 distinct data lines, down from 2,984, with 6,876 and 6,878 modeled L1 data misses on the two stack layouts, down from 6,877 and 6,883, and 225 instruction misses, up from 219. Across the burst, dense-hit and offset-hit callbacks, data misses fall by 1 to 29 on both layouts and instruction misses rise by 1 to 6. Over 64 follow-up strikes the peak callback rises from 423,533 to 423,594 instructions. A physical SP-16 has not been timed, and the change has not been listened to on one.
 
 The SP-16 .28 source build runs the ensemble's taps and the effects' control-tick sines in Cortex-A9 NEON, uses single NEON instructions where the compiler had emitted a scalar comparison a lane, clears short scratch buffers in line, takes the voices tied for a steal without searching again, and keeps the audio thread's functions together in an order that spreads one callback's code over the instruction cache. Against .27, the dense second-strike callback used 384,820 guest instructions, down from 413,251, and a held default pad averaged 84,370, down from 93,242. The second strike touched 2,984 distinct data lines, down from 2,989. Across two stack layouts its modeled L1 data misses fell by 36–38 and its instruction misses fell from 238 to 219. Average and peak guest instructions fell in all 17 benchmark scenes, and the peak across 64 follow-up strikes fell from 454,626 to 423,533. Physical SP-16 callback timing and audible crackling remain unmeasured. The tests use the emulated setup below. [What changed and how it was measured](docs/sp16-software-map.md#effect-control-vector-comparisons-and-code-placement)
 

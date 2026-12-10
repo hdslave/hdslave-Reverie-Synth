@@ -75,7 +75,7 @@ unit-unison-3 1009005ddd178554
 unit-unison-7 1009005ddd178554
 unit-unison-64 1009005ddd178554
 unit-fade-pan 8a6bd2c5adcc299e
-unit-latch-steal 8585d8a2aba53f91
+unit-latch-steal b5401c81253db004
 blocks-128 b0671a11da9a5da1
 original-velvet-night 8135488907db99e1
 original-moonstone-lift fddc9e6d61d71018
