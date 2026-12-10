@@ -26,7 +26,7 @@
 | Platform | Release package | Setup and source |
 | --- | --- | --- |
 | MPC Sample | [0.6.9](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.9/Reverie-0.6.9-MPC-Sample.zip) | [MPC install](#install) · `main` |
-| SP-16 | [0.4.4-sp16.25](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.25/Reverie-0.4.4-sp16.25-SP-16.zip) | [SP-16 install and build](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-v0.4.4-sp16.25#sp-16) · `sp16-screen` |
+| SP-16 | [0.4.4-sp16.29](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.29/Reverie-0.4.4-sp16.29-SP-16.zip) | [SP-16 install and build](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-v0.4.4-sp16.29#sp-16) · `sp16-screen` |
 | macOS Universal | [0.3.16 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.16/Reverie-0.3.16-macOS-universal.zip) | [Desktop guide](mac-clap/README.md) · `main` |
 | Windows x64 | [0.3.16 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.16/Reverie-0.3.16-Windows-x64.zip) | [Desktop guide](mac-clap/README.md) · `main` |
 
