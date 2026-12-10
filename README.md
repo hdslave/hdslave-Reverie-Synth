@@ -34,7 +34,7 @@ Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melo
 
 Inspired by Korg's M3 workstation (its X/Y MOTION pad, dual-oscillator programs, and chord-trigger pads), Reverie is an original design, not a model of the M3. Korg and M3 are trademarks of their owner; this plug-in is not made or endorsed by Korg. The Factory bank uses the chords of the M3's factory pad chord sets and of the chord sets of Pioneer DJ's TORAIZ SQUID sequencer (below); their names are Reverie's own. Pioneer DJ, TORAIZ and SQUID are trademarks of their owner, who does not make or endorse this plug-in either.
 
-Hosts list it as **hdslave Reverie** (id `com.hdslave.reverie`, version 0.6.11 in this source build). Physical MPC Sample testing of this build remains open.
+Hosts list it as **hdslave Reverie** (id `com.hdslave.reverie`, version 0.6.12 in this source build). Physical MPC Sample testing of this build remains open.
 
 ## Donate
 
@@ -71,9 +71,10 @@ A chord sounds while its pad is held. A pad struck again while it still holds it
 when a step repeats) starts the chord fresh and lets the old one ring out. Two strikes of one pad on the same sample
 play once, at the louder velocity; one struck, let go and struck again all on one sample plays its second strike.
 A pad let go on the sample it struck (Melodee sends a note shorter than its 128-frame block that way, its on and off
-together) plays its chord's first control tick, 16 samples, and then lets go, as a strummed note let go before its
-turn does; every note plays, the bass too. A choke, All Sound Off or All Notes Off on that sample still means it never
-sounds. (Before 0.6.4 it released from silence: the chord was silent, and with Strum the bass was dropped.)
+together) sounds as one let go a control tick, 16 samples, later: its first notes play that tick and then let go, the
+bass too, and with Strum the notes yet to strum follow them (see STRUM below). A choke, All Sound Off or All Notes Off
+on that sample still means it never sounds. (Before 0.6.4 it released from silence: the chord was silent, and with
+Strum the bass was dropped.)
 A step the sequencer ties (or slides) goes on with no new attack, travelling at Chord Glide's pace — at once while
 the legato pedal is down.
 
@@ -94,7 +95,7 @@ On the Chords panel, set **Bank** to **Original** and **Mood** to **Off** to bro
 | VOICING | how the chords are spread (below) |
 | KEY | the key, C to B. The progressions are written in C (major or minor) and move to it; the chord names on the page are spelled in it (G# minor, not Ab minor). KEY itself reads that way too, on the page and in the host: Ab with a major progression, G# with a minor one. In the Factory bank the bass is voice-led between G1 and C3 |
 | OCT | the whole chord up or down, -2 to +2 octaves |
-| STRUM | the notes enter one after another, bass first, 0 to 150 ms apart. Let go of the pad before the strum is through and the late notes still play their turn, as long as the pad was held |
+| STRUM | the notes enter one after another, bass first, 0 to 150 ms apart. From 0.6.12, let go of the pad before the strum is through and the notes yet to strum join the chord's release at its level: a short RELEASE on the AMP page ends the strum there, a long one lets it trail off. LATCH and the sustain pedal hold it open |
 | HUMAN | a little velocity and timing jitter per note (up to about 20 ms late) |
 | BASS | the bass note's level; at 0 there is no bass note at all |
 | VEL | how much velocity sets the level (0: none, 100 %: all of it) |
@@ -520,6 +521,8 @@ Undertow Wah layers a low Choir oscillator with Hollow Pulse. A 315 ms filter en
 - **Cloud Loom** swells from pitched breath into airy octave harmonics, with a high-pass filter and a long shimmer tail.
 
 ## Cost
+
+MPC 0.6.12 adds the strum release described under STRUM. In `tools/bench.sh`'s four-second Callgrind runs against 0.6.11, the worst, pad and typical modes each take 4 more instructions per 128-frame block (worst: 685,299 to 685,303), storm takes 48 more (711,822 to 711,870), and silent stays at 2,409. The release's two new functions run only while a strummed note let go early is waiting, and they stay out of line so the event handler and the control tick keep their code.
 
 MPC 0.6.11 interpolates four unison streams together across a full control tick and keeps their original summing order. Each live voice now uses 408 bytes on AArch64, down from 448 in 0.6.10. Each stolen voice keeps 240 bytes until its fade ends, down from 256. The 24 live and 24 fading slots together save 1,344 bytes. Two bit masks track when fades expire, including strikes that arrive exactly on a tick boundary.
 

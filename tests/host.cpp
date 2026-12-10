@@ -942,18 +942,39 @@ void testNotes()
         b.run (48 * 200);
         CHECK (b.voices() == b.e.voicings().slot[0].count);
     }
-    {   // A pad let go before its strum is through: the late notes still play their turn, as long as the pad was
-        // held, and every note ends
-        Bench b;
-        b.e.set (ParamId::strum, strumKnob (60.0f)), b.e.set (ParamId::humanize, 0.0f), b.e.set (ParamId::ampRelease, envKnob (100.0f));
-        b.e.noteOn (36, 0.8f);
-        b.run (48 * 30);
-        b.e.noteOff (36);
-        CHECK (b.voices() == 1);
-        b.run (48 * 200);
-        CHECK (b.voices() >= 2); // the later notes came in
-        b.run (48000 * 3);
-        CHECK (b.voices() == 0);
+    {   // A pad let go before its strum is through: the notes yet to strum join the chord's release at its level. A
+        // short Release ends the strum there, a long one lets it trail off, and every note ends with the first
+        struct Heard { int notes = 0; bool together = true; }; // the notes that sounded; none ended before the rest
+        const auto letGo = [] (float releaseMs, float strumMsEach, float humanize, int heldMs) {
+            Bench b;
+            b.e.set (ParamId::strum, strumKnob (strumMsEach)), b.e.set (ParamId::humanize, humanize);
+            b.e.set (ParamId::ampAttack, 0.0f), b.e.set (ParamId::ampRelease, envKnob (releaseMs));
+            b.e.noteOn (36, 0.8f);
+            b.run (48 * heldMs);
+            b.e.noteOff (36);
+            Heard h;
+            uint32_t sounded = b.tel.sounding.load();
+            for (int ms = 0; ms < 4000; ++ms)
+            {
+                const int before = b.voices();
+                b.run (48);
+                sounded |= b.tel.sounding.load();
+                h.together &= b.voices() >= before || b.voices() == 0;
+            }
+            CHECK (b.voices() == 0);
+            h.notes = __builtin_popcount (sounded);
+            return h;
+        };
+        const int count = (int) Bench().e.voicings().slot[0].count;
+        CHECK (count >= 3);
+        CHECK (letGo (20.0f, 60.0f, 0.0f, 30).notes == 1);     // gone before the second note's turn
+        const Heard trail = letGo (400.0f, 60.0f, 0.0f, 30);   // the next notes enter the fading chord
+        CHECK (trail.notes >= 3 && trail.together);
+        CHECK (letGo (20.0f, 60.0f, 0.0f, 0).notes == 1);      // a tap on the sample it struck: its first tick, then
+        const Heard tap = letGo (400.0f, 60.0f, 0.0f, 0);      // the rest follow that note's release (as a tick later)
+        CHECK (tap.notes >= 3 && tap.together);
+        CHECK (letGo (20.0f, 0.0f, 1.0f, 0).notes == count);   // Humanize alone: every note plays its tick, as before
+        CHECK (letGo (400.0f, 60.0f, 0.0f, 60 * count).notes == count); // held through the strum: all of it
         // and a choke or All Notes Off before their turn: they never start
         Bench c;
         c.e.set (ParamId::strum, strumKnob (60.0f));

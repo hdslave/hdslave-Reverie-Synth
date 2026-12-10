@@ -2,7 +2,7 @@
 
 Play voiced chords on sixteen pads and use X/Y Motion to animate a two-oscillator wavetable patch.
 
-These controls apply to **0.6.11**. The illustrations show 0.6.8. Use Minus and Plus for pages. Turn the wheel to select a control. K1–K3 follow the selection. Push and turn for wheel editing.
+These controls apply to **0.6.12**. The illustrations show 0.6.8. Use Minus and Plus for pages. Turn the wheel to select a control. K1–K3 follow the selection. Push and turn for wheel editing.
 
 [![Reverie on MPC Sample with labeled controls](overview.webp)](overview.webp)
 
