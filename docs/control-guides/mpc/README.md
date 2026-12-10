@@ -44,7 +44,7 @@ These controls apply to **0.6.12**. The illustrations show 0.6.8. Use Minus and 
 | K2 · Voicing | Choose how chord tones are spread across registers. |
 | K3 · Key | Transpose the progression to a new key. |
 | K1 · Octave | Transpose by whole octaves. |
-| K2 · Strum | Stagger the chord’s notes in time, starting with the bass. |
+| K2 · Strum | Stagger the chord’s notes in time, starting with the bass. Let go early and the notes still waiting fade with the chord. |
 | K3 · Humanize | Vary the timing and velocity of individual notes. |
 | K1 · Bass | Set the level of the chord’s bass note. |
 | K2 · Velocity | Set how much pad velocity affects note level. |

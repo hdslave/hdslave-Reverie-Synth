@@ -44,7 +44,7 @@ These controls apply to **0.3.15**. The illustrations show 0.3.14. macOS and Win
 | Voicing | Choose how chord tones are spread across registers. |
 | Key | Transpose the progression to a new key. |
 | Octave | Transpose by whole octaves. |
-| Strum | Stagger the chord’s notes in time, starting with the bass. |
+| Strum | Stagger the chord’s notes in time, starting with the bass. Let go early and the notes still waiting fade with the chord. |
 | Humanize | Vary the timing and velocity of individual notes. |
 | Bass | Set the level of the chord’s bass note. |
 | Velocity | Set how much pad velocity affects note level. |
