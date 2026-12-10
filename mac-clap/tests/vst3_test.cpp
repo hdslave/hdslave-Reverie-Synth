@@ -1321,6 +1321,68 @@ int main (int argc, char** argv)
             std::printf ("ok  %4d-sample blocks: VST3 = CLAP, %d samples\n", block, total);
         }
 
+    if (section ("strum"))
+    {
+        constexpr int end = second / 2;
+        constexpr int padUp = second / 100 + 3;
+        constexpr int nextNote = second * 80 / 1000 - 16; // the second voice starts one control tick early
+        ClapSynth params;
+        auto point = [&] (const char* name, const char* display) {
+            const auto& p = params.named (name);
+            double value = 0;
+            CHECK (params.params->text_to_value (params.plugin, p.id, display, &value));
+            Action a { Action::param, 0 };
+            a.id = p.id;
+            a.normalized = (value - p.min) / (p.max - p.min);
+            return a;
+        };
+        auto play = [&] (const char* release, Action stop, const char* latch = "0", const char* humanize = "0") {
+            Action on { Action::noteOn, 0 };
+            on.key = 36;
+            on.velocity = 0.8f;
+            if (stop.kind == Action::noteOff) stop.key = on.key;
+            const std::vector<Action> notes {
+                point ("Strum", "80 ms"), point ("Humanize", humanize), point ("Attack", "0 ms"),
+                point ("Release", release), point ("Latch", latch),
+                point ("Ensemble", "0"), point ("Delay", "0"), point ("Reverb", "0"),
+                on, stop
+            };
+            Render clapAudio = blank (end), vstAudio = blank (end);
+            ClapSynth clap;
+            VstSynth vst;
+            renderClap (clap, notes, 0, end, 75, clapAudio);
+            renderVst (vst, params, notes, 0, end, 128, vstAudio);
+            CHECK (firstDifference (clapAudio, vstAudio) < 0);
+            return clapAudio;
+        };
+        const Action off { Action::noteOff, padUp };
+        const auto shortTail = play ("20 ms", off);
+        CHECK (peak (shortTail, padUp, padUp + 256) > 0.001);
+        CHECK (peak (shortTail, nextNote) == 0.0);
+        for (const char* humanize : { "0", "100" })
+        {
+            const auto sameFrameTap = play ("20 ms", { Action::noteOff, 0 }, "0", humanize);
+            CHECK (peak (sameFrameTap, 0, nextNote) > 0.001 && peak (sameFrameTap, nextNote) == 0.0);
+        }
+
+        // Let go on the frame it struck, the chord sounds as one let go a tick later: the waiting notes follow the first.
+        const auto tap = play ("180 ms", { Action::noteOff, 0 });
+        CHECK (firstDifference (tap, play ("180 ms", { Action::noteOff, 16 })) < 0);
+        CHECK (peak (tap, nextNote) > 0.001);
+
+        const auto longTail = play ("180 ms", off);
+        Action cancelPending { Action::cc, padUp };
+        cancelPending.controller = 123;
+        const auto firstVoiceOnly = play ("180 ms", cancelPending);
+        // The two tails are identical until the next note joins. They fall silent on the same release.
+        CHECK (firstDifference (longTail, firstVoiceOnly) == nextNote + 1);
+        CHECK (peak (longTail, second * 260 / 1000) == 0.0);
+        const auto held = play ("180 ms", { Action::noteOff, end });
+        CHECK (peak (held, nextNote) > peak (longTail, nextNote) * 8.0);
+        CHECK (firstDifference (held, play ("180 ms", off, "1")) < 0);
+        std::puts ("ok  strum follows the gate and shares the chord release in CLAP and VST3");
+    }
+
     // The bar alone, no song position.
     if (section ("2b"))
     {

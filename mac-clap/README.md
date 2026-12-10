@@ -26,6 +26,8 @@ On the Chord pads panel, choose a **Mood** to play any of the 18 SQUID chord set
 
 ![Selecting Dawn dims Progression, Voicing and Key while the chord pads keep playing](assets/mood-controls.webp)
 
+**Strum** spreads the chord's notes out from low to high. From 0.3.17, letting go of a pad or MIDI note before the strum is through ends it with the chord: the notes still waiting join the chord's release at its current level, so a short **Amp Env → Release** cuts the strum short and a longer one lets it trail off. A chord let go the moment it is struck sounds as one let go a control tick (16 samples) later. **Latch** and the sustain pedal hold the gate open.
+
 Desktop can import raw MPC Sample and SP-16 states saved with the Original progression bank, including the earlier Original-only state format. Hardware loads native `RVRE` state. A desktop project state wraps the synth state and MIDI Learn map in a desktop-specific envelope. To transfer a patch that uses a Factory progression, select an Original progression on the hardware and save a separate copy first. Desktop reports an unsupported Factory state without changing the current patch.
 
 ## Download and install
