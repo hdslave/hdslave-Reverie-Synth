@@ -26,9 +26,11 @@
 | Platform | Release package | Setup and source |
 | --- | --- | --- |
 | MPC Sample | [0.6.9](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.9/Reverie-0.6.9-MPC-Sample.zip) | [MPC install](#install) · `main` |
-| SP-16 | [0.4.4-sp16.29](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.29/Reverie-0.4.4-sp16.29-SP-16.zip) | [SP-16 install and build](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-v0.4.4-sp16.29#sp-16) · `sp16-screen` |
+| SP-16 | [0.4.4-sp16.29](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.29/Reverie-0.4.4-sp16.29-SP-16.zip) | [Install the release](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-v0.4.4-sp16.29#sp-16) · [Build from `sp16-screen`](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-screen#sp-16) |
 | macOS Universal | [0.3.16 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.16/Reverie-0.3.16-macOS-universal.zip) | [Desktop guide](mac-clap/README.md) · `main` |
 | Windows x64 | [0.3.16 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.16/Reverie-0.3.16-Windows-x64.zip) | [Desktop guide](mac-clap/README.md) · `main` |
+
+The [SP-16 source for repeated chords](https://github.com/hdslave/hdslave-Reverie-Synth/tree/a5485f8ed57aa43ed509ebc28cf9980be5a22747#cost) includes optimizations newer than the 0.4.4-sp16.29 download. In an emulated replay at eight pad strikes per second, the busiest audio block used 17.6% fewer ARM instructions and produced identical stereo samples. Playback on the SP-16 still needs verification.
 
 Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melodee-sample) / [hdslaveOS](https://github.com/hdslave/hdslaveOS) (64-bit ARM Linux, Cortex-A55). New MPC tracks open on Velvet Night, the first of Reverie’s 46 original progressions. Each has six voicings and plays in any key. The 208 factory progressions remain available for saved projects. A Mood can override either bank with sixteen individually voiced chords. Built for huge, lush, evolving pads: dual morphing wavetable oscillators with unison, drift, and air, a per-note X/Y **Motion** path, an envelope-controlled stereo phaser, ensemble chorus, tempo-synced delay, and a big modulated shimmer reverb across six Frutiger Aero screen pages.
 
