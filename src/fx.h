@@ -93,15 +93,28 @@ inline double floorPhase (double x)
 
 constexpr float sineCoefficients[] = { 0.99997f, -0.16649f, 0.0080665f };
 // sin (x) for any x (5th-order odd polynomial on the reduced range; error under 2e-4).
+#if defined(REVERIE_SP16) && defined(__arm__)
+template <bool unitPhase = false>
+#endif
 inline float sin (float x)
 {
     constexpr float invTwoPi = 0.15915494f, twoPi = 6.2831853f, pi = 3.14159265f;
+#if defined(REVERIE_SP16) && defined(__arm__)
+    const float turns = x * invTwoPi + 0.5f;
+    // With a wrapped LFO, turns is between 0.5 and 1.5, so truncation gives the floor.
+    if constexpr (unitPhase) x -= twoPi * (float) (int32_t) turns;
+    else x -= twoPi * floorPhase (turns);
+#else
     x -= twoPi * floorPhase (x * invTwoPi + 0.5f); // -pi..pi
+#endif
     if (x > pi * 0.5f) x = pi - x;
     else if (x < -pi * 0.5f) x = -pi - x;
     const float x2 = x * x;
     return x * (sineCoefficients[0] + x2 * (sineCoefficients[1] + x2 * sineCoefficients[2]));
 }
+#if defined(REVERIE_SP16) && defined(__arm__)
+inline float sinOfUnitPhase (float phase) { return sin<true> (6.2831853f * phase); }
+#endif
 inline float cos (float x) { return sin (x + 1.5707963f); }
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
 // The SP-16 toolchain's arm_neon.h writes the float comparisons and negation with C operators, and the compiler

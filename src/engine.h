@@ -1674,7 +1674,12 @@ private:
         v.lfoPhase += sh.lfoInc;
         if (v.lfoPhase >= 1.0f)
         {
+#if defined(REVERIE_SP16) && defined(__arm__)
+            // 20 Hz maximum at a control rate of at least 8000 / 16 Hz. At most one wrap per tick.
+            v.lfoPhase -= 1.0f;
+#else
             v.lfoPhase -= fast::floorPhase (v.lfoPhase);
+#endif
             v.lfoRandomTarget = rng.bipolar();
         }
         float lfo;
@@ -1685,7 +1690,11 @@ private:
                 v.lfoRandom += (v.lfoRandomTarget - v.lfoRandom) * std::min (1.0f, sh.lfoInc * 4.0f);
                 lfo = v.lfoRandom;
                 break;
+#if defined(REVERIE_SP16) && defined(__arm__)
+            default: lfo = fast::sinOfUnitPhase (v.lfoPhase); break;
+#else
             default: lfo = fast::sin (6.2831853f * v.lfoPhase); break;
+#endif
         }
 #if defined(REVERIE_SP16) && defined(__arm__)
         const float lfoTicks = (float) v.ticks;
@@ -2258,6 +2267,15 @@ private:
                 for (int j = 4; j < tickSize; j += 4) vst1q_f32 (morph + j, rest);
                 m = next;
             }
+            else if (longSpan && fixedFrames == tickSize)
+            {
+                // Keep the ordered ramp in its destination. GCC otherwise copies all 16 floats via the stack.
+                for (int j = 0; j < tickSize; ++j)
+                {
+                    static_cast<volatile float*> (morph)[j] = m;
+                    m += step;
+                }
+            }
             else
 #endif
                 for (int j = 0; j < n; ++j) morph[j] = m, m += step;
@@ -2300,6 +2318,7 @@ private:
             uint32x4_t phases = vmlaq_u32 (vdupq_n_u32 (ph), lanes, vdupq_n_u32 (inc));
             const uint32x4_t stride = vshlq_n_u32 (vdupq_n_u32 (inc), 2);
             const int vectorFrames = n & ~3;
+            float* stereo = lr;
             // Each iteration already renders four samples. Keep one copy of the tap kernel in L1.
 #pragma GCC unroll 1
             for (int j = 0; j < vectorFrames; j += 4)
@@ -2308,15 +2327,16 @@ private:
                 phases = vaddq_u32 (phases, stride);
                 const float32x4_t sample = vmlaq_f32 (wave.value, vld1q_f32 (morph + j), wave.difference);
                 // Accumulate directly in the two registers used by the stereo load and store.
-                // VLD2 and VST2 need consecutive D registers. The memory operand covers exactly four frames.
+                // VLD2 and VST2 use consecutive D registers. The store advances stereo by the
+                // same four frames covered by the memory operand. The scalar tail still indexes lr.
                 using Stereo = float[8];
-                register float32x4_t left asm ("q8");
-                register float32x4_t right asm ("q9");
-                asm ("vld2.32 {%e0-%f1}, %2\n\t"
-                     "vmla.f32 %q0, %q3, %y4\n\t"
-                     "vmla.f32 %q1, %q3, %y5\n\t"
-                     "vst2.32 {%e0-%f1}, %2"
-                     : "=&w" (left), "=&w" (right), "+Q" (*reinterpret_cast<Stereo*> (lr + 2 * j))
+                register float32x4_t left asm ("q4");
+                register float32x4_t right asm ("q5");
+                asm ("vld2.32 {%e0-%f1}, [%2]\n\t"
+                     "vmla.f32 %q0, %q4, %y5\n\t"
+                     "vmla.f32 %q1, %q4, %y6\n\t"
+                     "vst2.32 {%e0-%f1}, [%2]!"
+                     : "=&w" (left), "=&w" (right), "+r" (stereo), "+m" (*reinterpret_cast<Stereo*> (stereo))
                      : "w" (sample), "t" (gl), "t" (gr));
             }
             // Lane zero now points at the first remaining frame, or the next block.

@@ -504,6 +504,14 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
+### SP-16 oscillator ramps and LFO phase
+
+The ARMv7 oscillator writes each full 16-sample morph ramp directly to its buffer in sample order. Each stereo store advances the output pointer by four frames. A voice's LFO can wrap at most once per control tick, so it can subtract one turn and use a shorter sine range reduction. The other sine inputs retain the general reduction.
+
+Against the preceding build (`3b756b6af028d93718f15a006af2971ab05b90b92f8258e5e0273fc8df1774a7`), this candidate (`1e539b0d7f76fa508316d24c7f40a89c1745885798a5fab85e517385cc7fdd9b`) lowers the peak at eight pad strikes per second from 228,397 to 222,181 Cortex-A9 QEMU guest instructions. All 19,290 blocks in 24 pad replays used fewer instructions and rendered identical stereo samples. All 17 benchmarks improved in mean and peak. Every block of the 3,467-block passage improved, with the 64 follow-up strikes peaking at 420,639 instead of 422,601.
+
+The dense second strike fell from 383,947 to 382,339 instructions on both stack layouts. Distinct data lines fell from 2,978 to 2,977, with a minimum of 1,953 fills in a 1,024-line cache. Modeled L1 data misses fell from 6,866 to 6,836 on the short layout and 6,838 on the long one. Instruction misses rose from 229 to 254. At the repeated pad peak, data misses rose from 2,635 to 2,646 on the short layout and fell from 2,645 to 2,631 on the long one. Hardware timing and listening remain open.
+
 ### SP-16 stereo mixing and Motion indexing
 
 The ARMv7 oscillator now accumulates four frames in the registers used for the stereo load and store. The Motion table uses unsigned arithmetic for its triangular index. The Perform page draws its two-digit pad numbers without sixteen formatting calls per repaint.
