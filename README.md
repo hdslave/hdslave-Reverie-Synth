@@ -504,6 +504,14 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
+### SP-16 oscillator interpolation and detuning
+
+The ARMv7 oscillator keeps interpolation in the same NEON register through the morph multiply, reads spread and frequency from scalar lanes and loads the detuning coefficients in one vector. The four-stream fallback no longer realigns the stack for its scalar gain buffer. Hardware pads skip the screen audition routine when no touch is pending or held.
+
+At eight strikes per second the peak fell from 222,181 Cortex-A9 QEMU guest instructions in the previous build (`1e539b0d7f76fa508316d24c7f40a89c1745885798a5fab85e517385cc7fdd9b`) to 216,792 in this candidate (`4fa93fd5ef46e8bde59ef963172f8147761bbb49b3028148c06330d56db11402`). All 19,290 blocks of the 24 pad replays used fewer instructions with identical stereo output. Mean and peak counts fell on all 17 benchmarks. Each of the 3,467 blocks in the extended passage improved, with the peak over 64 follow-up strikes down from 420,639 to 418,352.
+
+On both stack layouts the dense second strike fell from 382,339 to 380,280 instructions and from 254 to 241 modeled L1 instruction misses. Data misses went from 6,836 to 6,835 on the short layout and held at 6,838 on the long layout. Both builds touched 2,977 data lines, requiring at least 1,953 fills with 1,024 resident lines. At the repeated pad peak, data misses fell from 2,646 to 2,625 on the short layout and from 2,631 to 2,621 on the long layout. These figures measure emulated work. The hardware deadline and listening test remain open.
+
 ### SP-16 oscillator ramps and LFO phase
 
 The ARMv7 oscillator writes each full 16-sample morph ramp directly to its buffer in sample order. Each stereo store advances the output pointer by four frames. A voice's LFO can wrap at most once per control tick, so it can subtract one turn and use a shorter sine range reduction. The other sine inputs retain the general reduction.

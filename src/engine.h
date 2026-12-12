@@ -1834,9 +1834,13 @@ private:
             {
                 const float32x4_t wobble = vld1q_f32 (v.wobble + o * maxUnison);
                 const float32x4_t positions = vmlaq_n_f32 (vld1q_f32 (sh.at[n - 1]), wobble, 0.08f);
-                const float32x4_t semis = vmulq_n_f32 (positions, spread);
+                // Use the existing scalar registers as NEON lanes for spread and base frequency.
+                float32x4_t semis;
+                asm ("vmul.f32 %q0, %q1, %y2" : "=w" (semis) : "w" (positions), "t" (spread));
                 const float32x4_t ratio = fast::exp2Small (vmulq_n_f32 (semis, 1.0f / 12.0f));
-                const float32x4_t cycles = vminq_f32 (vmulq_n_f32 (ratio, base), vdupq_n_f32 (0.49f));
+                float32x4_t scaled;
+                asm ("vmul.f32 %q0, %q1, %y2" : "=w" (scaled) : "w" (ratio), "t" (base));
+                const float32x4_t cycles = vminq_f32 (scaled, vdupq_n_f32 (0.49f));
                 const uint32x4_t increments = vcvtq_n_u32_f32 (cycles, 32);
                 uint32_t* dst = v.inc + o * maxUnison;
                 // The ordered unison positions are at least 2/3 apart; wobble adds at
@@ -2143,7 +2147,8 @@ private:
         }
         else
         {
-            alignas (16) float direct[2 * maxUnison];
+            // Only the scalar fallback needs scratch space. VLD1 accepts float alignment.
+            float direct[2 * maxUnison];
             if (! panIsPrepared && ! pan)
             {
                 // The host rounding mode also applies to the stereo gain products.
@@ -2325,7 +2330,9 @@ private:
             {
                 const Interpolation wave = fourTaps (seg, phases, vdupq_n_s32 (-int (shift)), vdupq_n_s32 (int (fracShift)));
                 phases = vaddq_u32 (phases, stride);
-                const float32x4_t sample = vmlaq_f32 (wave.value, vld1q_f32 (morph + j), wave.difference);
+                // Accumulate in the interpolation register without copying it around the stereo load.
+                float32x4_t sample = wave.value;
+                asm ("vmla.f32 %q0, %q1, %q2" : "+w" (sample) : "w" (vld1q_f32 (morph + j)), "w" (wave.difference));
                 // Accumulate directly in the two registers used by the stereo load and store.
                 // VLD2 and VST2 use consecutive D registers. The store advances stereo by the
                 // same four frames covered by the memory operand. The scalar tail still indexes lr.

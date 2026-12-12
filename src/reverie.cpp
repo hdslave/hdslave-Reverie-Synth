@@ -814,9 +814,8 @@ struct FlushDenormals
 };
 
 #ifdef REVERIE_SP16
-REVERIE_AUDIO_CODE (playAudition) void playAudition (Plugin& p, uint32_t frames)
+REVERIE_AUDIO_CODE (playAudition) __attribute__((noinline)) void playAudition (Plugin& p, uint32_t frames, uint32_t touch)
 {
-    uint32_t touch = p.audition.load (std::memory_order_acquire);
     if (touch & auditionStrike)
         touch = p.audition.fetch_and (~auditionStrike, std::memory_order_acq_rel);
     const bool strike = (touch & auditionStrike) != 0;
@@ -839,6 +838,14 @@ REVERIE_AUDIO_CODE (playAudition) void playAudition (Plugin& p, uint32_t frames)
         p.engine.noteOn (p.auditionKey, 0.8f);
     }
     p.auditionFrames += frames;
+}
+
+// Avoid the full audition call on pad-only blocks. A held audition still needs its release and timeout checks.
+inline void playAudition (Plugin& p, uint32_t frames)
+{
+    const uint32_t touch = p.audition.load (std::memory_order_acquire);
+    if ((touch & auditionStrike) != 0 || p.auditionKey >= 0)
+        playAudition (p, frames, touch);
 }
 #endif
 

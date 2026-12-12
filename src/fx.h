@@ -249,9 +249,12 @@ inline float exp2Small (float x)
 inline float32x4_t exp2Small (float32x4_t x)
 {
     const auto& c = exp2SmallCoefficients;
-    const float32x4_t cubic = vmlaq_n_f32 (vdupq_n_f32 (c[2]), x, c[3]);
-    const float32x4_t quadratic = vmlaq_f32 (vdupq_n_f32 (c[1]), x, cubic);
-    const float32x4_t linear = vmlaq_f32 (vdupq_n_f32 (c[0]), x, quadratic);
+    // Load the four coefficients together. Keep GCC from expanding them into separate vector literals.
+    float32x4_t coeff = vld1q_f32 (c);
+    asm ("" : "+w" (coeff));
+    const float32x4_t cubic = vmlaq_lane_f32 (vdupq_lane_f32 (vget_high_f32 (coeff), 0), x, vget_high_f32 (coeff), 1);
+    const float32x4_t quadratic = vmlaq_f32 (vdupq_lane_f32 (vget_low_f32 (coeff), 1), x, cubic);
+    const float32x4_t linear = vmlaq_f32 (vdupq_lane_f32 (vget_low_f32 (coeff), 0), x, quadratic);
     return vmlaq_f32 (vdupq_n_f32 (1.0f), x, linear);
 }
 #endif
