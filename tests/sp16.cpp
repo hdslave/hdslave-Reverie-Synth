@@ -958,14 +958,17 @@ int main (int argc, char** argv)
                     assert (x >= rects[0].x && x < rects[0].x + rects[0].width && y >= rects[0].y && y < rects[0].y + rects[0].height);
 
         // Paired Motion X/Y touch drag gestures, closed cleanly on on_close mid-drag.
-        struct Ev { uint16_t type; clap_id id; };
+        struct Ev { uint16_t type; clap_id id; double value = 0; };
         std::vector<Ev> evs;
         clap_input_events_t emptyIn { nullptr, [] (const clap_input_events_t*) { return 0u; },
                                       [] (const clap_input_events_t*, uint32_t) -> const clap_event_header_t* { return nullptr; } };
         clap_output_events_t capOut { &evs, [] (const clap_output_events_t* o, const clap_event_header_t* h) {
             auto* out = static_cast<std::vector<Ev>*> (o->ctx);
             if (h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_VALUE)
-                out->push_back ({ h->type, reinterpret_cast<const clap_event_param_value*> (h)->param_id });
+            {
+                const auto& v = *reinterpret_cast<const clap_event_param_value*> (h);
+                out->push_back ({ h->type, v.param_id, v.value });
+            }
             else if (h->space_id == CLAP_CORE_EVENT_SPACE_ID
                      && (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN || h->type == CLAP_EVENT_PARAM_GESTURE_END))
                 out->push_back ({ h->type, reinterpret_cast<const clap_event_param_gesture*> (h)->param_id });
@@ -993,6 +996,80 @@ int main (int argc, char** argv)
         st.suggested.clear();
         v2->on_open (p2, pw, ph);
         assert (st.suggested.size() == 1 && st.suggested.back() == 1);
+        // A slow host can leave a whole drag queued. Neither axis may lose its final value or end.
+        clap_output_events_t blocked { nullptr, [] (const clap_output_events_t*, const clap_event_header_t*) { return false; } };
+        // A host with only one slot left must resume at the next event when it accepts more.
+        struct Quota { clap_output_events_t* out; unsigned left; } quota { &capOut, 0 };
+        clap_output_events_t limited { &quota, [] (const clap_output_events_t* o, const clap_event_header_t* h) {
+            auto& q = *static_cast<Quota*> (o->ctx);
+            if (q.left == 0) return false;
+            --q.left;
+            return q.out->try_push (q.out, h);
+        } };
+        for (bool close : { false, true })
+        {
+            evs.clear();
+            assert (v2->touch (p2, SIXTEEN_TOUCH_DOWN, 472, 188));
+            for (int i = 0; i < 300; ++i)
+                assert (v2->touch (p2, SIXTEEN_TOUCH_MOVE, i % 2 ? 500 : 470, i % 2 ? 160 : 190));
+            pr->flush (p2, &emptyIn, &blocked);
+            if (close)
+                v2->on_close (p2);
+            else
+                assert (v2->touch (p2, SIXTEEN_TOUCH_UP, 500, 160));
+            quota.left = 1;
+            pr->flush (p2, &emptyIn, &limited);
+            assert (evs.size() == 1 && evs.front().type == CLAP_EVENT_PARAM_GESTURE_BEGIN);
+            pr->flush (p2, &emptyIn, &capOut);
+            for (int axis : { motionX, motionY })
+            {
+                const clap_id id = reverie::paramTable[axis].id;
+                double expected = 0, last = 0;
+                assert (pr->get_value (p2, id, &expected));
+                int starts = 0, ends = 0, values = 0;
+                for (const auto& ev : evs)
+                {
+                    if (ev.id != id) continue;
+                    if (ev.type == CLAP_EVENT_PARAM_GESTURE_BEGIN) ++starts;
+                    if (ev.type == CLAP_EVENT_PARAM_GESTURE_END) ++ends;
+                    if (ev.type == CLAP_EVENT_PARAM_VALUE)
+                    {
+                        assert (starts == 1 && ends == 0);
+                        last = ev.value;
+                        ++values;
+                    }
+                }
+                assert (starts == 1 && ends == 1 && values > 0 && last == expected);
+            }
+            evs.clear();
+            pr->flush (p2, &emptyIn, &capOut);
+            assert (evs.empty());
+        }
+        // Fill the ring, then start another drag before any consumer runs. It cannot open a half gesture.
+        v2->on_open (p2, pw, ph);
+        assert (v2->touch (p2, SIXTEEN_TOUCH_DOWN, 472, 188));
+        for (int i = 0; i < 300; ++i)
+            assert (v2->touch (p2, SIXTEEN_TOUCH_MOVE, i % 2 ? 500 : 470, i % 2 ? 160 : 190));
+        assert (v2->touch (p2, SIXTEEN_TOUCH_UP, 500, 160));
+        assert (v2->touch (p2, SIXTEEN_TOUCH_DOWN, 472, 188));
+        assert (v2->touch (p2, SIXTEEN_TOUCH_UP, 472, 188));
+        pr->flush (p2, &emptyIn, &blocked);
+        pr->flush (p2, &emptyIn, &capOut);
+        for (int axis : { motionX, motionY })
+        {
+            const clap_id id = reverie::paramTable[axis].id;
+            int starts = 0, ends = 0;
+            double last = 2.0, expected = 0;
+            assert (pr->get_value (p2, id, &expected));
+            for (const auto& ev : evs)
+                if (ev.id == id)
+                {
+                    if (ev.type == CLAP_EVENT_PARAM_GESTURE_BEGIN) ++starts;
+                    if (ev.type == CLAP_EVENT_PARAM_GESTURE_END) ++ends;
+                    if (ev.type == CLAP_EVENT_PARAM_VALUE) last = ev.value;
+                }
+            assert (starts == 1 && ends == 1 && last == expected);
+        }
         v2->on_close (p2);
         p2->stop_processing (p2);
         p2->deactivate (p2);

@@ -155,7 +155,8 @@ struct Plugin
     std::atomic<bool> sp16Open { false };
     std::atomic<bool> sp16Moving { true };
     bool shownMoodOn = false;
-    bool motionGestureOpen = false;
+    enum class MotionGesture : uint8_t { closed, queued, coalesced, valuesOnly };
+    MotionGesture motionGesture = MotionGesture::closed; // main thread
     // clap.state's mark_dirty. A host may save only a state marked dirty, and may not count the page's own value
     // reports as a change of state, so a page edit is marked: a Motion drag once it ends, a sound at once.
     const clap_host_state* hostState = nullptr;
@@ -164,8 +165,9 @@ struct Plugin
     struct ScreenEv { ScreenEvKind kind; uint32_t paramId; float value; };
     static constexpr uint32_t screenQueueMask = 255;
     ScreenEv screenQueue[screenQueueMask + 1] {};
-    std::atomic<uint32_t> screenQueueHead { 0 }, screenQueueTail { 0 };
     Sp16Screen sp16Screen { values, telemetry, screen };
+    // Keep the cursors beside the audition state checked on each callback.
+    std::atomic<uint32_t> screenQueueHead { 0 }, screenQueueTail { 0 };
     std::atomic<uint32_t> audition { 0 }, auditionHeartbeat { 0 };
     // The host calls on_close when unloading the CLAP. A screen navigation can
     // instead stop rendering without a touch-up, so a held chord needs a timeout.
@@ -195,14 +197,35 @@ void clearRedraw16 (Plugin& p)
     p.redraw16Pending.store (false, std::memory_order_seq_cst);
 }
 
-void pushScreenEvent (Plugin& p, Plugin::ScreenEvKind kind, uint32_t paramId, float value = 0.0f)
+// The page is the only writer. Once it reserves space the consumer can only make more room.
+uint32_t screenSpace (const Plugin& p)
 {
     const uint32_t tail = p.screenQueueTail.load (std::memory_order_relaxed);
     const uint32_t head = p.screenQueueHead.load (std::memory_order_acquire);
-    if (tail - head > Plugin::screenQueueMask)
-        return;
+    return Plugin::screenQueueMask + 1 - (tail - head);
+}
+
+void pushScreenEvent (Plugin& p, Plugin::ScreenEvKind kind, uint32_t paramId, float value = 0.0f)
+{
+    const uint32_t tail = p.screenQueueTail.load (std::memory_order_relaxed);
     p.screenQueue[tail & Plugin::screenQueueMask] = { kind, paramId, value };
     p.screenQueueTail.store (tail + 1, std::memory_order_release);
+}
+
+// Keep the last X/Y pair and both gesture ends deliverable even while the host is full.
+constexpr uint32_t motionReserve = 4;
+
+void finishMotion (Plugin& p)
+{
+    using Motion = Plugin::MotionGesture;
+    if (p.motionGesture == Motion::coalesced)
+        for (int axis : { ParamId::motionX, ParamId::motionY })
+            pushScreenEvent (p, Plugin::ScreenEvKind::ParamValue, paramTable[axis].id,
+                             p.values[axis].load (std::memory_order_relaxed));
+    if (p.motionGesture == Motion::queued || p.motionGesture == Motion::coalesced)
+        for (int axis : { ParamId::motionX, ParamId::motionY })
+            pushScreenEvent (p, Plugin::ScreenEvKind::GestureEnd, paramTable[axis].id);
+    p.motionGesture = Motion::closed;
 }
 #endif
 
@@ -255,15 +278,12 @@ bool pushValue (const clap_output_events* out, uint32_t time, clap_id id, double
     return out->try_push (out, &e.header);
 }
 
-// The values the page set, told to the host (its copy, its automation and its knobs follow). Retried if the queue is
-// full.
-REVERIE_AUDIO_CODE (tellHost) void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
-{
-    if (out == nullptr)
-        return;
 #ifdef REVERIE_SP16
-    uint32_t head = p.screenQueueHead.load (std::memory_order_relaxed);
-    const uint32_t tail = p.screenQueueTail.load (std::memory_order_acquire);
+// No event packing or queue writes in the usual empty callback.
+__attribute__((noinline)) bool drainScreen (Plugin& p, const clap_output_events* out, uint32_t time,
+                                            uint32_t head, uint32_t tail)
+{
+    const uint32_t begin = head;
     while (head != tail)
     {
         const auto& ev = p.screenQueue[head & Plugin::screenQueueMask];
@@ -283,13 +303,36 @@ REVERIE_AUDIO_CODE (tellHost) void tellHost (Plugin& p, const clap_output_events
             break;
         ++head;
     }
-    p.screenQueueHead.store (head, std::memory_order_release);
+    if (head != begin) p.screenQueueHead.store (head, std::memory_order_release);
+    return head == tail;
+}
+#endif
+
+// The values the page set, told to the host (its copy, its automation and its knobs follow). Retried if the queue is
+// full.
+REVERIE_AUDIO_CODE (tellHost) void tellHost (Plugin& p, const clap_output_events* out, uint32_t time)
+{
+    if (out == nullptr)
+        return;
+#ifdef REVERIE_SP16
+    const uint32_t head = p.screenQueueHead.load (std::memory_order_relaxed);
+    const uint32_t tail = p.screenQueueTail.load (std::memory_order_acquire);
+    if (head != tail && ! drainScreen (p, out, time, head, tail))
+        return;
 #endif
     if (! p.outgoing.any())
         return;
     for (int w = 0; w < RowBits::words; ++w)
     {
         uint64_t rows = p.outgoing.word[w].exchange (0, std::memory_order_acquire);
+#ifdef REVERIE_SP16
+        // A full queue can publish an overflow value after our tail snapshot. Send its older gestures first.
+        if (__builtin_expect (rows != 0 && p.screenQueueTail.load (std::memory_order_relaxed) != tail, false))
+        {
+            p.outgoing.word[w].fetch_or (rows, std::memory_order_release);
+            return;
+        }
+#endif
         while (rows != 0)
         {
             const uint32_t row = (uint32_t) (w * 64 + __builtin_ctzll (rows));
@@ -829,7 +872,13 @@ REVERIE_AUDIO_CODE (pluginProcess) clap_process_status pluginProcess (const clap
         p.engine.transport (playing && placed, placed ? (double) t->song_pos_beats / (double) CLAP_BEATTIME_FACTOR : 0.0,
                             tempo ? std::min (std::max (t->tempo, 20.0), 999.0) : 120.0);
     }
+#ifdef REVERIE_SP16
+    // Only take the write side of this cache line when the page has published edits.
+    const uint32_t changes = p.mainChanges.load (std::memory_order_relaxed) == 0
+        ? 0 : p.mainChanges.exchange (0, std::memory_order_acquire);
+#else
     const uint32_t changes = p.mainChanges.exchange (0, std::memory_order_acquire);
+#endif
 #ifdef REVERIE_SP16
     if (changes & releasePresetNotes)
     {
@@ -991,7 +1040,7 @@ void wakeSp16 (Plugin& p)
 // The page's unmarked edits mark the host's state dirty, once no Motion drag is open.
 void markSp16Edits (Plugin& p)
 {
-    if (! p.sp16Unsaved || p.motionGestureOpen)
+    if (! p.sp16Unsaved || p.motionGesture != Plugin::MotionGesture::closed)
         return;
     p.sp16Unsaved = false;
     if (p.hostState != nullptr && p.hostState->mark_dirty != nullptr)
@@ -1002,11 +1051,17 @@ bool applySp16Edits (Plugin& p, bool nextMotionDrag, const hdui::Edits& edits)
 {
     const int progressionBefore = selectedProgression (p.values);
     bool changed = false, gestureChanged = false;
-    if (nextMotionDrag && ! p.motionGestureOpen)
+    using Motion = Plugin::MotionGesture;
+    if (nextMotionDrag && p.motionGesture == Motion::closed)
     {
-        pushScreenEvent (p, Plugin::ScreenEvKind::GestureBegin, paramTable[ParamId::motionX].id);
-        pushScreenEvent (p, Plugin::ScreenEvKind::GestureBegin, paramTable[ParamId::motionY].id);
-        p.motionGestureOpen = true;
+        if (screenSpace (p) >= 2 + motionReserve)
+        {
+            for (int axis : { ParamId::motionX, ParamId::motionY })
+                pushScreenEvent (p, Plugin::ScreenEvKind::GestureBegin, paramTable[axis].id);
+            p.motionGesture = Motion::queued;
+        }
+        else
+            p.motionGesture = Motion::valuesOnly;
         gestureChanged = true;
     }
     for (int i = 0; i < edits.count; ++i)
@@ -1022,19 +1077,28 @@ bool applySp16Edits (Plugin& p, bool nextMotionDrag, const hdui::Edits& edits)
         p.mainChanges.fetch_or (valuesChanged, std::memory_order_release);
         if (! p.active)
             p.applied[index] = value, p.engine.set ((uint32_t) index, value);
-        const bool inMotion = p.motionGestureOpen && (index == ParamId::motionX || index == ParamId::motionY);
-        if (! inMotion)
+        const bool paired = p.motionGesture == Motion::queued || p.motionGesture == Motion::coalesced;
+        const bool axis = index == ParamId::motionX || index == ParamId::motionY;
+        if (paired && axis)
+        {
+            if (screenSpace (p) > motionReserve)
+                pushScreenEvent (p, Plugin::ScreenEvKind::ParamValue, paramTable[index].id, value);
+            else
+                p.motionGesture = Motion::coalesced;
+        }
+        else if ((axis && p.motionGesture == Motion::valuesOnly) || screenSpace (p) < 3 + (paired ? motionReserve : 0))
+            p.outgoing.set ((uint32_t) index); // No room for a whole gesture. Retry the latest value.
+        else
+        {
             pushScreenEvent (p, Plugin::ScreenEvKind::GestureBegin, paramTable[index].id);
-        pushScreenEvent (p, Plugin::ScreenEvKind::ParamValue, paramTable[index].id, value);
-        if (! inMotion)
+            pushScreenEvent (p, Plugin::ScreenEvKind::ParamValue, paramTable[index].id, value);
             pushScreenEvent (p, Plugin::ScreenEvKind::GestureEnd, paramTable[index].id);
+        }
         changed = true;
     }
-    if (! nextMotionDrag && p.motionGestureOpen)
+    if (! nextMotionDrag && p.motionGesture != Motion::closed)
     {
-        pushScreenEvent (p, Plugin::ScreenEvKind::GestureEnd, paramTable[ParamId::motionX].id);
-        pushScreenEvent (p, Plugin::ScreenEvKind::GestureEnd, paramTable[ParamId::motionY].id);
-        p.motionGestureOpen = false;
+        finishMotion (p);
         gestureChanged = true;
     }
     if ((changed || gestureChanged) && p.hostParams != nullptr)
@@ -1061,14 +1125,9 @@ void suggestSp16Page (Plugin& p, uint32_t prevPage)
 void sp16CloseCommon (Plugin& p)
 {
     p.sp16Screen.close();
-    bool needFlush = false;
-    if (p.motionGestureOpen)
-    {
-        pushScreenEvent (p, Plugin::ScreenEvKind::GestureEnd, paramTable[ParamId::motionX].id);
-        pushScreenEvent (p, Plugin::ScreenEvKind::GestureEnd, paramTable[ParamId::motionY].id);
-        p.motionGestureOpen = false;
-        needFlush = true;
-    }
+    const bool needFlush = p.motionGesture != Plugin::MotionGesture::closed;
+    if (needFlush)
+        finishMotion (p);
     if (needFlush && p.hostParams != nullptr && p.hostParams->request_flush != nullptr)
         p.hostParams->request_flush (p.host);
     if (p.audition.exchange (0, std::memory_order_acq_rel) != 0 || (needFlush && p.active))

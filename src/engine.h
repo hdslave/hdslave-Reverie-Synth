@@ -1774,7 +1774,8 @@ private:
         if (fast::neonMatchesScalar (fpMode))
         {
             float32x2_t pitch = vadd_f32 (vld1_f32 (sh.offset), vdup_n_f32 (pitchMod));
-            pitch = vmla_n_f32 (pitch, vld1_f32 (v.drift), sh.drift);
+            // Read drift depth directly from its scalar register for both oscillators.
+            asm ("vmla.f32 %P0, %P1, %y2" : "+w" (pitch) : "w" (vld1_f32 (v.drift)), "t" (sh.drift));
             const float32x2_t exponent = vmul_n_f32 (vsub_f32 (pitch, vdup_n_f32 (69.0f)), 1.0f / 12.0f);
             vst1_f32 (frequencies, vmul_n_f32 (fast::exp2 (exponent), 440.0f));
         }

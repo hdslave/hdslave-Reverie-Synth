@@ -504,7 +504,15 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
-### SP-16 oscillator and voice test build
+### SP-16 editor queue and oscillator drift
+
+The next local build reserves room for both final Motion values and gesture ends. If a host stalls, the page can combine intermediate changes. If a new gesture cannot fit, it reports the latest values without opening a partial gesture. The ARM and native screen tests cover a stalled host, a one-event retry, closing mid-drag and another drag while the queue is full.
+
+The empty callback skips queue writes and checks for page edits before exchanging flags. The oscillator pair reads drift depth from a scalar register. Against the first test build below, this build (`2aedb2d4219da4edb7261fb57999498ec8373dac4de11a5a3e731617d702cf63`) reduces the repeated pad peak from 231,076 to 230,965 guest instructions. The 64 follow-up strikes peak at 422,708, down from 422,854.
+
+The dense second strike uses 384,036 instructions and 2,978 distinct data lines. Modeled L1 data misses fall from 6,870 to 6,866 on both stack layouts. Instruction misses rise from 226 to 229. The offset strike adds five data misses on each layout compared with the first pass. This remains a local test build pending timing and listening on the SP-16.
+
+### First SP-16 oscillator and voice test build
 
 On ARMv7 the oscillator computes four successive phases and their wavetable addresses together. Its stereo mix uses the existing gain registers. Four-stream voices and short event spans share one gain load between left and right. The default sound still uses 24 voices, 3 + 2 unison and the original release.
 
