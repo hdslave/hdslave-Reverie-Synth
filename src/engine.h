@@ -2671,10 +2671,21 @@ private:
 
     REVERIE_AUDIO_CODE (renderPairIntoMix) void renderPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, float* output, float* air, uint32_t fpMode, int n)
     {
-        alignas (16) float lrA[4 * tickSize];
+        alignas (32) float lrA[4 * tickSize];
         // A chord or automation event can split a tick after any sample.
         float* const lrB = lrA + 2 * n;
-        fast::clear (lrA, 4 * n);
+        // Each frame uses four floats across the two voices. Clear eight frames at a time
+        // with four cache-line stores. A partial group stays inside this private scratch
+        // buffer. The second voice still begins immediately after the first.
+        static_assert (tickSize % 8 == 0);
+        float32x4_t zero = vdupq_n_f32 (0.0f);
+        asm ("" : "+w" (zero)); // Keep one zero vector for both halves of each store.
+        const float32x4x2_t pair = { zero, zero };
+        float* out = lrA;
+        using Eight = float[8];
+        for (int j = 0; j < n; j += 8)
+            for (int i = 0; i < 4; ++i)
+                asm ("vst1.32 %h2, [%0]!" : "+r" (out), "=m" (*reinterpret_cast<Eight*> (out)) : "w" (pair));
         // Render each oscillator for both voices while its wavetable data is still warm.
         if (sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
             && a.oscGain[0] > 0.0f && a.oscGain[1] > 0.0f && b.oscGain[0] > 0.0f && b.oscGain[1] > 0.0f)

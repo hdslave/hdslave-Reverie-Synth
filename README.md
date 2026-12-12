@@ -504,6 +504,14 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
+### SP-16 paired voice buffers
+
+When two voices share the low-pass mixer, the ARMv7 renderer now clears their temporary stereo buffer eight frames at a time using 32-byte NEON stores. When an event splits a tick, the second voice still starts immediately after the first voice's samples. The final store can extend into unused space in the buffer. A check at every span length from 1 through 16 found both guard regions intact.
+
+At eight pad strikes per second, the peak fell from 216,792 Cortex-A9 QEMU guest instructions in the previous build (`4fa93fd5ef46e8bde59ef963172f8147761bbb49b3028148c06330d56db11402`) to 215,208 in this candidate (`f0d193422e6202f6e2481754bff8c8e46908c4b30df05b471ece827d091344b6`). All 19,290 blocks in the 24 pad replays produced identical stereo samples. Counts fell on 10,597 blocks and stayed level on 8,693. Mean and peak counts fell in 11 of 17 benchmarks and stayed level in six. Every block of the 3,467-block passage improved. The peak over 64 follow-up strikes fell from 418,352 to 417,020.
+
+On the dense second strike, instructions fell from 380,280 to 378,137. Modeled L1 data misses held at 6,835 on the short stack layout and fell from 6,838 to 6,836 on the long one. Both builds touched 2,977 data lines, requiring at least 1,953 fills with 1,024 resident lines. Instruction misses rose from 241 to 246. At the repeated pad peak, data misses rose from 2,625 to 2,631 and from 2,621 to 2,636. Device timing and listening still need a hardware run.
+
 ### SP-16 oscillator interpolation and detuning
 
 The ARMv7 oscillator keeps interpolation in the same NEON register through the morph multiply, reads spread and frequency from scalar lanes and loads the detuning coefficients in one vector. The four-stream fallback no longer realigns the stack for its scalar gain buffer. Hardware pads skip the screen audition routine when no touch is pending or held.
