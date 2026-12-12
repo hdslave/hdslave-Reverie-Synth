@@ -895,7 +895,8 @@ private:
     REVERIE_AUDIO_CODE (sharedMotionPoint) MotionRoutes& sharedMotionPoint (int size, int index)
     {
         // Free-running Motion has one point for each position in a chord of a given size.
-        const int slot = index == 0 || sh.spreadPath == 0.0f ? 0 : size * (size - 1) / 2 + index;
+        // Sizes are 1 through maxChordNotes. Unsigned division by two needs no sign correction.
+        const int slot = index == 0 || sh.spreadPath == 0.0f ? 0 : unsigned (size) * (size - 1) / 2 + index;
         const uint64_t bit = uint64_t (1) << slot;
         MotionRoutes& point = motionPoints[slot];
         if ((motionPointsReady & bit) == 0)
@@ -2306,14 +2307,17 @@ private:
                 const Interpolation wave = fourTaps (seg, phases, vdupq_n_s32 (-int (shift)), vdupq_n_s32 (int (fracShift)));
                 phases = vaddq_u32 (phases, stride);
                 const float32x4_t sample = vmlaq_f32 (wave.value, vld1q_f32 (morph + j), wave.difference);
-                float32x4x2_t pair = vld2q_f32 (lr + 2 * j);
-                // Use the scalar gains as NEON lanes. Otherwise GCC spills both to
-                // the stack and reloads them for each group of four samples.
-                asm ("vmla.f32 %q0, %q2, %y3\n\t"
-                     "vmla.f32 %q1, %q2, %y4"
-                     : "+&w" (pair.val[0]), "+w" (pair.val[1])
+                // Accumulate directly in the two registers used by the stereo load and store.
+                // VLD2 and VST2 need consecutive D registers. The memory operand covers exactly four frames.
+                using Stereo = float[8];
+                register float32x4_t left asm ("q8");
+                register float32x4_t right asm ("q9");
+                asm ("vld2.32 {%e0-%f1}, %2\n\t"
+                     "vmla.f32 %q0, %q3, %y4\n\t"
+                     "vmla.f32 %q1, %q3, %y5\n\t"
+                     "vst2.32 {%e0-%f1}, %2"
+                     : "=&w" (left), "=&w" (right), "+Q" (*reinterpret_cast<Stereo*> (lr + 2 * j))
                      : "w" (sample), "t" (gl), "t" (gr));
-                vst2q_f32 (lr + 2 * j, pair);
             }
             // Lane zero now points at the first remaining frame, or the next block.
             ph = vgetq_lane_u32 (phases, 0);

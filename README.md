@@ -504,6 +504,14 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
+### SP-16 stereo mixing and Motion indexing
+
+The ARMv7 oscillator now accumulates four frames in the registers used for the stereo load and store. The Motion table uses unsigned arithmetic for its triangular index. The Perform page draws its two-digit pad numbers without sixteen formatting calls per repaint.
+
+Against the previous test build (`2aedb2d4219da4edb7261fb57999498ec8373dac4de11a5a3e731617d702cf63`), this local candidate (`3b756b6af028d93718f15a006af2971ab05b90b92f8258e5e0273fc8df1774a7`) cuts the peak at eight pad strikes per second from 230,965 to 228,397 Cortex-A9 QEMU guest instructions. All 17 benchmarks have lower average and peak counts. All 3,467 blocks of the 192-chord passage improve, with the 64 follow-up strikes peaking at 422,601 instead of 422,708.
+
+The dense second strike falls from 384,036 to 383,947 instructions on both stack layouts. Both builds touch 2,978 distinct data lines and model 6,866 L1 data misses and 229 instruction misses on each layout. The minimum possible data fills are 1,954 with a 1,024-line cache. At the repeated pad peak, data misses change from 2,634 to 2,635 on the short layout and from 2,649 to 2,645 on the long one. Stereo samples matched throughout 24 replays. Timing and listening on a physical SP-16 remain open.
+
 ### SP-16 editor queue and oscillator drift
 
 The next local build reserves room for both final Motion values and gesture ends. If a host stalls, the page can combine intermediate changes. If a new gesture cannot fit, it reports the latest values without opening a partial gesture. The ARM and native screen tests cover a stalled host, a one-event retry, closing mid-drag and another drag while the queue is full.

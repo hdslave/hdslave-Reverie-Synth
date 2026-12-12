@@ -666,7 +666,7 @@ void Sp16Screen::performance (const Raster& r, uint32_t sounding, uint32_t held,
         else if (lift) r.gel (x, y, padW, padH, 0xff70a385, 0xffeaffdf, 0xffb4e3be, 0xffa7d8be);
         else r.gel (x, y, padW, padH, 0xff6b9fb7, 0xffe6fbff, 0xffb4e3f1, 0xffa0d4ec);
         const auto& chord = sequence.chords[slot % 8];
-        char root[16], index[4];
+        char root[16];
         const char* quality = chordQualityText (chord);
         if (set)
         {
@@ -675,7 +675,9 @@ void Sp16Screen::performance (const Raster& r, uint32_t sounding, uint32_t held,
             quality = pad.quality;
         }
         else chordRootText (chord, tonic, progressionAt (prog).minor, root, sizeof (root));
-        std::snprintf (index, sizeof (index), "%02d", slot + 1);
+        // The panel labels run from 01 through 16. Avoid a format call for each pad on every redraw.
+        static_assert (padSlots <= 99);
+        const char index[] = { char ('0' + (slot + 1) / 10), char ('0' + (slot + 1) % 10), 0 };
         text<14> (r, x + 6, y, root, ink::text);
         if (textWidth<14> (quality) <= padW - 10) text<14> (r, x + 6, y + 12, quality, ink::text);
         else text<11> (r, x + 6, y + 14, quality, ink::text);
