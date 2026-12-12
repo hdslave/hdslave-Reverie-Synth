@@ -482,6 +482,40 @@ bool checkSaveMarks (const clap_plugin_factory_t& factory)
     return saveMarkFailures == 0;
 }
 #if defined(__arm__)
+// Repeat one hand-played pad with a distinct CLAP note ID for each press.
+// The default 3 + 2 unison mix hits full polyphony while earlier chords decay.
+static uint64_t repeatedPadHash (const clap_plugin_factory_t& factory)
+{
+    Fixture f;
+    f.attach (factory);
+    f.plugin->stop_processing (f.plugin);
+    f.plugin->deactivate (f.plugin);
+    assert (f.plugin->activate (f.plugin, 44100.0, 1, 64) && f.plugin->start_processing (f.plugin));
+    f.process.frames_count = 64;
+    clap_event_transport_t stopped {};
+    stopped.header = { sizeof (stopped), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT, 0 };
+    stopped.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE;
+    stopped.tempo = 120.0;
+    f.process.transport = &stopped;
+    uint64_t hash = 14695981039346656037ull;
+    for (int block = 0; block < 8 * 86; ++block)
+    {
+        f.process.steady_time = block * 64;
+        const int at = block % 86;
+        const int event = at == 0 ? CLAP_EVENT_NOTE_ON : at == 52 ? CLAP_EVENT_NOTE_OFF : -1;
+        f.block (event, 36, 1 + block / 86, at == 0 ? 102.0 / 127.0 : 0.0);
+        for (unsigned i = 0; i < f.process.frames_count; ++i)
+            for (float sample : { f.left[i], f.right[i] })
+            {
+                uint32_t bits;
+                std::memcpy (&bits, &sample, sizeof (bits));
+                hash = (hash ^ bits) * 1099511628211ull;
+            }
+    }
+    f.stop();
+    return hash;
+}
+
 // Four-frame steals first use nearest rounding. One-frame callbacks then change
 // rounding while the same voices and fades still hold those stereo gains.
 static uint64_t stealRoundingHash (const clap_plugin_factory_t& factory, bool switchFilters)
@@ -968,6 +1002,8 @@ int main (int argc, char** argv)
 
     f.stop();
 #if defined(__arm__)
+    // Both channels of the packaged 0.4.4-sp16.29 instrument, before the oscillator changes.
+    assert (repeatedPadHash (*factory) == 0x0b2dcb3453d22151ull);
     // Stereo reference from the preceding SP-16 build, including a mode change mid-fade.
     assert (stealRoundingHash (*factory, false) == 0x33f8aa4304c040bfull);
     assert (stealRoundingHash (*factory, true) == 0x97e189986dc3c295ull);

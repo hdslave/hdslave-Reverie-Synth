@@ -2057,9 +2057,10 @@ private:
             for (int o = 0; o < 2; ++o)
             {
                 const int first = o * maxUnison;
-                const float gain = v.oscGain[o];
-                const float32x4x2_t pan = { vmulq_n_f32 (vld1q_f32 (raw.left + first), gain),
-                                            vmulq_n_f32 (vld1q_f32 (raw.right + first), gain) };
+                // Both channels share one gain load per oscillator.
+                const float32x2_t gain = vld1_dup_f32 (v.oscGain + o);
+                const float32x4x2_t pan = { vmulq_lane_f32 (vld1q_f32 (raw.left + first), gain, 0),
+                                            vmulq_lane_f32 (vld1q_f32 (raw.right + first), gain, 0) };
                 vst2q_f32 (panStorage + 2 * first, pan);
             }
         }
@@ -2077,10 +2078,18 @@ private:
 
     struct Interpolation { float32x4_t value, difference; };
 
-    __attribute__((always_inline)) static inline Interpolation fourTaps (uintptr_t addr0, uintptr_t addr1,
-        uintptr_t addr2, uintptr_t addr3, float32x4_t f)
+    // The four phases can be four unison streams or four consecutive samples of one stream.
+    __attribute__((always_inline)) static inline Interpolation fourTaps (const float* seg, uint32x4_t phase,
+        int32x4_t indexShift, int32x4_t fractionShift)
     {
-        // Each load puts one stream's four neighboring floats directly into
+        // Each table point is two floats. Transfer four byte addresses in two register pairs.
+        const uint32x4_t index = vshlq_u32 (phase, indexShift);
+        const uint32x4_t addr = vaddq_u32 (vdupq_n_u32 (reinterpret_cast<uintptr_t> (seg)), vshlq_n_u32 (index, 3));
+        const float32x4_t f = vcvtq_n_f32_u32 (vshlq_u32 (phase, fractionShift), 32);
+        uint32_t addr0, addr1, addr2, addr3;
+        asm ("vmov %0, %1, %P2" : "=r" (addr0), "=r" (addr1) : "w" (vget_low_u32 (addr)));
+        asm ("vmov %0, %1, %P2" : "=r" (addr2), "=r" (addr3) : "w" (vget_high_u32 (addr)));
+        // Each load puts one phase's four neighboring floats directly into
         // their interpolation lanes. VLD4 needs four evenly spaced D registers.
         using Tap = float[4];
         register float32x4_t v0 asm ("q2");
@@ -2114,8 +2123,9 @@ private:
         float32x4_t firstGains, lastGains;
         if (! panIsPrepared && ! pan && fast::neonMatchesScalar (fpMode))
         {
-            const float32x4_t left = vmulq_n_f32 (vld1q_f32 (v.pan->left + first), v.oscGain[o]);
-            const float32x4_t right = vmulq_n_f32 (vld1q_f32 (v.pan->right + first), v.oscGain[o]);
+            const float32x2_t gain = vld1_dup_f32 (v.oscGain + o);
+            const float32x4_t left = vmulq_lane_f32 (vld1q_f32 (v.pan->left + first), gain, 0);
+            const float32x4_t right = vmulq_lane_f32 (vld1q_f32 (v.pan->right + first), gain, 0);
             const float32x4x2_t pairs = vzipq_f32 (left, right);
             firstGains = pairs.val[0];
             lastGains = pairs.val[1];
@@ -2143,14 +2153,7 @@ private:
 
         for (; n > 0; --n)
         {
-            // Each table point is two floats. Transfer four byte addresses in two register pairs.
-            const uint32x4_t index = vshlq_u32 (phase, indexShift);
-            const uint32x4_t addr = vaddq_u32 (vdupq_n_u32 (reinterpret_cast<uintptr_t> (seg)), vshlq_n_u32 (index, 3));
-            const float32x4_t f = vcvtq_n_f32_u32 (vshlq_u32 (phase, fractionShift), 32);
-            uint32_t addr0, addr1, addr2, addr3;
-            asm ("vmov %0, %1, %P2" : "=r" (addr0), "=r" (addr1) : "w" (vget_low_u32 (addr)));
-            asm ("vmov %0, %1, %P2" : "=r" (addr2), "=r" (addr3) : "w" (vget_high_u32 (addr)));
-            const Interpolation wave = fourTaps (addr0, addr1, addr2, addr3, f);
+            const Interpolation wave = fourTaps (seg, phase, indexShift, fractionShift);
             float32x4_t samples = wave.value;
             // Use the scalar morph register as a NEON lane on Cortex-A9.
             asm ("vmla.f32 %q0, %q1, %y2" : "+w" (samples) : "w" (wave.difference), "t" (morph));
@@ -2290,27 +2293,29 @@ private:
 #endif
             uint32_t ph = v.phase[i];
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-            const uint32x4_t offsets = { 0u, inc, 2u * inc, 3u * inc };
-            uint32x4_t fraction = vshlq_u32 (vaddq_u32 (vdupq_n_u32 (ph), offsets), vdupq_n_s32 ((int) fracShift));
-            const uint32x4_t stride = vdupq_n_u32 ((4u * inc) << fracShift);
+            // Four consecutive sample phases. Unsigned arithmetic wraps at one cycle.
+            const uint32x4_t lanes = { 0u, 1u, 2u, 3u };
+            uint32x4_t phases = vmlaq_u32 (vdupq_n_u32 (ph), lanes, vdupq_n_u32 (inc));
+            const uint32x4_t stride = vshlq_n_u32 (vdupq_n_u32 (inc), 2);
             const int vectorFrames = n & ~3;
             // Each iteration already renders four samples. Keep one copy of the tap kernel in L1.
 #pragma GCC unroll 1
             for (int j = 0; j < vectorFrames; j += 4)
             {
-                const uintptr_t addr0 = reinterpret_cast<uintptr_t> (seg + 2 * (ph >> shift)); ph += inc;
-                const uintptr_t addr1 = reinterpret_cast<uintptr_t> (seg + 2 * (ph >> shift)); ph += inc;
-                const uintptr_t addr2 = reinterpret_cast<uintptr_t> (seg + 2 * (ph >> shift)); ph += inc;
-                const uintptr_t addr3 = reinterpret_cast<uintptr_t> (seg + 2 * (ph >> shift)); ph += inc;
-                const float32x4_t f = vcvtq_n_f32_u32 (fraction, 32);
-                fraction = vaddq_u32 (fraction, stride);
-                const Interpolation wave = fourTaps (addr0, addr1, addr2, addr3, f);
+                const Interpolation wave = fourTaps (seg, phases, vdupq_n_s32 (-int (shift)), vdupq_n_s32 (int (fracShift)));
+                phases = vaddq_u32 (phases, stride);
                 const float32x4_t sample = vmlaq_f32 (wave.value, vld1q_f32 (morph + j), wave.difference);
                 float32x4x2_t pair = vld2q_f32 (lr + 2 * j);
-                pair.val[0] = vmlaq_n_f32 (pair.val[0], sample, gl);
-                pair.val[1] = vmlaq_n_f32 (pair.val[1], sample, gr);
+                // Use the scalar gains as NEON lanes. Otherwise GCC spills both to
+                // the stack and reloads them for each group of four samples.
+                asm ("vmla.f32 %q0, %q2, %y3\n\t"
+                     "vmla.f32 %q1, %q2, %y4"
+                     : "+&w" (pair.val[0]), "+w" (pair.val[1])
+                     : "w" (sample), "t" (gl), "t" (gr));
                 vst2q_f32 (lr + 2 * j, pair);
             }
+            // Lane zero now points at the first remaining frame, or the next block.
+            ph = vgetq_lane_u32 (phases, 0);
             const float32x2_t pan = { gl, gr };
             for (int j = vectorFrames; j < n; ++j)
             {
