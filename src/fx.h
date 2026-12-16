@@ -29,31 +29,31 @@
 #define REVERIE_AUDIO_SECTION_NAME(place) ".text.sorted.reverie." #place
 #define REVERIE_AUDIO_SECTION(place) __attribute__((section (REVERIE_AUDIO_SECTION_NAME (place))))
 #define REVERIE_AUDIO_CODE(function) REVERIE_AUDIO_SECTION (REVERIE_PLACE_##function)
-#define REVERIE_PLACE_handle 10
-#define REVERIE_PLACE_renderPairIntoMix 11
-#define REVERIE_PLACE_requestPaint 12
+#define REVERIE_PLACE_renderPairIntoMix 10
+#define REVERIE_PLACE_limit 11
+#define REVERIE_PLACE_handle 12
 #define REVERIE_PLACE_noteOn 13
-#define REVERIE_PLACE_voiceModulation 14
-#define REVERIE_PLACE_addStereoAir 15
-#define REVERIE_PLACE_routeMotion 16
+#define REVERIE_PLACE_addStereoAir 14
+#define REVERIE_PLACE_finishOutput 15
+#define REVERIE_PLACE_voiceModulation 16
 #define REVERIE_PLACE_fillVoicePan 17
-#define REVERIE_PLACE_pluginProcess 18
-#define REVERIE_PLACE_control 19
+#define REVERIE_PLACE_prepareShortPan 18
+#define REVERIE_PLACE_pluginProcess 19
 #define REVERIE_PLACE_delayProcess 20
-#define REVERIE_PLACE_renderStereoMix 21
-#define REVERIE_PLACE_finishOutput 22
-#define REVERIE_PLACE_tick 23
-#define REVERIE_PLACE_derive 24
-#define REVERIE_PLACE_renderIntoMix 25
+#define REVERIE_PLACE_control 21
+#define REVERIE_PLACE_sinesOfPhases 22
+#define REVERIE_PLACE_renderStereoMix 23
+#define REVERIE_PLACE_tick 24
+#define REVERIE_PLACE_render 25
 #define REVERIE_PLACE_renderVoice 26
-#define REVERIE_PLACE_render 27
-#define REVERIE_PLACE_sinesOfPhases 28
-#define REVERIE_PLACE_sharedMotionPoint 29
-#define REVERIE_PLACE_playAudition 30
-#define REVERIE_PLACE_tellHost 31
-#define REVERIE_PLACE_limit 32
-#define REVERIE_PLACE_groupedShortPan 33
-#define REVERIE_PLACE_prepareShortPan 34
+#define REVERIE_PLACE_playAudition 27
+#define REVERIE_PLACE_derive 28
+#define REVERIE_PLACE_routeMotion 29
+#define REVERIE_PLACE_requestPaint 30
+#define REVERIE_PLACE_sharedMotionPoint 31
+#define REVERIE_PLACE_groupedShortPan 32
+#define REVERIE_PLACE_tellHost 33
+#define REVERIE_PLACE_renderIntoMix 34
 #define REVERIE_PLACE_reverbControl 35
 #define REVERIE_PLACE_end 99
 #else

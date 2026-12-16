@@ -504,6 +504,14 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
+### SP-16 note-on copies and code order
+
+The ARMv7 note-on handler no longer clears its Chord Glide list through libc. Every entry is written before it is read, so the list starts uninitialized. A stolen voice's 176-byte render state now moves to its steal fade with two NEON block transfers instead of a call to `memcpy`. Both edits change the size of the note-on handler, so the order of the placed audio functions was chosen again. Recorded data and instruction traces of 13 measured callbacks were replayed through the same cache model. Every order that was rebuilt matched its replay exactly.
+
+Against the previous build (`2d1cc0f94c3c5750b60ef28a6d6edab26417d30d8a9165dd309a6fb074b340e8`), this candidate (`565b011d6e44a56025c5c948c7588faf84b407bb5a8152981757dbb8d9790967`) rendered the same stereo samples in every scene. The full fingerprint list (factory presets included), the reverb and wave-level tests, the ten panel captures and the conformance report all matched. Mean guest instructions fell in 7 of the 17 benchmarks and peaks fell in 6. The other workloads stayed level and none rose. In the passage, the 64 follow-up strikes peaked at 414,091 instead of 415,970. 204 of the 3,467 blocks fell, and the other 3,263, which start no notes, stayed level.
+
+On the dense second strike, instructions fell from 375,065 to 373,136. Modeled L1 data misses fell from 6,769 to 6,758 on the short stack layout and from 6,772 to 6,762 on the long one. Instruction misses fell from 242 to 211. In the burst, data misses fell from 6,778 to 6,769 and from 6,763 to 6,755. In the offset strike they fell from 6,700 to 6,681 and from 6,696 to 6,677. At callback 128 of ten unit scenes, no data-miss or instruction-miss count rose. `hit-default` touches one more data line: the handler's constants now occupy two lines, where the shared libc stub took one. Its data misses still fell, by 11. A glide list filled with a nonzero pattern left all 81 fingerprints unchanged, while copying 21 or 16 of the 22 doublewords failed 13. A physical SP-16 has not been timed, and the change has not been listened to on one.
+
 ### SP-16 pan rows, gain interleave and diffuser coefficient
 
 The ARMv7 voice renderer keeps 32 shared stereo pan rows instead of 16. On dense chord hits the smaller cache evicted rows that the next voices needed again, and those rows were rebuilt in new slots. The four-stream renderer now interleaves its left and right stream gains with one in-place VZIP. The reverb diffusers read their coefficient from padding in the reverb object, set when the effect is prepared. As a literal in the code, it sat on a line in the same cache set as the wavetables, so it was fetched again every callback.

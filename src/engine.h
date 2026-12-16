@@ -332,7 +332,12 @@ public:
         // Only its notes that sound and are still held slide; the rest of it (notes yet to strum, notes let go) is
         // replaced. With Latch, every other latched chord lets go.
         int reused = 0;
+#if defined(REVERIE_SP16) && defined(__arm__)
+        // Every read below follows a write, so the list needs no clearing call on the unit.
+        Voice* glideFrom[maxChordNotes];
+#else
         Voice* glideFrom[maxChordNotes] {};
+#endif
         if (glideTime > 0.0f || slideHeld)
         {
             uint32_t held = 0;
@@ -1181,6 +1186,26 @@ private:
     }
 #endif
 
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // The render state is 22 doublewords. Two block transfers copy it in line; the struct
+    // assignment called libc's memcpy.
+    static void copyRenderState (VoiceRenderState& to, const VoiceRenderState& from)
+    {
+        static_assert (sizeof (VoiceRenderState) == 176 && alignof (VoiceRenderState) >= 8);
+        using Bytes = char[sizeof (VoiceRenderState)];
+        const char* source = reinterpret_cast<const char*> (&from);
+        char* target = reinterpret_cast<char*> (&to);
+        asm ("vldmia %0!, {d16-d31}\n\t"
+             "vstmia %1!, {d16-d31}\n\t"
+             "vldmia %0, {d16-d21}\n\t"
+             "vstmia %1, {d16-d21}"
+             : "+r" (source), "+r" (target), "=m" (*reinterpret_cast<Bytes*> (&to))
+             : "m" (*reinterpret_cast<const Bytes*> (&from))
+             : "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23",
+               "d24", "d25", "d26", "d27", "d28", "d29", "d30", "d31");
+    }
+#endif
+
     // A stolen voice's sound, ramped to silence by the end of the next tick, in a free slot (a busy one is never
     // taken: with all of them fading, the voice stops at once). On a tick's first sample that tick has yet to run and
     // count down: the ramp is 32 samples, over it and the next.
@@ -1195,12 +1220,12 @@ private:
         // The incoming note can use the old fade slot's short-span storage.
         const uint8_t spare = f.shortPanSlot;
         releasePan (f.pan);
-#endif
-        f = v;
-#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        copyRenderState (f, v);
         v.pan = nullptr;
         v.shortPanSlot = spare;
         v.shortPan = ShortPan::empty;
+#else
+        f = v;
 #endif
         const float samples = (float) (2 * tickSize - tickPos);
         f.ampStep = -v.ampNow / samples;
