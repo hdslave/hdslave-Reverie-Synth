@@ -858,6 +858,9 @@ public:
     void prepare (float sampleRate)
     {
         rate = sampleRate;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        diffuserGain = 0.62f;
+#endif
         clean = false;
         reset();
         const float scale = rate / 48000.0f;
@@ -1190,6 +1193,11 @@ private:
         const float preFraction = predelay - (float) preOffset;
         float m[lines];
         for (int j = 0; j < lines; ++j) m[j] = mod[j];
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        const float diffusion = diffuserGain;
+#else
+        constexpr float diffusion = 0.62f;
+#endif
         for (int i = 0; i < n; ++i)
         {
             // input: high-passed, delayed, diffused (the shimmer joins it)
@@ -1204,9 +1212,9 @@ private:
                 {
                     float* b = dbuf[c][k];
                     const float delayed = b[i];
-                    const float v = x + 0.62f * delayed;
+                    const float v = x + diffusion * delayed;
                     b[i] = v;
-                    x = delayed - 0.62f * v;
+                    x = delayed - diffusion * v;
                 }
                 in[c] = x * inputGain;
             }
@@ -1327,6 +1335,9 @@ private:
     static constexpr float diffMs[2][diffusers] = { { 4.77f, 3.59f, 12.73f }, { 4.31f, 3.11f, 11.23f } };
     float rate = 48000.0f;
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // The diffusers' coefficient, set in prepare(). It fills padding ahead of the aligned tap table, on a
+    // line the reverb reads anyway; as a literal in the code it shared a cache set with the wavetables.
+    float diffuserGain;
     // The underlying rings can move only in prepare(). Store their byte
     // addresses and wrap masks in the same lane order as the feedback taps.
     alignas (16) uintptr_t feedbackAddresses[lines] {};

@@ -1456,9 +1456,14 @@ private:
     }
 
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-    static constexpr int panCacheSize = 16;
+    // Thirty-two entries hold the rows a chord replacement keeps live at once. With sixteen they evicted each
+    // other, and the evicted rows were built again as duplicates. The sixteen spare bytes after the cache keep
+    // every later member, and the plug-in's fields after the engine, at the same place within a 32-byte cache
+    // line. Nothing reads them, so they have no initializer: one would lengthen the plug-in's constructor and
+    // move the oscillator code that follows it.
+    static constexpr int panCacheSize = 32;
     alignas (16) PanGains pans[2 * maxVoices];
-    uint8_t panCache[panCacheSize] {}, panRefs[2 * maxVoices] {};
+    uint8_t panCache[panCacheSize] {}, lineSpacing[16], panRefs[2 * maxVoices] {};
     uint64_t freePans = 0;
 
     void releasePan (const PanGains* pan)
@@ -2139,11 +2144,11 @@ private:
         if (! panIsPrepared && ! pan && fast::neonMatchesScalar (fpMode))
         {
             const float32x2_t gain = vld1_dup_f32 (v.oscGain + o);
-            const float32x4_t left = vmulq_lane_f32 (vld1q_f32 (v.pan->left + first), gain, 0);
-            const float32x4_t right = vmulq_lane_f32 (vld1q_f32 (v.pan->right + first), gain, 0);
-            const float32x4x2_t pairs = vzipq_f32 (left, right);
-            firstGains = pairs.val[0];
-            lastGains = pairs.val[1];
+            firstGains = vmulq_lane_f32 (vld1q_f32 (v.pan->left + first), gain, 0);
+            lastGains = vmulq_lane_f32 (vld1q_f32 (v.pan->right + first), gain, 0);
+            // One VZIP interleaves the two registers in place: the first two streams' left and right gains,
+            // then the last two. The intrinsic copies both registers and zips twice.
+            asm ("vzip.32 %q0, %q1" : "+w" (firstGains), "+w" (lastGains));
         }
         else
         {

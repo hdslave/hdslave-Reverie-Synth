@@ -504,6 +504,14 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
+### SP-16 pan rows, gain interleave and diffuser coefficient
+
+The ARMv7 voice renderer keeps 32 shared stereo pan rows instead of 16. On dense chord hits the smaller cache evicted rows that the next voices needed again, and those rows were rebuilt in new slots. The four-stream renderer now interleaves its left and right stream gains with one in-place VZIP. The reverb diffusers read their coefficient from padding in the reverb object, set when the effect is prepared. As a literal in the code, it sat on a line in the same cache set as the wavetables, so it was fetched again every callback.
+
+Against the previous build (`f0d193422e6202f6e2481754bff8c8e46908c4b30df05b471ece827d091344b6`), this candidate (`2d1cc0f94c3c5750b60ef28a6d6edab26417d30d8a9165dd309a6fb074b340e8`) lowers mean and peak Cortex-A9 QEMU guest instructions in 13 of the 17 benchmarks. `pad`, `layered` and `hit-default` stay level, and `split-7f` keeps its 350,730 peak while its mean falls. No count rose, and every scene rendered the same stereo samples. Every block of the 3,467-block passage improved, by at least 144 instructions, with the 64 follow-up strikes peaking at 415,970 instead of 417,020. The full fingerprint list, factory presets included, and the ten panel captures matched the previous build. The 24 pad replays were not run for this build.
+
+On both stack layouts the dense second strike fell from 378,137 to 375,065 instructions and from 246 to 242 modeled L1 instruction misses. Data misses fell from 6,835 to 6,769 on the short layout and from 6,836 to 6,772 on the long one. Distinct data lines fell from 2,977 to 2,963, so at least 1,939 fills are needed with 1,024 resident lines. In the burst, data misses fell from 6,866 to 6,778 and from 6,851 to 6,763, and in the offset strike from 6,710 to 6,700 and from 6,706 to 6,696. A physical SP-16 has not been timed, and the change has not been listened to on one.
+
 ### SP-16 paired voice buffers
 
 When two voices share the low-pass mixer, the ARMv7 renderer now clears their temporary stereo buffer eight frames at a time using 32-byte NEON stores. When an event splits a tick, the second voice still starts immediately after the first voice's samples. The final store can extend into unused space in the buffer. A check at every span length from 1 through 16 found both guard regions intact.
