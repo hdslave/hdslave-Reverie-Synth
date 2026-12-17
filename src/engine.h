@@ -238,6 +238,9 @@ public:
         freePans = ~uint64_t (0) >> (64 - 2 * maxVoices);
 #endif
         fadingSlots = fadesNextTick = fadesFollowingTick = 0;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        aheadLeft = 0, byVoiceAfter = 0;
+#endif
         wokeAt = ~0ull;
         dirty = true, smoothing = false;
         derive();
@@ -490,8 +493,9 @@ public:
     {
         while (frames > 0)
         {
-            if (tickPos == 0) tick();
             const int n = (int) std::min<uint32_t> (frames, (uint32_t) (tickSize - tickPos));
+            if (tickPos == 0 && tick (left, right, frames))
+                goto run_fx; // its voices were mixed ahead
             // The clocks and output ramp still run while the synth sleeps.
             if (!quiet() || fadingSlots != 0)
                 renderVoices (left, right, n);
@@ -500,6 +504,7 @@ public:
                 std::fill (left, left + n, 0.0f);
                 std::fill (right, right + n, 0.0f);
             }
+        run_fx:
             if (fxAwake)
             {
 #ifdef REVERIE_SP16
@@ -891,10 +896,16 @@ private:
 #if defined(REVERIE_SP16) && defined(__arm__)
     const WaveBank* waveBank = nullptr;
     float motionPathX = 0.0f, motionPathY = 0.0f;
-    MotionRoutes motionPoints[maxChordNotes * (maxChordNotes + 1) / 2] {};
-    static_assert (sizeof (motionPoints) / sizeof (motionPoints[0]) <= 64, "one bit per chord position");
-    uint64_t motionPointsReady = 0;
-    float motionTickPhase = 0.0f;
+    // One tick's Motion routes for each chord position. Rendering voice by voice keeps one of these for each tick.
+    struct MotionCache
+    {
+        MotionRoutes points[maxChordNotes * (maxChordNotes + 1) / 2];
+        uint32_t ready[2];
+        float tickPhase;
+    };
+    static_assert (sizeof (MotionCache::points) / sizeof (MotionCache::points[0]) <= 64, "one bit per chord position");
+    MotionCache motionCache {};
+    MotionCache* motionNow = &motionCache; // the tick the controls run for
 
     __attribute__((noinline))
     REVERIE_AUDIO_CODE (sharedMotionPoint) MotionRoutes& sharedMotionPoint (int size, int index)
@@ -902,15 +913,17 @@ private:
         // Free-running Motion has one point for each position in a chord of a given size.
         // Sizes are 1 through maxChordNotes. Unsigned division by two needs no sign correction.
         const int slot = index == 0 || sh.spreadPath == 0.0f ? 0 : unsigned (size) * (size - 1) / 2 + index;
-        const uint64_t bit = uint64_t (1) << slot;
-        MotionRoutes& point = motionPoints[slot];
-        if ((motionPointsReady & bit) == 0)
+        MotionCache& cache = *motionNow;
+        const uint32_t bit = 1u << (slot & 31);
+        uint32_t& word = cache.ready[slot >> 5];
+        MotionRoutes& point = cache.points[slot];
+        if ((word & bit) == 0)
         {
-            if (motionPointsReady == 0)
-                motionTickPhase = (float) (motionPhase - fast::floorPhase (motionPhase));
+            if ((cache.ready[0] | cache.ready[1]) == 0)
+                cache.tickPhase = (float) (motionPhase - fast::floorPhase (motionPhase));
             const float place = slot == 0 ? 0.0f : sh.spreadPath * (float) index / (float) size;
             float x, y;
-            motionPoint (sh.motion, motionTickPhase + place, x, y);
+            motionPoint (sh.motion, cache.tickPhase + place, x, y);
             routeMotion (point, x, y);
             // The Motion panel follows the origin of the path.
             if (slot == 0)
@@ -918,7 +931,7 @@ private:
                 motionPathX = x;
                 motionPathY = y;
             }
-            motionPointsReady |= bit;
+            word |= bit;
         }
         return point;
     }
@@ -1289,8 +1302,37 @@ private:
     }
 
     // --- The control tick ------------------------------------------------------------------------------------------
-    REVERIE_AUDIO_CODE (tick) void tick()
+    // Returns true when this tick's voices are already in left and right: mixed ahead, a whole tick of them.
+    REVERIE_AUDIO_CODE (tick) __attribute__((noinline)) bool tick ([[maybe_unused]] float* left,
+                                                                   [[maybe_unused]] float* right,
+                                                                   [[maybe_unused]] uint32_t frames)
     {
+        int active = 0;
+        [[maybe_unused]] float newestFilter = 0.0f;
+        bool mixed = false;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        if (__builtin_expect (aheadLeft > 0, false))
+        {
+            --aheadLeft;
+            active = ahead.active;
+            newestFilter = ahead.newestFilter[aheadAt++];
+            mixed = true;
+            goto tick_end;
+        }
+        if (frames >= 2 * tickSize && activeCount >= byVoiceMinimum && now >= byVoiceAfter)
+        {
+            const int ticks = renderByVoice (left, right, (int) std::min<uint32_t> (frames / tickSize, byVoiceTicks), ahead);
+            if (ticks > 0)
+            {
+                aheadLeft = ticks - 1, aheadAt = 1;
+                active = ahead.active;
+                newestFilter = ahead.newestFilter[0];
+                mixed = true;
+                goto tick_end;
+            }
+            if (ticks < 0) byVoiceAfter = now + frames; // a voice may end: tick by tick for the rest of this span
+        }
+#endif
         fadingSlots = fadesNextTick;
         fadesNextTick = fadesFollowingTick;
         fadesFollowingTick = 0;
@@ -1305,7 +1347,7 @@ private:
             }
             volumeNow = target[ParamId::volume], volumeStep = 0.0f;
             advanceClocks();
-            return;
+            return false;
         }
         // The knobs, smoothed (about 20 ms), and what they mean worked out again while any moves.
         if (dirty || smoothing)
@@ -1328,18 +1370,7 @@ private:
         }
         else if (stale)
             derive(), stale = false;
-        advanceClocks();
-        {
-            float px = 0.0f, py = 0.0f; // the path's own point, for the page
-#if defined(REVERIE_SP16) && defined(__arm__)
-            sharedMotionPoint (1, 0);
-            px = motionPathX, py = motionPathY;
-#else
-            motionPoint (sh.motion, (float) (motionPhase - fast::floorPhase (motionPhase)), px, py);
-#endif
-            tel->pathX.store (std::clamp (sh.mx + sh.depth * px, -1.0f, 1.0f), std::memory_order_relaxed);
-            tel->pathY.store (std::clamp (sh.my + sh.depth * py, -1.0f, 1.0f), std::memory_order_relaxed);
-        }
+        tickClocks();
 
         // Latch turned off: latched chords whose pads are up let go.
         if (mayHaveLatchedVoices && target[ParamId::latch] < 0.5f)
@@ -1358,26 +1389,30 @@ private:
                 && (newestVoice == nullptr || v.born > newestVoice->born || (v.born == newestVoice->born && v.index < newestVoice->index)))
                 newestVoice = &v;
         if (mayHaveFollowers) followChords();
-        int active = 0;
-        const uint32_t fpMode = scalarFpMode();
-        for (auto& v : voices)
         {
-            if (! v.active) continue;
-            if (v.waitTicks > 0)
+            const uint32_t fpMode = scalarFpMode();
+            for (auto& v : voices)
             {
-                ++active;
-                ++v.ticks;
-                if (--v.waitTicks != 0) continue;
-                v.ticks = 0;
-                if (v.gated) begin (v); // one let go while it waited is already falling with its chord
-                control (v, true, fpMode);
-                continue;
+                if (! v.active) continue;
+                if (v.waitTicks > 0)
+                {
+                    ++active;
+                    ++v.ticks;
+                    if (--v.waitTicks != 0) continue;
+                    v.ticks = 0;
+                    if (v.gated) begin (v); // one let go while it waited is already falling with its chord
+                    control (v, true, fpMode);
+                    continue;
+                }
+                // (A note let go on the sample it struck, on this tick's, waits for this first tick before counting.)
+                if (v.releaseIn > 0 && v.ticks > 0 && --v.releaseIn == 0) v.releaseNow();
+                control (v, false, fpMode);
+                if (v.active) ++active;
             }
-            // (A note let go on the sample it struck, on this tick's, waits for this first tick before counting.)
-            if (v.releaseIn > 0 && v.ticks > 0 && --v.releaseIn == 0) v.releaseNow();
-            control (v, false, fpMode);
-            if (v.active) ++active;
         }
+        newestFilter = newestVoice != nullptr ? newestVoice->flt.level : 0.0f;
+
+    tick_end:
         activeCount = active;
 
         // Effects
@@ -1395,7 +1430,7 @@ private:
         {
 #ifdef REVERIE_SP16
             phaser.control (smooth[ParamId::phaserMix], smooth[ParamId::phaserRate], smooth[ParamId::phaserFeedback],
-                            smooth[ParamId::phaserEnv], newestVoice != nullptr ? newestVoice->flt.level : 0.0f);
+                            smooth[ParamId::phaserEnv], newestFilter);
 #endif
             if (active == 0 && tickPeak < 2e-6f)
             {
@@ -1411,11 +1446,27 @@ private:
         }
         tel->peak.store (tickPeak, std::memory_order_relaxed);
         tickPeak = 0.0f;
+        return mixed;
+    }
+
+    // The clocks for a new tick, and the Motion path's own point for the page.
+    void tickClocks()
+    {
+        advanceClocks();
+        float px = 0.0f, py = 0.0f;
+#if defined(REVERIE_SP16) && defined(__arm__)
+        sharedMotionPoint (1, 0);
+        px = motionPathX, py = motionPathY;
+#else
+        motionPoint (sh.motion, (float) (motionPhase - fast::floorPhase (motionPhase)), px, py);
+#endif
+        tel->pathX.store (std::clamp (sh.mx + sh.depth * px, -1.0f, 1.0f), std::memory_order_relaxed);
+        tel->pathY.store (std::clamp (sh.my + sh.depth * py, -1.0f, 1.0f), std::memory_order_relaxed);
     }
 
     // The beat clock (the song's place while it plays, worked out for this tick's sample from the host's last
     // position; running on at the tempo while it is stopped) and Motion's own (free, or the beats when synced).
-    void advanceClocks()
+    __attribute__((noinline)) void advanceClocks()
     {
         if (songPlaying) beatClock = hostBeats + (double) (now - hostAt) * tempo / 60.0 / (double) rate;
         else beatClock += tempo / 60.0 * (double) tickSize / (double) rate;
@@ -1431,7 +1482,7 @@ private:
         }
         if (motionPhase > 1e6) motionPhase -= fast::floorPhase (motionPhase);
 #if defined(REVERIE_SP16) && defined(__arm__)
-        motionPointsReady = 0;
+        motionNow->ready[0] = motionNow->ready[1] = 0;
 #endif
     }
 
@@ -1512,7 +1563,7 @@ private:
 #endif
 #if defined(REVERIE_SP16) && defined(__arm__)
         // A note can wake the engine between ticks, with a freshly derived shape or spread.
-        motionPointsReady = 0;
+        motionNow->ready[0] = motionNow->ready[1] = 0;
 #endif
         using namespace ParamId;
         const float* p = smooth;
@@ -2580,7 +2631,8 @@ private:
             renderOscillator<0> (voice, o, lr, n, pan);
     }
 
-    REVERIE_AUDIO_CODE (renderIntoMix) __attribute__((noinline)) void renderIntoMix (VoiceRenderState& voice, float* output, float* air, uint32_t fpMode, int n)
+    // Never cloned: a copy specialized for renderByVoice's whole ticks would share this placed section, which GCC refuses.
+    REVERIE_AUDIO_CODE (renderIntoMix) __attribute__((noinline, noclone)) void renderIntoMix (VoiceRenderState& voice, float* output, float* air, uint32_t fpMode, int n)
     {
         alignas (16) float lr[2 * tickSize];
         fast::clear (lr, 2 * tickSize);
@@ -2699,7 +2751,7 @@ private:
         b.airNow = std::max (0.0f, vget_lane_f32 (amount, 1));
     }
 
-    REVERIE_AUDIO_CODE (renderPairIntoMix) void renderPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, float* output, float* air, uint32_t fpMode, int n)
+    REVERIE_AUDIO_CODE (renderPairIntoMix) __attribute__((noinline, noclone)) void renderPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, float* output, float* air, uint32_t fpMode, int n)
     {
         alignas (32) float lrA[4 * tickSize];
         // A chord or automation event can split a tick after any sample.
@@ -2788,6 +2840,316 @@ private:
             right[j] = output[2 * j + 1];
         }
         return breathing;
+    }
+
+    // A dense voice set renders up to four whole ticks voice by voice: one voice's controls and samples for a tick,
+    // then for its next tick, then the next voice. Its wavetable lines and its record stay in the data cache from tick
+    // to tick; tick by tick, the other voices evicted them in between. Every sample still adds the voices and then
+    // the fades in their slot order, each control takes the random draws it would take tick by tick, and the
+    // effects then run tick by tick. Anything that could change which voices sound within the ticks (a voice that
+    // may end, a note let go early, a moving knob) keeps the tick-by-tick path. Returns the ticks rendered: 0 to
+    // try again on a later tick, -1 when a voice may end.
+    static constexpr int byVoiceTicks = 4, byVoiceMinimum = 16;
+    // What the ticks mixed ahead still need for the rest of their control ticks.
+    struct Ahead
+    {
+        float newestFilter[byVoiceTicks];
+        int active;
+    };
+    Ahead ahead {};
+    int aheadAt = 0, aheadLeft = 0; // the ticks mixed ahead that tick() has not finished yet
+    uint64_t byVoiceAfter = 0; // tick by tick until this sample, after a voice that may end
+
+    // A letting-go voice's envelope reaches idle within `ticks` control ticks (the voice would end).
+    __attribute__((noinline, cold)) bool endsWithin (Envelope amp, int ticks) const
+    {
+        for (int t = 0; t < ticks; ++t)
+        {
+            amp.step (sh.amp);
+            if (amp.stage == Envelope::idle) return true;
+        }
+        return false;
+    }
+
+    // A strummed voice's tick while it waits for its turn, as tick() counts it; true on the tick it starts.
+    __attribute__((noinline, cold)) static bool wake (Voice& v)
+    {
+        ++v.ticks;
+        if (--v.waitTicks != 0) return false;
+        v.ticks = 0;
+        if (v.gated) begin (v);
+        return true;
+    }
+    static_assert (byVoiceTicks >= 2 && byVoiceTicks <= 4, "two to four ticks voice by voice");
+
+    REVERIE_AUDIO_CODE (renderByVoice) __attribute__((noinline)) int renderByVoice (float* left, float* right, int ticks, Ahead& ahead)
+    {
+        const uint32_t fpMode = scalarFpMode();
+        const uintptr_t l = reinterpret_cast<uintptr_t> (left), r = reinterpret_cast<uintptr_t> (right);
+        if (! fxAwake || dirty || smoothing || stale || mayHaveFollowers
+            || (mayHaveLatchedVoices && target[ParamId::latch] < 0.5f) || ! fast::neonMatchesScalar (fpMode)
+            || ! (sh.lfoInc >= 0.0f) || (l < r ? r - l : l - r) < (uintptr_t) (ticks * tickSize) * sizeof (float))
+            return 0;
+        uint32_t waiting = 0;
+        int count = 0;
+        uint8_t activeSlots[maxVoices];
+        // Each tick's voices that take their controls (a strummed voice waits for its turn), and those whose LFO
+        // wraps in it and so draws a new target. Bit positions are dense indices 0..count-1.
+        uint32_t startsAt[byVoiceTicks] {}, wraps[byVoiceTicks] {};
+        uint32_t anyWrap = 0;
+        const float lfoInc = sh.lfoInc;
+        const float safeLfo = 0.99999f - (float) ticks * lfoInc;
+        // The newest voice that sounds from each tick on: the latest born, then the lowest chord position, then the
+        // first slot, as tick() picks it.
+        const Voice* newestFrom[byVoiceTicks] {};
+        const auto newer = [] (const Voice& v, const Voice* best)
+        {
+            return best == nullptr || v.born > best->born || (v.born == best->born && v.index < best->index)
+                   || (v.born == best->born && v.index == best->index && &v < best);
+        };
+        for (int i = 0; i < maxVoices; ++i)
+        {
+            const Voice& v = voices[i];
+            if (! v.active) continue;
+            if (v.choking || v.releaseIn > 0) return -1;
+            if (__builtin_expect (! v.gated, false))
+            {
+                if (v.waitTicks > 0 || endsWithin (v.amp, ticks)) return -1;
+            }
+            const uint32_t bit = 1u << count;
+            activeSlots[count++] = (uint8_t) i;
+            int from = 0;
+            if (__builtin_expect (v.waitTicks > 0, false))
+            {
+                waiting |= bit;
+                from = v.waitTicks > 1 ? v.waitTicks - 1 : 0;
+                if (from >= ticks) continue;
+            }
+            // Visiting voices in ascending slot order means &v > best always.
+            const Voice*& best = newestFrom[from];
+            if (best == nullptr || v.born > best->born || (v.born == best->born && v.index < best->index))
+                best = &v;
+            startsAt[from] |= bit;
+            if (__builtin_expect (v.lfoPhase >= safeLfo, false))
+            {
+                float phase = v.lfoPhase;
+                for (int t = from; t < ticks; ++t)
+                {
+                    phase += lfoInc;
+                    if (phase >= 1.0f) phase -= 1.0f, wraps[t] |= bit, anyWrap = 1;
+                }
+            }
+        }
+        if (count < byVoiceMinimum) return -1;
+
+        // Each tick's clocks, steal fades and newest voice, as tick() works them out.
+        // Fades survive at most two ticks (fadesNextTick, then fadesFollowingTick).
+        double clocks[byVoiceTicks];
+        const uint32_t fades0 = fadesNextTick;
+        const uint32_t fades1 = ticks > 1 ? fadesFollowingTick : 0;
+        fadingSlots = ticks > 2 ? 0 : (ticks == 2 ? fadesFollowingTick : fadesNextTick);
+        fadesNextTick = ticks == 1 ? fadesFollowingTick : 0;
+        fadesFollowingTick = 0;
+        const Voice* newest[byVoiceTicks];
+        alignas (32) MotionCache later[byVoiceTicks - 1];
+        const bool staticMotion = sh.depth == 0.0f;
+        MotionCache* motionAt[byVoiceTicks];
+        const uint64_t first = now;
+        for (int t = 0; t < ticks; ++t)
+        {
+            now = first + (uint64_t) (t * tickSize); // the beat clock follows the song from this sample
+            MotionCache* mc = (t == 0 || staticMotion) ? &motionCache : &later[t - 1];
+            motionAt[t] = mc;
+            motionNow = mc;
+            tickClocks();
+            clocks[t] = beatClock;
+            const Voice* best = t == 0 ? nullptr : newest[t - 1];
+            if (newestFrom[t] != nullptr && newer (*newestFrom[t], best)) best = newestFrom[t];
+            newest[t] = best;
+        }
+        now = first;
+
+        // Where each control starts in the random sequence: tick by tick, every sounding voice in slot order takes
+        // a new LFO target when its LFO wraps, then two drift values.
+        uint32_t seeds[byVoiceTicks][maxVoices];
+        Rng draws = rng;
+        if (waiting == 0 && anyWrap == 0)
+        {
+            for (int t = 0; t < ticks; ++t)
+                for (int k = 0; k < count; ++k)
+                {
+                    seeds[t][k] = draws.s;
+                    draws.next(), draws.next();
+                }
+        }
+        else
+        {
+            uint32_t drawing = 0;
+            for (int t = 0; t < ticks; ++t)
+            {
+                drawing |= startsAt[t];
+                const uint32_t wrapping = wraps[t];
+                if (wrapping == 0)
+                {
+                    uint32_t m = drawing;
+                    for (int k = 0; m != 0; ++k, m >>= 1)
+                        if (m & 1u)
+                        {
+                            seeds[t][k] = draws.s;
+                            draws.next(), draws.next();
+                        }
+                }
+                else
+                    for (uint32_t m = drawing; m != 0; m &= m - 1)
+                    {
+                        const int k = __builtin_ctz (m);
+                        seeds[t][k] = draws.s;
+                        if ((wrapping >> k) & 1u) draws.next();
+                        draws.next(), draws.next();
+                    }
+            }
+        }
+
+        alignas (16) float output[2 * byVoiceTicks * tickSize];
+        alignas (16) float air[byVoiceTicks * tickSize];
+        fast::clear (output, 2 * ticks * tickSize);
+        fast::clear (air, ticks * tickSize);
+        float* const newestFilter = ahead.newestFilter;
+        for (int t = 0; t < ticks; ++t) newestFilter[t] = 0.0f;
+        bool breathing[byVoiceTicks] {};
+        const int last = ticks - 1;
+        const bool sameNewest = newest[0] == newest[last];
+        const auto newestTicks = [&] (const Voice* v) -> uint32_t
+        {
+            if (__builtin_expect (sameNewest, true)) return v == newest[0] ? 0xfu : 0u;
+            uint32_t mask = 0;
+            for (int t = 0; t < ticks; ++t) mask |= (uint32_t) (newest[t] == v) << t;
+            return mask;
+        };
+        const bool followsBeat = sh.retrig && sh.sync; // retriggered, synced Motion reads the beat clock
+        const bool pairFilter = sh.filter == Filter::lp12 || sh.filter == Filter::lp24;
+        for (int k = 0; k < count; k += 2)
+        {
+            Voice& a = voices[activeSlots[k]];
+            Voice* b = k + 1 < count ? &voices[activeSlots[k + 1]] : nullptr;
+            const uint32_t newestA = newestTicks (&a), newestB = newestTicks (b);
+            const bool eitherNewest = (newestA | newestB) != 0;
+            newestVoice = nullptr; // the page shows the last tick's newest voice
+            if (__builtin_expect (b != nullptr && pairFilter && a.waitTicks == 0 && b->waitTicks == 0, true))
+            {
+                for (int t = 0; t < ticks; ++t)
+                {
+                    motionNow = motionAt[t];
+                    if (__builtin_expect (followsBeat, false)) beatClock = clocks[t];
+                    if (__builtin_expect (eitherNewest && t == last, false)) newestVoice = newest[last];
+                    rng.s = seeds[t][k];
+                    control (a, false, fpMode);
+                    rng.s = seeds[t][k + 1];
+                    control (*b, false, fpMode);
+                    if (__builtin_expect (eitherNewest, false))
+                    {
+                        if ((newestA >> t) & 1u) newestFilter[t] = a.flt.level;
+                        if ((newestB >> t) & 1u) newestFilter[t] = b->flt.level;
+                    }
+                    breathing[t] |= a.airNow > 0.0f || a.airStep > 0.0f || b->airNow > 0.0f || b->airStep > 0.0f;
+                    renderPairIntoMix (a, *b, output + 2 * tickSize * t, air + tickSize * t, fpMode, tickSize);
+                }
+            }
+            else
+            {
+                for (int t = 0; t < ticks; ++t)
+                {
+                    motionNow = motionAt[t];
+                    if (__builtin_expect (followsBeat, false)) beatClock = clocks[t];
+                    if (__builtin_expect (eitherNewest && t == last, false)) newestVoice = newest[last];
+                    const bool startA = a.waitTicks > 0;
+                    const bool soundsA = ! startA || wake (a);
+                    if (soundsA)
+                    {
+                        rng.s = seeds[t][k];
+                        control (a, startA, fpMode);
+                        breathing[t] |= a.airNow > 0.0f || a.airStep > 0.0f;
+                    }
+                    bool soundsB = false;
+                    if (b != nullptr)
+                    {
+                        const bool startB = b->waitTicks > 0;
+                        soundsB = ! startB || wake (*b);
+                        if (soundsB)
+                        {
+                            rng.s = seeds[t][k + 1];
+                            control (*b, startB, fpMode);
+                            breathing[t] |= b->airNow > 0.0f || b->airStep > 0.0f;
+                        }
+                    }
+                    if (__builtin_expect (eitherNewest, false))
+                    {
+                        if (soundsA && ((newestA >> t) & 1u)) newestFilter[t] = a.flt.level;
+                        if (soundsB && ((newestB >> t) & 1u)) newestFilter[t] = b->flt.level;
+                    }
+                    float* out = output + 2 * tickSize * t;
+                    float* breath = air + tickSize * t;
+                    if (soundsA && soundsB && pairFilter)
+                        renderPairIntoMix (a, *b, out, breath, fpMode, tickSize);
+                    else
+                    {
+                        if (soundsA) renderIntoMix (a, out, breath, fpMode, tickSize);
+                        if (soundsB) renderIntoMix (*b, out, breath, fpMode, tickSize);
+                    }
+                }
+            }
+        }
+        const uint32_t anyFade = fades0 | fades1;
+        if (anyFade != 0)
+        {
+            const uint32_t fades[2] = { fades0, fades1 };
+            const int fadeTicks = fades1 != 0 ? 2 : 1;
+            for (uint32_t m = anyFade; m != 0;)
+            {
+                const uint32_t bitA = m & -m;
+                m &= m - 1;
+                const uint32_t bitB = m & -m;
+                m &= m - 1;
+                VoiceRenderState& a = fading[__builtin_ctz (bitA)];
+                VoiceRenderState* b = bitB != 0 ? &fading[__builtin_ctz (bitB)] : nullptr;
+                for (int t = 0; t < fadeTicks; ++t)
+                {
+                    const bool soundsA = (fades[t] & bitA) != 0, soundsB = (fades[t] & bitB) != 0;
+                    breathing[t] |= (soundsA && a.airNow > 0.0f) || (soundsB && b->airNow > 0.0f);
+                    float* out = output + 2 * tickSize * t;
+                    float* breath = air + tickSize * t;
+                    if (soundsA && soundsB && a.filterMode == b->filterMode
+                        && (a.filterMode == Filter::lp12 || a.filterMode == Filter::lp24))
+                        renderPairIntoMix (a, *b, out, breath, fpMode, tickSize);
+                    else
+                    {
+                        if (soundsA) renderIntoMix (a, out, breath, fpMode, tickSize);
+                        if (soundsB) renderIntoMix (*b, out, breath, fpMode, tickSize);
+                    }
+                }
+            }
+        }
+        motionNow = &motionCache;
+        beatClock = clocks[ticks - 1];
+        newestVoice = newest[ticks - 1];
+        rng = draws;
+
+        // The ticks' channels and air, in order; render() finishes each tick.
+        for (int t = 0; t < ticks; ++t)
+        {
+            float* tickLeft = left + tickSize * t;
+            float* tickRight = right + tickSize * t;
+            const float* out = output + 2 * tickSize * t;
+            for (int j = 0; j < tickSize; j += 4)
+            {
+                const float32x4x2_t channels = vld2q_f32 (out + 2 * j);
+                vst1q_f32 (tickLeft + j, channels.val[0]);
+                vst1q_f32 (tickRight + j, channels.val[1]);
+            }
+            if (breathing[t]) addStereoAir (tickLeft, tickRight, air + tickSize * t, tickSize);
+        }
+        ahead.active = count;
+        return ticks;
     }
 
     static void filterLp24 (VoiceRenderState& v, float* lr, int n, uint32_t fpMode)
