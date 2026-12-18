@@ -75,20 +75,20 @@ inline void motionPoint (int shape, float t, float& px, float& py)
     const float a = tau * t;
     switch (shape)
     {
-        case Motion::orbit: px = fast::cos (a), py = fast::sin (a); break;
-        case Motion::figure8: px = fast::sin (a), py = 0.75f * fast::sin (2.0f * a); break;
-        case Motion::pendulum: px = fast::sin (a), py = 1.25f * px * px - 0.65f; break;
+        case Motion::orbit: px = fast::cos<true> (a), py = fast::sin<true> (a); break;
+        case Motion::figure8: px = fast::sin<true> (a), py = 0.75f * fast::sin<true> (2.0f * a); break;
+        case Motion::pendulum: px = fast::sin<true> (a), py = 1.25f * px * px - 0.65f; break;
         case Motion::spiral:
         {
             const float r = 0.15f + 0.85f * (1.0f - std::fabs (2.0f * t - 1.0f));
-            px = r * fast::cos (4.0f * a), py = r * fast::sin (4.0f * a);
+            px = r * fast::cos<true> (4.0f * a), py = r * fast::sin<true> (4.0f * a);
             break;
         }
         case Motion::wander:
-            px = 0.55f * fast::sin (a) + 0.3f * fast::sin (3.0f * a + 1.3f) + 0.15f * fast::sin (7.0f * a + 2.1f);
-            py = 0.5f * fast::sin (2.0f * a + 0.7f) + 0.35f * fast::sin (5.0f * a + 2.9f) + 0.15f * fast::sin (9.0f * a + 0.4f);
+            px = 0.55f * fast::sin<true> (a) + 0.3f * fast::sin<true> (3.0f * a + 1.3f) + 0.15f * fast::sin<true> (7.0f * a + 2.1f);
+            py = 0.5f * fast::sin<true> (2.0f * a + 0.7f) + 0.35f * fast::sin<true> (5.0f * a + 2.9f) + 0.15f * fast::sin<true> (9.0f * a + 0.4f);
             break;
-        case Motion::tide: px = 0.35f * fast::sin (3.0f * a), py = fast::sin (a); break;
+        case Motion::tide: px = 0.35f * fast::sin<true> (3.0f * a), py = fast::sin<true> (a); break;
         case Motion::star:
         {
             // a pentagram's five strokes, each eased
@@ -97,11 +97,11 @@ inline void motionPoint (int shape, float t, float& px, float& py)
             float f = s - (float) k;
             f = f * f * (3.0f - 2.0f * f);
             const float a0 = 1.5707963f + tau * 0.4f * (float) k, a1 = a0 + tau * 0.4f;
-            px = fast::cos (a0) + (fast::cos (a1) - fast::cos (a0)) * f;
-            py = fast::sin (a0) + (fast::sin (a1) - fast::sin (a0)) * f;
+            px = fast::cos<true> (a0) + (fast::cos<true> (a1) - fast::cos<true> (a0)) * f;
+            py = fast::sin<true> (a0) + (fast::sin<true> (a1) - fast::sin<true> (a0)) * f;
             break;
         }
-        case Motion::lissajous: px = fast::sin (3.0f * a), py = fast::sin (2.0f * a); break;
+        case Motion::lissajous: px = fast::sin<true> (3.0f * a), py = fast::sin<true> (2.0f * a); break;
         default: px = py = 0.0f; break;
     }
 }
@@ -1282,6 +1282,30 @@ private:
         v.ticks = 0;
         v.drift[0] = rng.bipolar() * 0.5f, v.drift[1] = rng.bipolar() * 0.5f;
         v.startBeat = beatClock;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        static_assert (maxStreams == 8, "two four-lane batches");
+        if (fast::neonMatchesScalar())
+        {
+            const float32x4_t one = vdupq_n_f32 (1.0f);
+            for (int c = 0; c < 2; ++c)
+            {
+                const int base = 4 * c;
+                v.phase[base + 0] = rng.next();
+                const uint32_t w0 = rng.next();
+                v.phase[base + 1] = rng.next();
+                const uint32_t w1 = rng.next();
+                v.phase[base + 2] = rng.next();
+                const uint32_t w2 = rng.next();
+                v.phase[base + 3] = rng.next();
+                const uint32_t w3 = rng.next();
+                const uint32x2_t lo = vset_lane_u32 (w1, vdup_n_u32 (w0), 1);
+                const uint32x2_t hi = vset_lane_u32 (w3, vdup_n_u32 (w2), 1);
+                const uint32x4_t draws = vcombine_u32 (lo, hi);
+                vst1q_f32 (v.wobble + base, vsubq_f32 (vcvtq_n_f32_u32 (vshrq_n_u32 (draws, 8), 23), one));
+            }
+        }
+        else
+#endif
         for (int s = 0; s < maxStreams; ++s)
         {
             v.phase[s] = rng.next();
@@ -1879,18 +1903,68 @@ private:
         const float waveLfo = lfo * sh.lfoWave;
         const float commonRoute = mod[sh.routeIndex[Dest::waves]];
         float wavePosition[2];
+        int waveFrame[2];
+#if defined(__ARM_NEON)
+        if (fast::neonMatchesScalar (fpMode))
+        {
+            const float32x2_t waveMods = vset_lane_f32 (mod[sh.routeIndex[Dest::wave2]],
+                                                        vld1_dup_f32 (&mod[sh.routeIndex[Dest::wave1]]), 1);
+            float32x2_t pos = vadd_f32 (vld1_f32 (sh.pos), vdup_n_f32 (waveLfo));
+            pos = vadd_f32 (vadd_f32 (pos, vdup_n_f32 (commonRoute)), waveMods);
+            pos = vmin_f32 (vmax_f32 (pos, vdup_n_f32 (0.0f)), vdup_n_f32 (1.0f));
+            vst1_f32 (wavePosition, pos);
+            const float32x2_t x = vmul_n_f32 (pos, (float) (waveFrames - 1));
+            const int32x2_t frames = vmin_s32 (vcvt_s32_f32 (x), vdup_n_s32 (waveFrames - 2));
+            const float32x2_t fracs = vsub_f32 (x, vcvt_f32_s32 (frames));
+            const int f0 = vget_lane_s32 (frames, 0), f1 = vget_lane_s32 (frames, 1);
+            waveFrame[0] = f0;
+            waveFrame[1] = f1;
+            if (__builtin_expect (! starting && f0 == v.frame[0] && f1 == v.frame[1], true))
+                vst1_f32 (v.morphStep, vmul_n_f32 (vsub_f32 (fracs, vld1_f32 (v.morphNow)), 1.0f / (float) tickSize));
+            else
+            {
+                float waveFrac[2];
+                vst1_f32 (waveFrac, fracs);
+                for (int o = 0; o < 2; ++o)
+                {
+                    if (waveFrame[o] != v.frame[o] || starting)
+                    {
+                        v.frame[o] = waveFrame[o];
+                        v.morphNow[o] = waveFrac[o], v.morphStep[o] = 0.0f;
+                    }
+                    else
+                        v.morphStep[o] = (waveFrac[o] - v.morphNow[o]) / (float) tickSize;
+                }
+            }
+        }
+        else
+#endif
+        {
+            for (int o = 0; o < 2; ++o)
+            {
+                float pos = sh.pos[o] + waveLfo + commonRoute + mod[sh.routeIndex[Dest::wave1 + o]];
+                pos = std::clamp (pos, 0.0f, 1.0f);
+                wavePosition[o] = pos;
+                const float x = pos * (float) (waveFrames - 1);
+                const int frame = std::min ((int) x, waveFrames - 2);
+                const float frac = x - (float) frame;
+                waveFrame[o] = frame;
+                if (frame != v.frame[o] || starting)
+                {
+                    v.frame[o] = frame;
+                    v.morphNow[o] = frac, v.morphStep[o] = 0.0f;
+                }
+                else
+                    v.morphStep[o] = (frac - v.morphNow[o]) / (float) tickSize;
+            }
+        }
 #endif
         for (int o = 0; o < 2; ++o)
         {
             const int n = sh.unison[o];
-#if defined(REVERIE_SP16) && defined(__arm__)
-            float pos = sh.pos[o] + waveLfo + commonRoute + mod[sh.routeIndex[Dest::wave1 + o]];
-            pos = std::clamp (pos, 0.0f, 1.0f);
-            wavePosition[o] = pos;
-#else
+#if ! (defined(REVERIE_SP16) && defined(__arm__))
             float pos = sh.pos[o] + lfo * sh.lfoWave + mod[sh.routeIndex[Dest::waves]] + mod[sh.routeIndex[o == 0 ? Dest::wave1 : Dest::wave2]];
             pos = std::clamp (pos, 0.0f, 1.0f);
-#endif
             const float x = pos * (float) (waveFrames - 1);
             const int frame = std::min ((int) x, waveFrames - 2);
             const float frac = x - (float) frame;
@@ -1901,6 +1975,9 @@ private:
             }
             else
                 v.morphStep[o] = (frac - v.morphNow[o]) / (float) tickSize;
+#else
+            const int frame = waveFrame[o];
+#endif
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
             const float noteHz = frequencies[o];
 #else
@@ -1908,7 +1985,7 @@ private:
 #endif
             const float base = noteHz / rate;
             const float spread = sh.detune[o] * detuneScale;
-            float top = base;
+            int level;
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
             static_assert (maxUnison == 4, "one vector per oscillator");
             if (n >= 2)
@@ -1928,11 +2005,11 @@ private:
                 // most 0.08 either way. Nonnegative spread puts the highest frequency
                 // in the last active lane. Above the clamp both pick the last band.
                 // Preserve inactive increments for a steal across a unison change.
-                float edge;
+                uint32_t edgeBits;
                 if (n == maxUnison)
                 {
                     vst1q_u32 (dst, increments);
-                    edge = vgetq_lane_f32 (cycles, 3);
+                    edgeBits = vgetq_lane_u32 (vreinterpretq_u32_f32 (cycles), 3);
                 }
                 else
                 {
@@ -1940,28 +2017,31 @@ private:
                     if (n == 3)
                     {
                         dst[2] = vgetq_lane_u32 (increments, 2);
-                        edge = vgetq_lane_f32 (cycles, 2);
+                        edgeBits = vgetq_lane_u32 (vreinterpretq_u32_f32 (cycles), 2);
                     }
-                    else edge = vgetq_lane_f32 (cycles, 1);
+                    else edgeBits = vgetq_lane_u32 (vreinterpretq_u32_f32 (cycles), 1);
                 }
-                top = edge;
+                level = WaveBank::levelForOscillatorBits (edgeBits, fpMode);
             }
             else
 #endif
-            for (int s = 0; s < n; ++s)
             {
-                const float at = sh.at[n - 1][s];
-                const float semis = spread * (at + 0.08f * v.wobble[o * maxUnison + s]);
-                const float cycles = std::min (base * fast::exp2Small (semis * (1.0f / 12.0f)), 0.49f);
-                v.inc[o * maxUnison + s] = (uint32_t) (cycles * 4294967296.0f);
-                top = std::max (top, cycles);
-            }
-            // one band limit for the unison: the highest of them
+                float top = base;
+                for (int s = 0; s < n; ++s)
+                {
+                    const float at = sh.at[n - 1][s];
+                    const float semis = spread * (at + 0.08f * v.wobble[o * maxUnison + s]);
+                    const float cycles = std::min (base * fast::exp2Small (semis * (1.0f / 12.0f)), 0.49f);
+                    v.inc[o * maxUnison + s] = (uint32_t) (cycles * 4294967296.0f);
+                    top = std::max (top, cycles);
+                }
+                // one band limit for the unison: the highest of them
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-            const int level = WaveBank::levelForOscillator (top, fpMode);
+                level = WaveBank::levelForOscillator (top, fpMode);
 #else
-            const int level = WaveBank::levelFor (top);
+                level = WaveBank::levelFor (top);
 #endif
+            }
 #if defined(REVERIE_SP16) && defined(__arm__)
             v.table[o] = sh.tables[o][frame * waveLevels + level];
 #else
@@ -1970,16 +2050,6 @@ private:
             v.shift[o] = WaveBank::shiftAt (level);
 #endif
             v.oscGain[o] = voiceMod.oscGain[o];
-        }
-        if (&v == newestVoice)
-        {
-#if defined(REVERIE_SP16) && defined(__arm__)
-            tel->morph[0].store (wavePosition[0], std::memory_order_relaxed);
-            tel->morph[1].store (wavePosition[1], std::memory_order_relaxed);
-#else
-            tel->morph[0].store (std::clamp (sh.pos[0] + lfo * sh.lfoWave + mod[sh.routeIndex[Dest::waves]] + mod[sh.routeIndex[Dest::wave1]], 0.0f, 1.0f), std::memory_order_relaxed);
-            tel->morph[1].store (std::clamp (sh.pos[1] + lfo * sh.lfoWave + mod[sh.routeIndex[Dest::waves]] + mod[sh.routeIndex[Dest::wave2]], 0.0f, 1.0f), std::memory_order_relaxed);
-#endif
         }
 
         // Filter
@@ -1999,24 +2069,33 @@ private:
         v.filterMode = sh.filter;
         const float g = fast::tan (3.14159265f * hz / rate);
         const float k = voiceMod.damping;
-#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        v.cutoffOrDamping = sh.filter == Filter::lp24 ? g : k;
-#else
-        v.g = g, v.k = k;
-#endif
-        v.a1 = 1.0f / (1.0f + g * (g + k));
-        v.a2 = g * v.a1;
-        v.a3 = g * v.a2;
+        const float a1 = 1.0f / (1.0f + g * (g + k));
+        const float a2 = g * a1;
+        v.a1 = a1;
+        v.a2 = a2;
+        v.a3 = g * a2;
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         if (v.filterMode == Filter::lp24)
         {
             // The normalization is shared by event fragments and the steal fade.
             v.firstA1 = 1.0f / (1.0f + g * (g + 1.4142136f));
             v.filterFpMode = fpMode;
+            v.cutoffOrDamping = g;
         }
+        else
+            v.cutoffOrDamping = k;
+#else
+        v.g = g, v.k = k;
 #endif
         if (&v == newestVoice)
         {
+#if defined(REVERIE_SP16) && defined(__arm__)
+            tel->morph[0].store (wavePosition[0], std::memory_order_relaxed);
+            tel->morph[1].store (wavePosition[1], std::memory_order_relaxed);
+#else
+            tel->morph[0].store (std::clamp (sh.pos[0] + lfo * sh.lfoWave + mod[sh.routeIndex[Dest::waves]] + mod[sh.routeIndex[Dest::wave1]], 0.0f, 1.0f), std::memory_order_relaxed);
+            tel->morph[1].store (std::clamp (sh.pos[1] + lfo * sh.lfoWave + mod[sh.routeIndex[Dest::waves]] + mod[sh.routeIndex[Dest::wave2]], 0.0f, 1.0f), std::memory_order_relaxed);
+#endif
             tel->cutoff.store (hz, std::memory_order_relaxed);
             tel->ampEnv.store (amp, std::memory_order_relaxed);
             tel->fltEnv.store (flt, std::memory_order_relaxed);
@@ -2206,7 +2285,7 @@ private:
     // One lane per unison stream. The phase and morph advance once per sample,
     // and the four stereo contributions are still added in stream order.
     // Short event spans already carry the scaled stereo gains.
-    template <bool panIsPrepared = false>
+    template <bool panIsPrepared = false, bool overwrite = false>
     __attribute__((noinline)) static void renderFourStreams (VoiceRenderState& v, int o, float* lr, int n, const float* pan, uint32_t fpMode)
     {
         static_assert (maxUnison == 4, "each unison stream occupies one NEON lane");
@@ -2254,8 +2333,14 @@ private:
             float32x4_t samples = wave.value;
             // Use the scalar morph register as a NEON lane on Cortex-A9.
             asm ("vmla.f32 %q0, %q1, %y2" : "+w" (samples) : "w" (wave.difference), "t" (morph));
-            float32x2_t sum = vld1_f32 (lr);
-            sum = vmla_lane_f32 (sum, vget_low_f32 (firstGains), vget_low_f32 (samples), 0);
+            float32x2_t sum;
+            if constexpr (overwrite)
+                sum = vmul_lane_f32 (vget_low_f32 (firstGains), vget_low_f32 (samples), 0);
+            else
+            {
+                sum = vld1_f32 (lr);
+                sum = vmla_lane_f32 (sum, vget_low_f32 (firstGains), vget_low_f32 (samples), 0);
+            }
             sum = vmla_lane_f32 (sum, vget_high_f32 (firstGains), vget_low_f32 (samples), 1);
             sum = vmla_lane_f32 (sum, vget_low_f32 (lastGains), vget_high_f32 (samples), 0);
             sum = vmla_lane_f32 (sum, vget_high_f32 (lastGains), vget_high_f32 (samples), 1);
@@ -2680,15 +2765,19 @@ private:
     template <bool twoStages>
     static void filterPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, uint32_t fpMode, int n)
     {
-        const auto resonant = PairSvf::join ({ a.a1, a.a2, a.a3 }, { b.a1, b.a2, b.a3 });
+        const auto pairDup = [] (const float& va, const float& vb)
+        {
+            return vcombine_f32 (vld1_dup_f32 (&va), vld1_dup_f32 (&vb));
+        };
+        const PairSvf::Coefficients resonant { pairDup (a.a1, b.a1), pairDup (a.a2, b.a2), pairDup (a.a3, b.a3) };
         auto firstCoefficients = resonant;
         if constexpr (twoStages)
         {
             // This paired mixer is entered only with nearest rounding and FZ.
             if (__builtin_expect (a.filterFpMode == fpMode && b.filterFpMode == fpMode, true))
             {
-                const float32x4_t c1 = vcombine_f32 (vdup_n_f32 (a.firstA1), vdup_n_f32 (b.firstA1));
-                const float32x4_t g = vcombine_f32 (vdup_n_f32 (a.cutoffOrDamping), vdup_n_f32 (b.cutoffOrDamping));
+                const float32x4_t c1 = pairDup (a.firstA1, b.firstA1);
+                const float32x4_t g = pairDup (a.cutoffOrDamping, b.cutoffOrDamping);
                 const float32x4_t c2 = vmulq_f32 (c1, g);
                 firstCoefficients = { c1, c2, vmulq_f32 (c2, g) };
             }
@@ -2696,17 +2785,25 @@ private:
         }
         PairSvf first (a.filterState[0], b.filterState[0]);
         PairSvf second (a.filterState[1], b.filterState[1]);
-        float32x4_t gain = vcombine_f32 (vdup_n_f32 (a.ampNow), vdup_n_f32 (b.ampNow));
-        const float32x4_t step = vcombine_f32 (vdup_n_f32 (a.ampStep), vdup_n_f32 (b.ampStep));
-        for (int j = 0; j < n; ++j)
+        float32x4_t gain = pairDup (a.ampNow, b.ampNow);
+        const float32x4_t step = pairDup (a.ampStep, b.ampStep);
+        const float* pA = lrA;
+        const float* pB = lrB;
+        float* pair = mix;
+        using Buffer = float[2 * tickSize];
+        for (; n > 0; --n)
         {
-            const float32x4_t x = vcombine_f32 (vld1_f32 (lrA + 2 * j), vld1_f32 (lrB + 2 * j));
+            float32x4_t x;
+            asm ("vld1.32 {%e0}, [%1 :64]!\n\t"
+                 "vld1.32 {%f0}, [%2 :64]!"
+                 : "=w" (x), "+r" (pA), "+r" (pB)
+                 : "m" (*reinterpret_cast<const Buffer*> (lrA)), "m" (*reinterpret_cast<const Buffer*> (lrB)));
             float32x4_t y = first.step (x, firstCoefficients);
             if constexpr (twoStages) y = second.step (y, resonant);
-            float* pair = mix + 2 * j;
             // Add the first voice before the second, as in the planar mixer.
             const float32x2_t withA = vmla_f32 (vld1_f32 (pair), vget_low_f32 (y), vget_low_f32 (gain));
             vst1_f32 (pair, vmla_f32 (withA, vget_high_f32 (y), vget_high_f32 (gain)));
+            pair += 2;
             gain = vaddq_f32 (gain, step);
         }
         first.store (a.filterState[0], b.filterState[0]);
@@ -2730,19 +2827,24 @@ private:
 
         // These voices are already paired for nearest-rounding NEON. Advance
         // each ramp sample by sample and preserve the two additions to the mix.
-        float32x2_t amount = { a.airNow, b.airNow };
-        const float32x2_t step = { a.airStep, b.airStep };
-        int j = 0;
-        for (; j + 4 <= n; j += 4)
+        float32x2_t amount = vset_lane_f32 (b.airNow, vld1_dup_f32 (&a.airNow), 1);
+        const float32x2_t step = vset_lane_f32 (b.airStep, vld1_dup_f32 (&a.airStep), 1);
+        int vecs = n >> 2;
+        if (vecs > 0)
         {
-            const float32x2_t second = vadd_f32 (amount, step);
-            const float32x2_t third = vadd_f32 (second, step);
-            const float32x2_t fourth = vadd_f32 (third, step);
-            const float32x4x2_t gains = vuzpq_f32 (vcombine_f32 (amount, second), vcombine_f32 (third, fourth));
-            vst1q_f32 (air + j, vaddq_f32 (vaddq_f32 (vld1q_f32 (air + j), gains.val[0]), gains.val[1]));
-            amount = vadd_f32 (fourth, step);
+            float* p = air;
+            do
+            {
+                const float32x2_t second = vadd_f32 (amount, step);
+                const float32x2_t third = vadd_f32 (second, step);
+                const float32x2_t fourth = vadd_f32 (third, step);
+                const float32x4x2_t gains = vuzpq_f32 (vcombine_f32 (amount, second), vcombine_f32 (third, fourth));
+                vst1q_f32 (p, vaddq_f32 (vaddq_f32 (vld1q_f32 (p), gains.val[0]), gains.val[1]));
+                p += 4;
+                amount = vadd_f32 (fourth, step);
+            } while (--vecs > 0);
         }
-        for (; j < n; ++j)
+        for (int j = n & ~3; j < n; ++j)
         {
             air[j] = (air[j] + vget_lane_f32 (amount, 0)) + vget_lane_f32 (amount, 1);
             amount = vadd_f32 (amount, step);
@@ -2756,31 +2858,31 @@ private:
         alignas (32) float lrA[4 * tickSize];
         // A chord or automation event can split a tick after any sample.
         float* const lrB = lrA + 2 * n;
-        // Each frame uses four floats across the two voices. Clear eight frames at a time
-        // with four cache-line stores. A partial group stays inside this private scratch
-        // buffer. The second voice still begins immediately after the first.
-        static_assert (tickSize % 8 == 0);
-        float32x4_t zero = vdupq_n_f32 (0.0f);
-        asm ("" : "+w" (zero)); // Keep one zero vector for both halves of each store.
-        const float32x4x2_t pair = { zero, zero };
-        float* out = lrA;
-        using Eight = float[8];
-        for (int j = 0; j < n; j += 8)
-            for (int i = 0; i < 4; ++i)
-                asm ("vst1.32 %h2, [%0]!" : "+r" (out), "=m" (*reinterpret_cast<Eight*> (out)) : "w" (pair));
         // Render each oscillator for both voices while its wavetable data is still warm.
         if (sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
             && a.oscGain[0] > 0.0f && a.oscGain[1] > 0.0f && b.oscGain[0] > 0.0f && b.oscGain[1] > 0.0f)
         {
             const float* panA = n < 8 ? groupedShortPan (a, fpMode) : nullptr;
             const float* panB = n < 8 ? groupedShortPan (b, fpMode) : nullptr;
-            renderFourStreams (a, 0, lrA, n, panA, fpMode);
-            renderFourStreams (b, 0, lrB, n, panB, fpMode);
-            renderFourStreams (a, 1, lrA, n, panA ? panA + 2 * maxUnison : nullptr, fpMode);
-            renderFourStreams (b, 1, lrB, n, panB ? panB + 2 * maxUnison : nullptr, fpMode);
+            renderFourStreams<false, true> (a, 0, lrA, n, panA, fpMode);
+            renderFourStreams<false, true> (b, 0, lrB, n, panB, fpMode);
+            renderFourStreams<false, false> (a, 1, lrA, n, panA ? panA + 2 * maxUnison : nullptr, fpMode);
+            renderFourStreams<false, false> (b, 1, lrB, n, panB ? panB + 2 * maxUnison : nullptr, fpMode);
         }
         else
         {
+            // Each frame uses four floats across the two voices. Clear eight frames at a time
+            // with four cache-line stores. A partial group stays inside this private scratch
+            // buffer. The second voice still begins immediately after the first.
+            static_assert (tickSize % 8 == 0);
+            float32x4_t zero = vdupq_n_f32 (0.0f);
+            asm ("" : "+w" (zero)); // Keep one zero vector for both halves of each store.
+            const float32x4x2_t pair = { zero, zero };
+            float* out = lrA;
+            using Eight = float[8];
+            for (int j = 0; j < n; j += 8)
+                for (int i = 0; i < 4; ++i)
+                    asm ("vst1.32 %h2, [%0]!" : "+r" (out), "=m" (*reinterpret_cast<Eight*> (out)) : "w" (pair));
             renderGroupedOscillators (a, lrA, n, fpMode);
             renderGroupedOscillators (b, lrB, n, fpMode);
         }

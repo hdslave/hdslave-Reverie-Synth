@@ -29,32 +29,32 @@
 #define REVERIE_AUDIO_SECTION_NAME(place) ".text.sorted.reverie." #place
 #define REVERIE_AUDIO_SECTION(place) __attribute__((section (REVERIE_AUDIO_SECTION_NAME (place))))
 #define REVERIE_AUDIO_CODE(function) REVERIE_AUDIO_SECTION (REVERIE_PLACE_##function)
-#define REVERIE_PLACE_tellHost 10
-#define REVERIE_PLACE_groupedShortPan 11
-#define REVERIE_PLACE_noteOn 12
-#define REVERIE_PLACE_handle 13
-#define REVERIE_PLACE_pluginProcess 14
-#define REVERIE_PLACE_fillVoicePan 15
-#define REVERIE_PLACE_prepareShortPan 16
-#define REVERIE_PLACE_addStereoAir 17
-#define REVERIE_PLACE_voiceModulation 18
-#define REVERIE_PLACE_delayProcess 19
-#define REVERIE_PLACE_renderByVoice 20
-#define REVERIE_PLACE_sinesOfPhases 21
-#define REVERIE_PLACE_control 22
-#define REVERIE_PLACE_renderStereoMix 23
-#define REVERIE_PLACE_tick 24
+#define REVERIE_PLACE_renderStereoMix 10
+#define REVERIE_PLACE_control 11
+#define REVERIE_PLACE_renderIntoMix 12
+#define REVERIE_PLACE_prepareShortPan 13
+#define REVERIE_PLACE_renderVoice 14
+#define REVERIE_PLACE_delayProcess 15
+#define REVERIE_PLACE_requestPaint 16
+#define REVERIE_PLACE_routeMotion 17
+#define REVERIE_PLACE_renderByVoice 18
+#define REVERIE_PLACE_finishOutput 19
+#define REVERIE_PLACE_playAudition 20
+#define REVERIE_PLACE_voiceModulation 21
+#define REVERIE_PLACE_fillVoicePan 22
+#define REVERIE_PLACE_groupedShortPan 23
+#define REVERIE_PLACE_tellHost 24
 #define REVERIE_PLACE_render 25
-#define REVERIE_PLACE_renderVoice 26
-#define REVERIE_PLACE_finishOutput 27
-#define REVERIE_PLACE_requestPaint 28
-#define REVERIE_PLACE_routeMotion 29
-#define REVERIE_PLACE_playAudition 30
-#define REVERIE_PLACE_derive 31
-#define REVERIE_PLACE_limit 32
+#define REVERIE_PLACE_sharedMotionPoint 26
+#define REVERIE_PLACE_sinesOfPhases 27
+#define REVERIE_PLACE_limit 28
+#define REVERIE_PLACE_derive 29
+#define REVERIE_PLACE_pluginProcess 30
+#define REVERIE_PLACE_addStereoAir 31
+#define REVERIE_PLACE_tick 32
 #define REVERIE_PLACE_renderPairIntoMix 33
-#define REVERIE_PLACE_sharedMotionPoint 34
-#define REVERIE_PLACE_renderIntoMix 35
+#define REVERIE_PLACE_noteOn 34
+#define REVERIE_PLACE_handle 35
 #define REVERIE_PLACE_reverbControl 36
 #define REVERIE_PLACE_end 99
 #else
@@ -94,15 +94,13 @@ inline double floorPhase (double x)
 
 constexpr float sineCoefficients[] = { 0.99997f, -0.16649f, 0.0080665f };
 // sin (x) for any x (5th-order odd polynomial on the reduced range; error under 2e-4).
-#if defined(REVERIE_SP16) && defined(__arm__)
 template <bool unitPhase = false>
-#endif
 inline float sin (float x)
 {
     constexpr float invTwoPi = 0.15915494f, twoPi = 6.2831853f, pi = 3.14159265f;
 #if defined(REVERIE_SP16) && defined(__arm__)
     const float turns = x * invTwoPi + 0.5f;
-    // With a wrapped LFO, turns is between 0.5 and 1.5, so truncation gives the floor.
+    // With a wrapped LFO or nonnegative phase, truncation gives the floor.
     if constexpr (unitPhase) x -= twoPi * (float) (int32_t) turns;
     else x -= twoPi * floorPhase (turns);
 #else
@@ -116,7 +114,8 @@ inline float sin (float x)
 #if defined(REVERIE_SP16) && defined(__arm__)
 inline float sinOfUnitPhase (float phase) { return sin<true> (6.2831853f * phase); }
 #endif
-inline float cos (float x) { return sin (x + 1.5707963f); }
+template <bool unitPhase = false>
+inline float cos (float x) { return sin<unitPhase> (x + 1.5707963f); }
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
 // The SP-16 toolchain's arm_neon.h writes the float comparisons and negation with C operators, and the compiler
 // turns those into one scalar operation a lane. These are the single NEON instructions, with the same results
@@ -391,7 +390,7 @@ public:
         for (int c = 0; c < 2; ++c)
         {
             Lane& lane = lanes[c];
-            const float lfo = fast::sin (6.2831853f * (phase + 0.10f * (float) c));
+            const float lfo = fast::sin<true> (6.2831853f * (phase + 0.10f * (float) c));
             const float hz = std::min (maxHz, 465.0f * fast::exp2 (envelopeOctaves + lfoDepth * lfo));
             const float g = fast::tan (radiansPerHz * hz);
             const float target = (g - 1.0f) / (g + 1.0f);
@@ -1162,10 +1161,15 @@ private:
 
     static void writeFeedback (const uintptr_t* bases, const uint32_t* masks, uint32_t at, float32x4_t values)
     {
-        vst1q_lane_f32 (reinterpret_cast<float*> (bases[0]) + (at & masks[0]), values, 0);
-        vst1q_lane_f32 (reinterpret_cast<float*> (bases[1]) + (at & masks[1]), values, 1);
-        vst1q_lane_f32 (reinterpret_cast<float*> (bases[2]) + (at & masks[2]), values, 2);
-        vst1q_lane_f32 (reinterpret_cast<float*> (bases[3]) + (at & masks[3]), values, 3);
+        const uint32x4_t wrapped = vandq_u32 (vdupq_n_u32 (at), vld1q_u32 (masks));
+        const uint32x4_t addresses = vaddq_u32 (vld1q_u32 (bases), vshlq_n_u32 (wrapped, 2));
+        uint32_t a, b, c, d;
+        asm ("vmov %0, %1, %P2" : "=r" (a), "=r" (b) : "w" (vget_low_u32 (addresses)));
+        asm ("vmov %0, %1, %P2" : "=r" (c), "=r" (d) : "w" (vget_high_u32 (addresses)));
+        vst1q_lane_f32 (reinterpret_cast<float*> (a), values, 0);
+        vst1q_lane_f32 (reinterpret_cast<float*> (b), values, 1);
+        vst1q_lane_f32 (reinterpret_cast<float*> (c), values, 2);
+        vst1q_lane_f32 (reinterpret_cast<float*> (d), values, 3);
     }
 #endif
 
@@ -1192,12 +1196,25 @@ private:
         const bool tapPre = predelay >= 1.0f;
         const uint32_t preOffset = (uint32_t) predelay;
         const float preFraction = predelay - (float) preOffset;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        float32x4_t m0 {}, m1 {};
+        float m[lines];
+        if constexpr (vectorFeedback)
+        {
+            m0 = vld1q_f32 (mod);
+            m1 = vld1q_f32 (mod + 4);
+        }
+        else
+        {
+            for (int j = 0; j < lines; ++j) m[j] = mod[j];
+        }
+        const float diffusion = diffuserGain;
+        const bool hasShimmer = shimmerGain > 0.0f;
+#else
         float m[lines];
         for (int j = 0; j < lines; ++j) m[j] = mod[j];
-#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        const float diffusion = diffuserGain;
-#else
         constexpr float diffusion = 0.62f;
+        const bool hasShimmer = shimmerGain > 0.0f;
 #endif
         for (int i = 0; i < n; ++i)
         {
@@ -1220,24 +1237,34 @@ private:
                 in[c] = x * inputGain;
             }
             float y[lines];
+            float outL, outR;
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            float32x4_t y0 {}, y1 {};
             if constexpr (vectorFeedback)
             {
-                for (int j = 0; j < lines; j += 4)
+                const auto readGroup = [this, at] (int j, float32x4_t d)
                 {
-                    const float32x4_t d = vld1q_f32 (m + j);
                     const uint32x4_t k = vcvtq_u32_f32 (d);
                     const float32x4_t f = vsubq_f32 (d, vcvtq_f32_u32 (k));
-                    const uint32x4_t mask = vld1q_u32 (lineMask + j);
+                    const uint32x4_t mask = vld1q_u32 (feedbackMasks + j);
                     const uint32x4_t raw = vsubq_u32 (vdupq_n_u32 (at - 1u), k);
                     const uint32x4_t first = vandq_u32 (raw, mask);
                     const uint32x4_t second = vandq_u32 (vsubq_u32 (raw, vdupq_n_u32 (1)), mask);
                     const auto bases = vld1q_u32 (feedbackAddresses + j);
                     const auto a = readFeedback (vaddq_u32 (bases, vshlq_n_u32 (first, 2)));
                     const auto b = readFeedback (vaddq_u32 (bases, vshlq_n_u32 (second, 2)));
-                    vst1q_f32 (y + j, vmlaq_f32 (a, vsubq_f32 (b, a), f));
-                    vst1q_f32 (m + j, vaddq_f32 (d, vld1q_f32 (modStep + j)));
-                }
+                    return vmlaq_f32 (a, vsubq_f32 (b, a), f);
+                };
+                y0 = readGroup (0, m0);
+                m0 = vaddq_f32 (m0, vld1q_f32 (modStep));
+                y1 = readGroup (4, m1);
+                m1 = vaddq_f32 (m1, vld1q_f32 (modStep + 4));
+                const float y_0 = vgetq_lane_f32 (y0, 0), y_1 = vgetq_lane_f32 (y0, 1);
+                const float y_2 = vgetq_lane_f32 (y0, 2), y_3 = vgetq_lane_f32 (y0, 3);
+                const float y_4 = vgetq_lane_f32 (y1, 0), y_5 = vgetq_lane_f32 (y1, 1);
+                const float y_6 = vgetq_lane_f32 (y1, 2), y_7 = vgetq_lane_f32 (y1, 3);
+                outL = (y_0 - y_1 + y_2 - y_3 + y_4 - y_5 + y_6 - y_7) * 0.5f;
+                outR = (y_0 + y_1 - y_2 - y_3 + y_4 + y_5 - y_6 - y_7) * 0.5f;
             }
             else
 #endif
@@ -1251,18 +1278,19 @@ private:
                     y[j] = a + (b - a) * f;
                     m[j] += modStep[j];
                 }
+                outL = (y[0] - y[1] + y[2] - y[3] + y[4] - y[5] + y[6] - y[7]) * 0.5f;
+                outR = (y[0] + y[1] - y[2] - y[3] + y[4] + y[5] - y[6] - y[7]) * 0.5f;
             }
-            const float outL = (y[0] - y[1] + y[2] - y[3] + y[4] - y[5] + y[6] - y[7]) * 0.5f;
-            const float outR = (y[0] + y[1] - y[2] - y[3] + y[4] + y[5] - y[6] - y[7]) * 0.5f;
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
             if constexpr (vectorFeedback)
             {
                 float32x4_t z[2];
+                const float32x4_t yv[2] = { y0, y1 };
                 for (int g = 0; g < 2; ++g)
                 {
                     const int j = 4 * g;
                     const float32x4_t previous = vld1q_f32 (damp + j);
-                    const float32x4_t current = vmlaq_n_f32 (previous, vsubq_f32 (vld1q_f32 (y + j), previous), dampCoef);
+                    const float32x4_t current = vmlaq_n_f32 (previous, vsubq_f32 (yv[g], previous), dampCoef);
                     vst1q_f32 (damp + j, current);
                     z[g] = vmulq_f32 (current, vld1q_f32 (gain + j));
                 }
@@ -1300,7 +1328,7 @@ private:
             }
             ++at;
             // Shimmer: the reverb an octave up (two heads sliding through a short line, crossfaded), filtered
-            if (shimmerGain > 0.0f)
+            if (hasShimmer)
             {
                 shift.push ((outL + outR) * 0.5f);
                 shiftPhase += 1.0f / window;
@@ -1322,7 +1350,15 @@ private:
         }
         writePosition = at;
 #if defined(REVERIE_SP16) && defined(__arm__)
-        std::copy_n (m, lines, mod);
+#if defined(__ARM_NEON)
+        if constexpr (vectorFeedback)
+        {
+            vst1q_f32 (mod, m0);
+            vst1q_f32 (mod + 4, m1);
+        }
+        else
+#endif
+            std::copy_n (m, lines, mod);
 #else
         pre[0].at = pre[1].at = at & preMask;
         for (int j = 0; j < lines; ++j) fdn[j].at = at & lineMask[j], mod[j] = m[j];

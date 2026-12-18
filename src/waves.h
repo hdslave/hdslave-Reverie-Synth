@@ -70,18 +70,24 @@ public:
     }
 
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-    static int levelForOscillator (float cycles, uint32_t fpMode)
+    static int levelForOscillatorBits (uint32_t bits, uint32_t fpMode)
     {
         // For nonnegative oscillator frequencies, doubling a threshold adds 1 << 23
         // to its float bits. Downward and toward-zero division round the first
         // float above each threshold back onto the boundary in levelFor().
         constexpr float first = bandLimit / topHarmonics;
-        uint32_t bits, threshold;
-        std::memcpy (&bits, &cycles, sizeof (bits));
+        uint32_t threshold;
         std::memcpy (&threshold, &first, sizeof (threshold));
         threshold += (fpMode >> 1) & 1u;
         if (static_cast<int32_t> (bits) <= static_cast<int32_t> (threshold)) return 0;
         return std::min ((bits - threshold + 0x7fffffu) >> 23, uint32_t (waveLevels - 1));
+    }
+
+    static int levelForOscillator (float cycles, uint32_t fpMode)
+    {
+        uint32_t bits;
+        std::memcpy (&bits, &cycles, sizeof (bits));
+        return levelForOscillatorBits (bits, fpMode);
     }
 #endif
 
