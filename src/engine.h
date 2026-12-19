@@ -1436,7 +1436,9 @@ private:
         }
         newestFilter = newestVoice != nullptr ? newestVoice->flt.level : 0.0f;
 
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
     tick_end:
+#endif
         activeCount = active;
 
         // Effects
