@@ -9,12 +9,16 @@
 #include <clap/clap.h>
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -482,6 +486,68 @@ bool checkSaveMarks (const clap_plugin_factory_t& factory)
     return saveMarkFailures == 0;
 }
 #if defined(__arm__)
+// Sixteen frames never mix a tick ahead. Compare the same notes and releases
+// with two, three and four ticks at once, plus callbacks that split a tick.
+static void checkDenseSpans (const clap_plugin_factory_t& factory)
+{
+    auto play = [&] (unsigned block) {
+        Fixture f;
+        assert (block > 0 && block < std::size (f.left)); // room for the guard sample
+        f.attach (factory);
+        f.setValue (voicing, reverie::Voicing::open);
+        f.setValue (strum, 0.09);
+        f.setValue (humanize, 0);
+        f.setValue (lfoRate, 1);
+        f.setValue (motionSync, 1);
+        f.setValue (motionRetrig, 1);
+        f.setValue (motionDiv, 6);
+        f.setValue (motionDepth, 1);
+        f.setValue (air, 0.4);
+        f.setValue (phaserMix, 0.5);
+        f.setValue (phaserEnv, 0.8);
+        f.plugin->reset (f.plugin); // settle all controls before the first note
+        std::vector<float> stereo;
+        auto span = [&] (int event, int key, unsigned frames) {
+            while (frames != 0)
+            {
+                const unsigned n = std::min (frames, block);
+                f.process.frames_count = n;
+                f.process.steady_time = (int64_t) (stereo.size() / 2);
+                f.left[n] = f.right[n] = 17.0f;
+                f.block (event, key, key);
+                assert (f.left[n] == 17.0f && f.right[n] == 17.0f);
+                for (unsigned i = 0; i < n; ++i)
+                {
+                    stereo.push_back (f.left[i]);
+                    stereo.push_back (f.right[i]);
+                }
+                event = -1;
+                frames -= n;
+            }
+        };
+        for (int key = 36; key < 42; ++key) span (CLAP_EVENT_NOTE_ON, key, 83);
+        span (CLAP_EVENT_NOTE_ON, 42, 2801); // include LFO wraps under full polyphony
+        for (int key = 36; key <= 42; ++key) span (CLAP_EVENT_NOTE_OFF, key, 37);
+        span (CLAP_EVENT_NOTE_ON, 43, 571); // steal during release, off the tick boundary
+        f.stop();
+        return stereo;
+    };
+    const auto reference = play (16);
+    assert (std::any_of (reference.begin(), reference.end(), [] (float x) { return std::fabs (x) > 1e-5f; }));
+    for (unsigned block : { 32u, 37u, 48u, 64u })
+    {
+        const auto actual = play (block);
+        assert (actual.size() == reference.size());
+        for (size_t i = 0; i < reference.size(); ++i)
+            if (std::memcmp (&actual[i], &reference[i], sizeof (float)) != 0)
+            {
+                std::fprintf (stderr, "Dense chord mismatch at block size %u, frame %zu, channel %zu (%a vs %a)\n",
+                              block, i / 2, i % 2, actual[i], reference[i]);
+                assert (false);
+            }
+    }
+}
+
 // Repeat one hand-played pad with a distinct CLAP note ID for each press.
 // The default 3 + 2 unison mix hits full polyphony while earlier chords decay.
 static uint64_t repeatedPadHash (const clap_plugin_factory_t& factory)
@@ -1079,6 +1145,7 @@ int main (int argc, char** argv)
 
     f.stop();
 #if defined(__arm__)
+    checkDenseSpans (*factory);
     // Both channels of the packaged 0.4.4-sp16.29 instrument, before the oscillator changes.
     assert (repeatedPadHash (*factory) == 0x0b2dcb3453d22151ull);
     // Stereo reference from the preceding SP-16 build, including a mode change mid-fade.
