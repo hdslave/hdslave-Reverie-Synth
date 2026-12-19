@@ -1,9 +1,48 @@
-// Compare oscillator band selection and the wrapped LFO under the unit's FP modes.
+// Check the ARM wavetable layout, band selection and wrapped LFO.
 #include "fx.h"
 #include "waves.h"
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 using reverie::WaveBank;
+
+// Check every logical segment, including high pitches beyond the chord fixtures.
+// Each four-float tap at the last position needs both floats of the wrap pair.
+static bool checkSegments()
+{
+    using namespace reverie;
+    const auto& bank = WaveBank::get();
+    struct Span { uintptr_t begin, end; };
+    std::array<Span, waveCount * (waveFrames - 1) * waveLevels> spans;
+    size_t next = 0;
+    for (int w = 0; w < waveCount; ++w)
+        for (int s = 0; s < waveFrames - 1; ++s)
+            for (int l = 0; l < waveLevels; ++l)
+            {
+                const auto& segment = bank.view (w, s, l);
+                const float* data = segment.data();
+                const uint32_t n = WaveBank::lengthAt (l);
+                if (! data || segment.shift() != WaveBank::shiftAt (l)
+                    || std::memcmp (data, data + 2 * n, 2 * sizeof (float)) != 0)
+                {
+                    std::fprintf (stderr, "Invalid wavetable segment at wave %d, frame %d, level %d\n", w, s, l);
+                    return false;
+                }
+                const auto start = reinterpret_cast<uintptr_t> (data);
+                spans[next++] = { start, start + 2 * (n + 1) * sizeof (float) };
+            }
+    std::sort (spans.begin(), spans.end(), [] (Span a, Span b) { return a.begin < b.begin; });
+    for (size_t i = 1; i < spans.size(); ++i)
+        if (spans[i - 1].end > spans[i].begin)
+        {
+            std::fputs ("Overlapping wavetable segments\n", stderr);
+            return false;
+        }
+    return true;
+}
 
 // Keep the reference divide in the current FPSCR mode for every call.
 __attribute__((noinline)) static int referenceLevel (float cycles)
@@ -42,6 +81,7 @@ static bool phaseMatches (uint32_t bits, uint32_t mode)
 
 int main()
 {
+    if (! checkSegments()) return 1;
     uint32_t saved;
     asm volatile ("vmrs %0, fpscr" : "=r" (saved));
     int failures = 0;
@@ -69,6 +109,6 @@ int main()
     }
     asm volatile ("vmsr fpscr, %0" :: "r" (saved) : "memory");
     if (failures != 0) return 1;
-    std::puts ("All nine wavetable transitions and wrapped LFO boundaries matched in all eight ARM FP modes.");
+    std::puts ("Wavetable layout passed. All nine wavetable transitions and wrapped LFO boundaries matched in all eight ARM FP modes.");
     return 0;
 }

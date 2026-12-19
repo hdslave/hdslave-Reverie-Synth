@@ -147,11 +147,34 @@ private:
             return reinterpret_cast<float*> ((reinterpret_cast<uintptr_t> (p) + lineBytes - 1) & ~(lineBytes - 1));
         };
         constexpr size_t lineFloats = lineBytes / sizeof (float);
-        constexpr size_t bandPadding = 4 * lineFloats;
+        // Physical order and gaps measured with the SP-16 chord workloads (README, Cost).
+        // Interleave short bands with long ones to spread their reads across the A9's
+        // cache sets. The segment index stays in pitch order for the audio thread.
+        struct Band { uint8_t level, gapLines; };
+        constexpr Band layout[] {
+            { 0, 0 }, { 6, 0 }, { 5, 0 }, { 1, 23 }, { 4, 25 },
+            { 2, 9 }, { 7, 0 }, { 3, 3 }, { 8, 0 }, { 9, 0 }
+        };
+        // The allocation counts every pitch band exactly once.
+        static_assert ([] (const Band (&bands)[waveLevels]) {
+            bool seen[waveLevels] {};
+            for (auto band : bands)
+            {
+                if (band.level >= waveLevels || seen[band.level]) return false;
+                seen[band.level] = true;
+            }
+            return true;
+        } (layout), "each pitch band must appear once");
+        constexpr auto countLines = [] (const Band (&bands)[waveLevels]) {
+            size_t lines = 0;
+            for (auto band : bands) lines += band.gapLines;
+            return lines;
+        };
+        constexpr size_t gapFloats = countLines (layout) * lineFloats;
         // Every segment holds an integral number of lines plus one float pair.
         static_assert ((2 * lengthAt (waveLevels - 1)) % lineFloats == 0);
         constexpr size_t alignmentSlack = lineFloats - 1 + (segmentCount - 1) * (lineFloats - 2);
-        pairs.resize (2 * total * waveCount * (waveFrames - 1) + alignmentSlack + (waveLevels - 1) * bandPadding);
+        pairs.resize (2 * total * waveCount * (waveFrames - 1) + alignmentSlack + gapFloats);
 #else
         pairs.resize (2 * total * waveCount * (waveFrames - 1) + 4);
 #endif
@@ -175,10 +198,10 @@ private:
             }
         };
 #if defined(REVERIE_SP16) && defined(__arm__)
-        for (int l = 0; l < waveLevels; ++l)
+        for (auto band : layout)
         {
-            // Separate neighboring pitch bands to reduce L1 set conflicts.
-            if (l != 0) out += bandPadding;
+            const int l = band.level;
+            out += band.gapLines * lineFloats;
             for (int w = 0; w < waveCount; ++w)
                 for (int s = 0; s < waveFrames - 1; ++s)
                     copySegment (w, s, l);
