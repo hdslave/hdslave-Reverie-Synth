@@ -417,7 +417,7 @@ The page draws nothing while nothing changes; while notes sound it moves at 25 f
 
 The [SP-16 software map](docs/sp16-software-map.md) traces a pad strike through the host, voices, effects and panel, and gives the ARM audio comparison commands.
 
-The SP-16 source build, version **0.4.4-sp16.29**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. The 780 × 285 Reverie panel sits between the
+The SP-16 source build, version **0.4.4-sp16.30**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. The 780 × 285 Reverie panel sits between the
 host's track header and its six-encoder strip on the 800 × 480 display.
 
 In the track menu, choose **TRACK TYPE → PLUGIN → SELECT PLUGIN → hdslave
@@ -491,7 +491,7 @@ To create a stick ZIP after building, use a local [sp16plugins checkout](https:/
 The ZIP contains `Plugins/Reverie.clap` and `PluginDocs/hdslave Reverie-docs/`.
 
 ```sh
-tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.29-SP-16.zip
+tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.30-SP-16.zip
 ```
 
 ## Sounds
@@ -504,6 +504,22 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
+### SP-16 wavetable placement in 0.4.4-sp16.30
+
+The ARMv7 build interleaves short and long pitch bands in memory so that busy oscillators compete for fewer of the same Cortex-A9 cache sets. This costs 768 extra bytes once for the shared bank. The 360 segments still contain the same samples and wrap pairs. The audio thread looks them up in pitch order and does the same arithmetic.
+
+The table compares the last kept local build (`5dcdfebc35e626fe329b4ead52f22c7a45ea78d5205b39d9a34594a24c83111c`) with `0.4.4-sp16.30` (`f4e6a85dd808333549abf0097c9c1f07faac1e64805d625d7da63e78ac51110e`). It shows Cortex-A9 QEMU guest instructions and modeled L1 misses at callback 128 after 80 warm-up callbacks. The instruction savings come from the audio changes in the next section. The new layout keeps those counts and reduces data misses on both test stacks.
+
+| Chord | Guest instructions | Data misses, short stack | Data misses, long stack | Instruction misses |
+| --- | ---: | ---: | ---: | ---: |
+| Burst | 339,565 → 327,351 | 5,283 → 5,020 | 5,344 → 5,020 | 283 → 256 |
+| Dense second strike | 373,846 → 360,817 | 6,197 → 6,147 | 6,218 → 6,156 | 332 → 330 |
+| Offset strike | 348,698 → 336,688 | 5,792 → 5,700 | 5,803 → 5,711 | 388 → 377 |
+
+The dense strike touched 3,034 distinct data lines, up one. The extra line came from read-only constants. With 1,024 lines in the model, at least 2,010 of those lines must miss. All three chords still improved when the traces were replayed at both matching 4 KiB page positions against the stack. Results vary with placement. At one position the held pad, layered patch and storm had 81, 45 and 11 more data misses respectively.
+
+In 24 pad replays using DriftOS note events, stereo samples matched exactly and all 19,290 callbacks used fewer instructions. Over the separate 3,467-block chord passage, the peak fell from 414,172 to 401,805. For comparison, the packaged 0.4.4-sp16.29 peaked at 423,594. After warm-up the passage averaged 3,751 modeled data misses per callback, down from 3,786, though individual blocks went up or down. A physical SP-16 has not been timed or checked for audible crackle.
+
 ### SP-16 reverb, Motion, control tick and pair-mixer instruction trims
 
 Seven bit-exact trims to the ARMv7 audio path, none of which changes a parameter, a sound or the panel. The reverb's feedback writes compute their four addresses in one vector and keep the line-modulation and tap registers resident across the span instead of through a stack array, and its shimmer test is hoisted out of the sample loop. Motion shapes and the phaser's LFO use the short sine reduction (their phases are never negative), which also shrinks `sharedMotionPoint` by about 2 KiB. In `Engine::control`, both oscillators' wave position, frame and morph step are worked out in one 2-lane NEON pass; the band level reads the highest unison increment's bits directly; the filter coefficients no longer bounce through the stack; and the two newest-voice telemetry blocks are one. The paired low-pass mixer builds its coefficient vectors from duplicated loads and reads both voices' samples straight into one register, and the paired air ramp does the same. The first oscillator of a paired four-stream voice stores its product instead of adding to a cleared buffer, which moved that clear into the other branch. A new note draws its eight phases and wobbles in two four-lane batches. The 26 placed audio functions then received a new order from 21,759 orders replayed through the 13 recorded data and instruction traces.
@@ -512,7 +528,7 @@ Against the previous local build (`5dcdfebc35e626fe329b4ead52f22c7a45ea78d5205b3
 
 Mean and peak Cortex-A9 QEMU guest instructions fell on all 17 workloads: means by 1.20% (`split-1f`) to 3.96% (`burst`) and peaks by 1.19% to 3.91%. In the burst the peak fell from 339,565 to 327,351, in the dense second strike from 373,846 to 360,817, in the offset strike from 348,698 to 336,688, and the held default pad from 76,882.9 to 75,051.7 on average. Every one of the 3,467 blocks of the 192-chord passage fell (the worst by 2,068); the mean fell from 260,108.9 to 250,065.7 and the 64 follow-up strikes peaked at 401,805 instead of 414,172 (p95 397,919 against 410,266).
 
-Modeled data cache behaviour did not improve with the instructions. At callback 128 on the short stack layout, data misses rose from 5,283 to 5,539 in the burst, from 6,197 to 6,261 on the dense second strike and from 5,792 to 5,796 in the offset strike (long layout: 5,344 to 5,488, 6,218 to 6,269 and 5,803 to 5,785). Instruction misses fell from 283 to 256, 332 to 327 and 388 to 377. Across the ten unit scenes data misses rose in nine, by 2 (`automation`) to 256 (`burst`), and fell only in `hit-default` (2,828 to 2,779). They remain well under the 6,769, 6,758 and 6,681 of the build two sections below. The smaller `.text` (4,552 bytes less) shortens the `.clap` by one page, which moves the emulator's buffers by 4 KiB against the stack. Replaying recorded traces of an earlier order of this build with that placement matched gave 36 to 47 fewer data misses than the previous build in the burst, dense and offset strikes; the final order was not replayed that way, and the unit's loader may place the buffers differently. Whether the 1,800 to 13,000 fewer instructions outweigh the extra data misses on the Cortex-A9, which has no hardware L1 data prefetcher here, needs a hardware run. A physical SP-16 has not been timed, and the change has not been listened to on one.
+At callback 128, this intermediate build raised modeled data misses in nine of ten scenes on the short stack layout. The burst went from 5,283 to 5,539 misses, the dense second strike from 6,197 to 6,261 and the offset strike from 5,792 to 5,796. The smaller binary also changed where QEMU mapped the data. Replaying both traces at matching 4 KiB page positions against the stack gave mixed results. At one position the three counts rose by 47, 49 and 52. At the other the burst rose by 5 while the dense and offset strikes fell by 49 and 26. The wavetable change above addresses those conflicts.
 
 ### SP-16 voice-major rendering and code order
 
