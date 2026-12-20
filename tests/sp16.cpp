@@ -486,6 +486,75 @@ bool checkSaveMarks (const clap_plugin_factory_t& factory)
     return saveMarkFailures == 0;
 }
 #if defined(__arm__)
+// Force a render boundary before every parameter on one instance with an ignored
+// event. The other can group the ramps, but must show and play the same samples.
+static void checkParameterSpans (const clap_plugin_factory_t& factory)
+{
+    Fixture f[2];
+    for (auto& synth : f)
+    {
+        synth.attach (factory);
+        synth.setValue (strum, 0);
+        synth.setValue (osc1Unison, 4);
+        synth.setValue (osc2Unison, 4);
+        synth.plugin->reset (synth.plugin);
+    }
+    using Events = std::vector<const clap_event_header_t*>;
+    uint64_t now = 0;
+    unsigned saved;
+    asm volatile ("vmrs %0, fpscr" : "=r" (saved));
+    for (int block = 0; block < 80; ++block)
+    {
+        // Then change rounding between short callbacks that share a control tick.
+        const uint32_t n = block < 48 ? (block % 3 == 0 ? 37 : 64) : 13;
+        clap_event_param_value_t edits[64] {};
+        clap_event_header_t boundaries[64] {};
+        clap_event_note_t note {};
+        Events events[2];
+        // Start off the tick grid so a panel update cannot hide a missed control tick.
+        for (uint32_t i = 1; i < n; ++i)
+        {
+            boundaries[i] = { sizeof (boundaries[i]), i, 1, 0, 0 }; // outside the core event space
+            events[0].push_back (&boundaries[i]);
+            auto& edit = edits[i];
+            edit.header = { sizeof (edit), i, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 };
+            edit.param_id = i % 3 == 0 ? resonance : cutoff;
+            edit.value = i % 3 == 0 ? 0.5 : ((now + i) % 31) / 32.0;
+            for (auto& list : events) list.push_back (&edit.header);
+            if (i == 1u + (uint32_t) (block % 12))
+            {
+                const bool on = block % 12 < 6;
+                note.header = { sizeof (note), i, CLAP_CORE_EVENT_SPACE_ID,
+                                uint16_t (on ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF), 0 };
+                note.note_id = -1;
+                note.key = int16_t (42 + block % 6);
+                note.velocity = 0.8;
+                for (auto& list : events) list.push_back (&note.header);
+            }
+        }
+        for (int k = 0; k < 2; ++k)
+        {
+            f[k].in = { &events[k],
+                [] (const clap_input_events_t* e) { return (uint32_t) static_cast<const Events*> (e->ctx)->size(); },
+                [] (const clap_input_events_t* e, uint32_t i) { return (*static_cast<const Events*> (e->ctx))[i]; } };
+            f[k].process.frames_count = n;
+            f[k].process.steady_time = (int64_t) now;
+            const unsigned mode = block < 48 ? 0 : block % 4;
+            const unsigned fp = (saved & ~(3u << 22)) | (mode << 22);
+            asm volatile ("vmsr fpscr, %0" :: "r" (fp) : "memory");
+            f[k].block();
+            asm volatile ("vmsr fpscr, %0" :: "r" (saved) : "memory");
+            f[k].frame (true);
+        }
+        assert (std::memcmp (f[0].left, f[1].left, n * sizeof (float)) == 0);
+        assert (std::memcmp (f[0].right, f[1].right, n * sizeof (float)) == 0);
+        assert (f[0].pixels == f[1].pixels);
+        assert (f[0].values() == f[1].values());
+        now += n;
+    }
+    for (auto& synth : f) synth.stop();
+}
+
 // Sixteen frames never mix a tick ahead. Compare the same notes and releases
 // with two, three and four ticks at once, plus callbacks that split a tick.
 static void checkDenseSpans (const clap_plugin_factory_t& factory)
@@ -1146,6 +1215,7 @@ int main (int argc, char** argv)
     f.stop();
 #if defined(__arm__)
     checkDenseSpans (*factory);
+    checkParameterSpans (*factory);
     // Both channels of the packaged 0.4.4-sp16.29 instrument, before the oscillator changes.
     assert (repeatedPadHash (*factory) == 0x0b2dcb3453d22151ull);
     // Stereo reference from the preceding SP-16 build, including a mode change mid-fade.

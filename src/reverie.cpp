@@ -903,7 +903,7 @@ REVERIE_AUDIO_CODE (pluginProcess) clap_process_status pluginProcess (const clap
         }
     tellHost (p, process->out_events, 0);
 
-    // Each event on its own sample: render up to it, then take it.
+    // Keep event order and render up to every note, controller and control tick.
     const auto* in = process->in_events;
     const uint32_t count = in != nullptr ? in->size (in) : 0;
     uint32_t at = 0;
@@ -913,6 +913,21 @@ REVERIE_AUDIO_CODE (pluginProcess) clap_process_status pluginProcess (const clap
         const uint32_t time = std::min (e->time, frames);
         if (time > at)
         {
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            // The first span starts the audition and establishes the panel clock.
+            // Only look ahead on fragments shorter than one four-sample vector.
+            if (at != 0 && time - at < 4 && e->space_id == CLAP_CORE_EVENT_SPACE_ID
+                && e->type == CLAP_EVENT_PARAM_VALUE && p.engine.canBatchParameter (time - at))
+            {
+                // The combined span must still use the same short-span pan products.
+                const uint32_t next = i + 1 < count ? std::min (in->get (in, i + 1)->time, frames) : frames;
+                if (next - at < Engine::longSpanFrames)
+                {
+                    handle (p, e);
+                    continue;
+                }
+            }
+#endif
 #ifdef REVERIE_SP16
             if (at == 0) playAudition (p, frames);
 #endif

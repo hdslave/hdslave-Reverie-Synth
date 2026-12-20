@@ -489,6 +489,21 @@ public:
     void pitchBend (float amount) { bend = std::clamp (amount, -1.0f, 1.0f) * 2.0f; } // two semitones
 
     // --- Rendering -------------------------------------------------------------------------------------------------
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // Short spans use cached pan products. A longer span recomputes the gains,
+    // which may have been cached under a different host rounding mode.
+    static constexpr int longSpanFrames = 8;
+
+    // Once a tick has started, its render coefficients and ramps are fixed. set() only
+    // changes inputs for the next tick or note. Keep every publish() that would update
+    // the panel, even if the events are closer together than one control tick.
+    bool canBatchParameter (uint32_t frames) const
+    {
+        return tickPos != 0 && frames <= (uint32_t) (tickSize - tickPos)
+            && now + frames - publishedAt < tickSize && fast::neonMatchesScalar();
+    }
+#endif
+
     REVERIE_AUDIO_CODE (render) void render (float* left, float* right, uint32_t frames)
     {
         while (frames > 0)
@@ -2124,20 +2139,21 @@ private:
     // The two channels have independent filter histories and share one noise draw.
     REVERIE_AUDIO_CODE (addStereoAir) __attribute__((noinline)) void addStereoAir (float* left, float* right, const float* air, int n)
     {
-        const float c = sh.airCoef, hc = sh.airHigh;
+        const float32x2_t c = vld1_dup_f32 (&sh.airCoef), hc = vld1_dup_f32 (&sh.airHigh);
         uint32_t x = noise;
         float32x2_t low = vld1_f32 (airLp), high = vld1_f32 (airHp);
         for (int j = 0; j < n; ++j)
         {
             x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-            const int32x2_t sample = { (int16_t) x, (int16_t) (x >> 16) };
-            const float32x2_t input = vcvt_n_f32_s32 (sample, 15);
-            low = vmla_n_f32 (low, vsub_f32 (input, low), c);
-            high = vmla_n_f32 (high, vsub_f32 (low, high), hc);
-            const float32x2_t dry = { left[j], right[j] };
-            const auto wet = vmla_n_f32 (dry, vsub_f32 (low, high), air[j]);
-            left[j] = vget_lane_f32 (wet, 0);
-            right[j] = vget_lane_f32 (wet, 1);
+            // Sign-extend both halves of the same draw in place, low half on the left.
+            const int16x4_t packed = vreinterpret_s16_u32 (vdup_n_u32 (x));
+            const float32x2_t input = vcvt_n_f32_s32 (vget_low_s32 (vmovl_s16 (packed)), 15);
+            low = vmla_f32 (low, vsub_f32 (input, low), c);
+            high = vmla_f32 (high, vsub_f32 (low, high), hc);
+            const float32x2_t dry = vld1_lane_f32 (right + j, vld1_dup_f32 (left + j), 1);
+            const auto wet = vmla_f32 (dry, vsub_f32 (low, high), vld1_dup_f32 (air + j));
+            vst1_lane_f32 (left + j, wet, 0);
+            vst1_lane_f32 (right + j, wet, 1);
         }
         vst1_f32 (airLp, low);
         vst1_f32 (airHp, high);
@@ -2165,7 +2181,7 @@ private:
 #endif
         const MixOptions mix { fpMode, vectorMix };
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        if (vectorMix && (n >= 8 || (n == 4 && fadingSlots != 0)) && (fadingSlots != 0 || activeCount >= 16))
+        if (vectorMix && (n >= longSpanFrames || (n == 4 && fadingSlots != 0)) && (fadingSlots != 0 || activeCount >= 16))
             breathing = renderStereoMix (left, right, air, fpMode, n);
         else
 #endif
@@ -2587,7 +2603,7 @@ private:
 #endif
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         if constexpr (fixedFrames == tickSize) renderLongOscillators<tickSize> (v, lr, n, mix.fpMode);
-        else if (n >= 8) renderLongOscillators<0> (v, lr, n, mix.fpMode);
+        else if (n >= longSpanFrames) renderLongOscillators<0> (v, lr, n, mix.fpMode);
         else
         {
             float* const shortPan = shortPanStorage[v.shortPanSlot];
@@ -2698,7 +2714,7 @@ private:
 
     void renderGroupedOscillators (VoiceRenderState& voice, float* lr, int n, uint32_t fpMode)
     {
-        const float* pan = n < 8 ? groupedShortPan (voice, fpMode) : nullptr;
+        const float* pan = n < longSpanFrames ? groupedShortPan (voice, fpMode) : nullptr;
         if (sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
             && voice.oscGain[0] > 0.0f && voice.oscGain[1] > 0.0f)
         {
@@ -2769,7 +2785,11 @@ private:
     {
         const auto pairDup = [] (const float& va, const float& vb)
         {
-            return vcombine_f32 (vld1_dup_f32 (&va), vld1_dup_f32 (&vb));
+            // Load directly into the two stereo halves, without a register copy per pair.
+            float32x4_t pair;
+            asm ("vld1.32 {%e0[]}, %1\n\t"
+                 "vld1.32 {%f0[]}, %2" : "=w" (pair) : "Q" (va), "Q" (vb));
+            return pair;
         };
         const PairSvf::Coefficients resonant { pairDup (a.a1, b.a1), pairDup (a.a2, b.a2), pairDup (a.a3, b.a3) };
         auto firstCoefficients = resonant;
@@ -2810,8 +2830,11 @@ private:
         }
         first.store (a.filterState[0], b.filterState[0]);
         if constexpr (twoStages) second.store (a.filterState[1], b.filterState[1]);
-        a.ampNow = std::max (0.0f, vgetq_lane_f32 (gain, 0));
-        b.ampNow = std::max (0.0f, vgetq_lane_f32 (gain, 2));
+        // Match max(0, value), including +0 for a negative zero or unordered value.
+        const float32x4_t zero = vdupq_n_f32 (0.0f);
+        gain = vbslq_f32 (fast::greaterThan (gain, zero), gain, zero);
+        vst1q_lane_f32 (&a.ampNow, gain, 0);
+        vst1q_lane_f32 (&b.ampNow, gain, 2);
     }
 
     static void mixPairAir (VoiceRenderState& a, VoiceRenderState& b, float* air, int n)
@@ -2851,8 +2874,10 @@ private:
             air[j] = (air[j] + vget_lane_f32 (amount, 0)) + vget_lane_f32 (amount, 1);
             amount = vadd_f32 (amount, step);
         }
-        a.airNow = std::max (0.0f, vget_lane_f32 (amount, 0));
-        b.airNow = std::max (0.0f, vget_lane_f32 (amount, 1));
+        const float32x2_t zero = vdup_n_f32 (0.0f);
+        amount = vbsl_f32 (fast::greaterThan (amount, zero), amount, zero);
+        vst1_lane_f32 (&a.airNow, amount, 0);
+        vst1_lane_f32 (&b.airNow, amount, 1);
     }
 
     REVERIE_AUDIO_CODE (renderPairIntoMix) __attribute__((noinline, noclone)) void renderPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, float* output, float* air, uint32_t fpMode, int n)
@@ -2864,8 +2889,8 @@ private:
         if (sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
             && a.oscGain[0] > 0.0f && a.oscGain[1] > 0.0f && b.oscGain[0] > 0.0f && b.oscGain[1] > 0.0f)
         {
-            const float* panA = n < 8 ? groupedShortPan (a, fpMode) : nullptr;
-            const float* panB = n < 8 ? groupedShortPan (b, fpMode) : nullptr;
+            const float* panA = n < longSpanFrames ? groupedShortPan (a, fpMode) : nullptr;
+            const float* panB = n < longSpanFrames ? groupedShortPan (b, fpMode) : nullptr;
             renderFourStreams<false, true> (a, 0, lrA, n, panA, fpMode);
             renderFourStreams<false, true> (b, 0, lrB, n, panB, fpMode);
             renderFourStreams<false, false> (a, 1, lrA, n, panA ? panA + 2 * maxUnison : nullptr, fpMode);
