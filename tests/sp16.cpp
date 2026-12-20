@@ -204,7 +204,9 @@ void checkProgressionRecall (Fixture& f)
         r.at += n;
         return (int64_t) n;
     } };
+    f.setValue (publicId (inputMode), 1);
     assert (state && state->load (f.plugin, &stream));
+    assert (f.value (publicId (inputMode)) == 0);
     assert (f.value (100) == 1 && f.value (0) == 207 && f.value (97) == 18 && f.value (98) == -3);
     assert (f.params->value_to_text (f.plugin, 0, 207, name, sizeof (name)) && std::strcmp (name, "Onward") == 0);
     old.version = 1;
@@ -703,6 +705,79 @@ static uint64_t stealRoundingHash (const clap_plugin_factory_t& factory, bool sw
 
 } // namespace
 
+static void checkKeyMode (const clap_plugin_factory_t& factory, const char* out)
+{
+    Fixture f;
+    f.attach (factory);
+    const clap_id mode = publicId (inputMode);
+    f.setValue (latch, 1);
+    f.setValue (ensMix, 0);
+    f.setValue (dlyMix, 0);
+    f.setValue (revMix, 0);
+    f.setValue (ampRelease, 0);
+    assert (f.value (mode) == 0 && f.frame (true));
+    const auto pad = f.padPixel (0);
+    assert (f.block (CLAP_EVENT_NOTE_ON) > 0);
+    assert (f.touch (SIXTEEN_TOUCH_DOWN, 449, 58));
+    assert (f.value (mode) == 1 && f.frame() && f.padPixel (0) != pad);
+    f.capture (out, "key-mode");
+    assert (!f.touch (SIXTEEN_TOUCH_DOWN, 52, 231));
+    uint32_t ids[6] {};
+    char tab[SIXTEEN_SCREEN_V1_TAB_NAME_SIZE] {};
+    assert (f.screen->knobs (f.plugin, ids, tab));
+    for (auto id : ids) assert (id == SIXTEEN_SCREEN_V1_INVALID_PARAM_ID);
+    for (int i = 0; i < 64; ++i) f.block();
+    assert (f.block() == 0);
+
+    // A known sine at the incoming MIDI pitch, even with pad octave and latch set.
+    f.setValue (octave, -2);
+    f.setValue (strum, 1);
+    f.setValue (osc1Wave, 11);
+    f.setValue (osc1Pos, 0);
+    f.setValue (osc1Unison, 1);
+    f.setValue (osc2Level, 0);
+    f.setValue (drift, 0);
+    f.setValue (air, 0);
+    f.setValue (motionDepth, 0);
+    f.setValue (lfoPitch, 0);
+    auto midi = [&] (uint8_t status, uint8_t key, uint8_t value) {
+        clap_event_midi_t event { { sizeof (event), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0 },
+                                  0, { status, key, value } };
+        clap_input_events list { &event,
+            [] (const clap_input_events*) { return 1u; },
+            [] (const clap_input_events* e, uint32_t) { return &static_cast<const clap_event_midi_t*> (e->ctx)->header; } };
+        f.process.in_events = &list;
+        const float peak = f.block();
+        f.process.in_events = &f.in;
+        return peak;
+    };
+    assert (midi (0x90, 69, 100) > 0);
+    for (int i = 0; i < 48; ++i) f.block();
+    int crossings = 0;
+    float previous = f.left[255];
+    for (int i = 0; i < 48; ++i)
+    {
+        f.block();
+        for (float sample : f.left)
+        {
+            if (previous <= 0 && sample > 0) ++crossings;
+            previous = sample;
+        }
+    }
+    assert (std::abs (crossings * 48000.0 / (48 * 256) - 440.0) < 5.0);
+    midi (0xb0, 64, 127);
+    midi (0x90, 69, 0);
+    for (int i = 0; i < 32; ++i) f.block();
+    assert (f.block() > 0);
+    midi (0xb0, 64, 0);
+    for (int i = 0; i < 64; ++i) f.block();
+    assert (f.block() == 0);
+    assert (f.touch (SIXTEEN_TOUCH_DOWN, 449, 58) && f.value (mode) == 0);
+    assert (f.value (octave) == -2 && f.value (strum) == 1 && f.value (latch) == 1);
+    assert (f.touch (SIXTEEN_TOUCH_DOWN, 52, 231));
+    f.stop();
+}
+
 int main (int argc, char** argv)
 {
     assert (argc >= 2);
@@ -714,6 +789,7 @@ int main (int argc, char** argv)
     assert (factory);
     checkFactoryList (entry);
     checkPerformAnimation (*factory);
+    checkKeyMode (*factory, argc > 2 ? argv[2] : nullptr);
     checkUndertowAudio (*factory);
     const bool saveMarks = checkSaveMarks (*factory);
     std::printf ("Page edits marked for saving: %s\n", saveMarks ? "PASS" : "FAIL");
@@ -1226,6 +1302,6 @@ int main (int argc, char** argv)
     dlclose (dylib);
     if (! saveMarks || ! bothRangesMatch || ! oldChordReleased || ! retriggerKept || transitionJump > 1.0e-5f) return 1;
     assert (checkMoodNotes());
-    std::puts ("SP-16 screen v2/v1, 18 remote-controls pages, Mood, Prog banks, 88 parameters, chord pads, Motion gestures, factory discovery, bottom-row selection and wet phaser audio passed");
+    std::puts ("SP-16 screen v2/v1, 18 remote-controls pages, Mood, Prog banks, 89 parameters, Pad/Key Mode, Motion gestures, factory discovery, bottom-row selection and wet phaser audio passed");
     return 0;
 }

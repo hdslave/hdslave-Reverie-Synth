@@ -43,6 +43,7 @@ constexpr int w = SIXTEEN_SCREEN_DEFAULT_WIDTH, h = SIXTEEN_SCREEN_DEFAULT_HEIGH
 constexpr int headerH = 80, bodyTop = 114, paneW = w / 2;
 constexpr int patchX = 509, patchW = 262, arrowW = 36, patchH = 42;
 constexpr int viewsY = 43;
+constexpr int modeX = 398, modeY = 47, modeW = 103, modeH = 23;
 constexpr int padX = 8, padY = 118, padW = 90, padH = 30, padDX = 94, padDY = 33;
 constexpr int globeX = 397, globeY = 121, globeSize = 150;
 constexpr int globeCenterX = globeX + 75, globeCenterY = globeY + 67, globeRadius = 56;
@@ -59,7 +60,7 @@ struct Bank
 constexpr auto none = SIXTEEN_SCREEN_V1_INVALID_PARAM_ID;
 constexpr Bank chordBanks[] = {
     { "Progression", "CHORDS / PROG", { originalProgression, voicing, key, octave, strum, progBank } },
-    { "Feel", "CHORDS / FEEL", { humanize, bass, velocity, glide, latch, none } },
+    { "Feel", "CHORDS / FEEL", { humanize, bass, velocity, glide, latch, inputMode } },
     { "Mood", "CHORDS / MOOD", { mood, moodShift, none, none, none, none } },
 };
 constexpr Bank motionBanks[] = {
@@ -341,6 +342,12 @@ Sp16Screen::Touch Sp16Screen::touch (int phase, int x, int y)
             dirty = result.used = true;
             return result;
         }
+        if (!soundsOpen && page / 2 == 0 && inside (x, y, modeX, modeY, modeW, modeH))
+        {
+            result.edits.set (publicId (inputMode), plots.keyMode() ? 0.0f : 1.0f);
+            dirty = result.used = true;
+            return result;
+        }
         if (inside (x, y, patchX, viewsY, patchW, headerH - viewsY))
         {
             const int view = (x - patchX) * 3 / patchW;
@@ -374,7 +381,7 @@ Sp16Screen::Touch Sp16Screen::touch (int phase, int x, int y)
             dirty = result.used = true;
             return result;
         }
-        if (page / 2 == 0 && inside (x, y, padX, padY, 3 * padDX + padW, 3 * padDY + padH))
+        if (page / 2 == 0 && !plots.keyMode() && inside (x, y, padX, padY, 3 * padDX + padW, 3 * padDY + padH))
         {
             const int col = (x - padX) / padDX, row = (y - padY) / padDY;
             if ((x - padX) % padDX < padW && (y - padY) % padDY < padH)
@@ -447,7 +454,7 @@ uint32_t Sp16Screen::renderV2 (uint32_t* dstPixels, uint16_t width, uint16_t hei
         seen[i] = v;
     }
     const uint32_t sounding = telemetry.sounding.load (std::memory_order_relaxed);
-    const uint32_t held = telemetry.padsHeld.load (std::memory_order_relaxed);
+    const uint32_t held = seen[inputMode] != 0.0f ? 0 : telemetry.padsHeld.load (std::memory_order_relaxed);
     const uint32_t strikes = telemetry.strikes.load (std::memory_order_relaxed);
     const bool perform = !soundsOpen && page / 2 == 0;
     const int slot = telemetry.lastSlot.load (std::memory_order_relaxed);
@@ -539,15 +546,19 @@ void Sp16Screen::header (const Raster& r, int sound, int slot) const
 {
     static_assert (std::size (sp16Art::header) == w * headerH && std::size (sp16Art::water) == w * (h - bodyTop));
     std::copy_n (sp16Art::header, w * headerH, r.px);
+    const bool keys = seen[inputMode] != 0.0f;
     const auto& prog = progressionAt (selectedProgression (seen.data()));
-    char mode[16];
     const int set = shownChoice (mood);
-    if (set) std::snprintf (mode, sizeof (mode), "Mood %+d", shownChoice (moodShift));
-    else std::snprintf (mode, sizeof (mode), "%s %s", keyTonic (shownChoice (key), prog.minor), prog.minor ? "minor" : "major");
-    const int badgeW = textWidth<14> (mode) + 14;
-    r.gel (15, 54, badgeW, 21, 0xff1f728b, 0xfff4ffff, 0xff8adcdf, 0xffc3eff4);
-    centered<14> (r, 15 + badgeW / 2, 55, mode, ink::deep);
-    title (r, 23 + badgeW, 55, set ? moodNames[set] : prog.name);
+    if (!keys)
+    {
+        char mode[16];
+        if (set) std::snprintf (mode, sizeof (mode), "Mood %+d", shownChoice (moodShift));
+        else std::snprintf (mode, sizeof (mode), "%s %s", keyTonic (shownChoice (key), prog.minor), prog.minor ? "minor" : "major");
+        const int badgeW = textWidth<14> (mode) + 14;
+        r.gel (15, 54, badgeW, 21, 0xff1f728b, 0xfff4ffff, 0xff8adcdf, 0xffc3eff4);
+        centered<14> (r, 15 + badgeW / 2, 55, mode, ink::deep);
+        title (r, 23 + badgeW, 55, set ? moodNames[set] : prog.name);
+    }
 
     button (r, patchX, 7, arrowW - 2, 29, false);
     button (r, patchX + arrowW, 7, patchW - 2 * arrowW, 29, soundsOpen);
@@ -577,6 +588,13 @@ void Sp16Screen::header (const Raster& r, int sound, int slot) const
         centered<14> (r, (x + end) / 2 - 1, 49, viewNames[i], active ? ink::deep : ink::white);
     }
 
+    if (!soundsOpen && page / 2 == 0)
+    {
+        button (r, modeX, modeY, modeW, modeH, keys);
+        centered<14> (r, modeX + modeW / 2, modeY + 2,
+                      keys ? "Key Mode" : "Pad Mode", keys ? ink::deep : ink::white);
+    }
+
     r.gradient (0, headerH, w, 15, 0xff82cbd9, 0xff277e93);
     r.gradient (0, headerH + 15, w, bodyTop - headerH - 15, 0xff176a79, 0xff43949b);
     r.box (0, headerH, w, 1, ink::ice);
@@ -602,7 +620,7 @@ void Sp16Screen::header (const Raster& r, int sound, int slot) const
         title (r, x + 18, 87, pages[s].heading);
         if (s == Screen::chordsPage)
         {
-            if (slot >= 0 && slot < padSlots)
+            if (!keys && slot >= 0 && slot < padSlots)
             {
                 char name[32], caption[48];
                 if (set)
@@ -620,8 +638,13 @@ void Sp16Screen::header (const Raster& r, int sound, int slot) const
         {
             const int bx = bankX (s, b), width = bankWidth (pages[s].banks[b]);
             const bool active = focused && b == banks[s];
-            if (active) button (r, bx + 1, 86, width - 2, 22, true);
-            centered<14> (r, bx + width / 2, 88, pages[s].banks[b].name, active ? ink::deep : ink::white);
+            // Feel still offers the input switch on encoder 6.
+            const bool muted = keys && s == Screen::chordsPage && pages[s].banks[b].ids[5] != inputMode;
+            if (active && muted)
+                r.gel (bx + 1, 86, width - 2, 22, Screen::mutedRule, 0xffeef1f1, Screen::mutedBed, 0xffc5cecf);
+            else if (active) button (r, bx + 1, 86, width - 2, 22, true);
+            const Ink label = muted ? (active ? Screen::mutedText : 0xffc0d0d0) : (active ? ink::deep : ink::white);
+            centered<14> (r, bx + width / 2, 88, pages[s].banks[b].name, label);
         }
     }
 }
@@ -661,6 +684,13 @@ void Sp16Screen::performance (const Raster& r, uint32_t sounding, uint32_t held,
     for (int slot = 0; slot < padSlots; ++slot)
     {
         const int x = padX + (slot % 4) * padDX, y = padY + (3 - slot / 4) * padDY;
+        if (seen[inputMode] != 0.0f)
+        {
+            r.gel (x, y, padW, padH, Screen::mutedRule, 0xffeef1f1, Screen::mutedBed, 0xffc5cecf);
+            const char number[] = { char ('0' + (slot + 1) / 10), char ('0' + (slot + 1) % 10), 0 };
+            centered<14> (r, x + padW / 2, y + 5, number, Screen::mutedText);
+            continue;
+        }
         const bool lift = ! set && slot >= 8, on = (held & (1u << slot)) != 0;
         if (on) r.gel (x, y, padW, padH, 0xffae7c34, 0xfffff3bb, 0xffffd77c, 0xffffc262);
         else if (lift) r.gel (x, y, padW, padH, 0xff70a385, 0xffeaffdf, 0xffb4e3be, 0xffa7d8be);

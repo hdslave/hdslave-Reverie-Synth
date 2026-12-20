@@ -64,8 +64,10 @@ private:
     float live (uint32_t id) const { return values[id].load (std::memory_order_relaxed); }
     int choice (uint32_t id) const { return (int) std::lround (live (id)); }
     static constexpr Ink mutedBed = 0xffd4dcdc, mutedRule = 0xffafbcbc, mutedText = 0xff536265;
+    bool keyMode() const { return live (ParamId::inputMode) != 0.0f; }
     bool controlEnabled (uint32_t row) const
     {
+        if (keyMode() && ParamId::isPadRow (row)) return false;
         return (row != ParamId::progression && row != ParamId::originalProgression && row != ParamId::progBank
                 && row != ParamId::key && row != ParamId::voicing)
             || choice (ParamId::mood) == 0;

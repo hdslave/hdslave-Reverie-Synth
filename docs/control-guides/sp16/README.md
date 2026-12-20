@@ -22,6 +22,12 @@ These controls apply to **0.4.4-sp16.30**. The illustrations show 0.4.4-sp16.24.
 
 </details>
 
+## Input mode
+
+On **Perform**, tap **Pad Mode** to switch to **Key Mode**. The same setting is on encoder 6 in **Chords / Feel**.
+Key Mode plays incoming MIDI notes at their own pitch. The touchscreen chord pads and their encoder assignments are inactive.
+Switch back to recall your saved pad settings. Factory sounds keep your selected mode.
+
 ## Parameter sheets
 
 [Chords / Original through Chords / Factory](#controls-01) · [Motion / Path through Motion / Y Routes](#controls-02) · [Osc / Morph through Osc / Voice](#controls-03) · [Filter / Response through Amp / LFO](#controls-04) · [FX / Ens + Delay through FX / Phaser](#controls-05)

@@ -154,7 +154,7 @@ struct Plugin
     std::atomic<bool> redraw16Pending { false };
     std::atomic<bool> sp16Open { false };
     std::atomic<bool> sp16Moving { true };
-    bool shownMoodOn = false;
+    bool shownMoodOn = false, shownKeyMode = false;
     enum class MotionGesture : uint8_t { closed, queued, coalesced, valuesOnly };
     MotionGesture motionGesture = MotionGesture::closed; // main thread
     // clap.state's mark_dirty. A host may save only a state marked dirty, and may not count the page's own value
@@ -246,10 +246,12 @@ void refreshChordControls (Plugin& p, int progressionBefore = -1)
     const bool factory = p.values[ParamId::progBank].load (std::memory_order_relaxed) != 0;
 #ifdef REVERIE_SP16
     const bool moodOn = std::lround (p.values[ParamId::mood].load (std::memory_order_relaxed)) != 0;
-    if (factory != p.shownFactoryBank || moodOn != p.shownMoodOn)
+    const bool keyMode = p.values[ParamId::inputMode].load (std::memory_order_relaxed) != 0;
+    if (factory != p.shownFactoryBank || moodOn != p.shownMoodOn || keyMode != p.shownKeyMode)
     {
         p.shownFactoryBank = factory;
         p.shownMoodOn = moodOn;
+        p.shownKeyMode = keyMode;
         if (p.hostRemote && p.hostRemote->changed) p.hostRemote->changed (p.host);
     }
 #else
@@ -400,6 +402,31 @@ bool paramsFromText (const clap_plugin*, clap_id id, const char* text, double* v
     return true;
 }
 
+void applyEngineValue (Plugin& p, int index, float value)
+{
+    if (index == ParamId::inputMode)
+    {
+        if (p.applied[index] != value)
+        {
+            p.engine.inputModeChanged();
+#ifdef REVERIE_SP16
+            if (value != 0.0f)
+                p.audition.store (0, std::memory_order_relaxed);
+            p.auditionKey = -1;
+#endif
+        }
+    }
+    else p.engine.set ((uint32_t) index, value);
+    p.applied[index] = value;
+}
+
+void inputNoteOn (Plugin& p, int key, float velocity, int channel, int32_t noteId = -1)
+{
+    if (p.applied[ParamId::inputMode] != 0.0f)
+        p.engine.keyOn (key, velocity, channel, noteId);
+    else p.engine.noteOn (key, velocity, channel, noteId);
+}
+
 // MIDI: notes, pitch bend, and the controllers the engine reads: the mod wheel (1, moves Motion's Y), sustain (64),
 // Melodee's ties and slides (legato 68, portamento 84 naming the held pad) and the channel modes (120, 121, 123
 // at 0: they stop sound or notes and never move a parameter).
@@ -410,7 +437,7 @@ void midi (Plugin& p, const uint8_t* data)
     switch (status)
     {
         case 0x90:
-            if (b > 0) { p.engine.noteOn (a, (float) b / 127.0f, channel); break; }
+            if (b > 0) { inputNoteOn (p, a, (float) b / 127.0f, channel); break; }
             [[fallthrough]]; // MIDI 1.0 reserves velocity zero for a release.
         case 0x80: p.engine.noteOff (a, channel); break;
         case 0xb0: p.engine.controller (a, b, channel); break;
@@ -433,19 +460,28 @@ REVERIE_AUDIO_CODE (handle) void handle (Plugin& p, const clap_event_header* e)
                 break;
             const float value = clampParam (paramTable[index], (float) v->value);
             const bool moved = p.applied[index] != value;
-            const bool chordTextChanged = moved && (index == ParamId::progression
-              || index == ParamId::originalProgression || index == ParamId::progBank || index == ParamId::mood);
-            const int before = chordTextChanged ? selectedProgression (p.applied) : 0;
-            p.applied[index] = value;
-            p.values[index].store (value, std::memory_order_relaxed);
-            if (chordTextChanged)
+            if (index == ParamId::inputMode)
             {
-                const bool keyChanged = progressionMinor (before) != progressionMinor (selectedProgression (p.applied));
-                if (keyChanged) p.keyTextMoved.store (true, std::memory_order_release);
-                if ((keyChanged || index == ParamId::progBank || index == ParamId::mood) && p.host->request_callback)
-                    p.host->request_callback (p.host);
+                p.values[index].store (value, std::memory_order_relaxed);
+                applyEngineValue (p, index, value);
+                if (moved && p.host->request_callback) p.host->request_callback (p.host);
             }
-            p.engine.set ((uint32_t) index, value);
+            else
+            {
+                const bool chordTextChanged = moved && (index == ParamId::progression
+                  || index == ParamId::originalProgression || index == ParamId::progBank || index == ParamId::mood);
+                const int before = chordTextChanged ? selectedProgression (p.applied) : 0;
+                p.applied[index] = value;
+                p.values[index].store (value, std::memory_order_relaxed);
+                if (chordTextChanged)
+                {
+                    const bool keyChanged = progressionMinor (before) != progressionMinor (selectedProgression (p.applied));
+                    if (keyChanged) p.keyTextMoved.store (true, std::memory_order_release);
+                    if ((keyChanged || index == ParamId::progBank || index == ParamId::mood) && p.host->request_callback)
+                        p.host->request_callback (p.host);
+                }
+                p.engine.set ((uint32_t) index, value);
+            }
             p.valuesMoved |= moved;
             break;
         }
@@ -454,7 +490,7 @@ REVERIE_AUDIO_CODE (handle) void handle (Plugin& p, const clap_event_header* e)
             const auto& n = *reinterpret_cast<const clap_event_note*> (e);
             if (n.port_index == 0 && n.channel >= 0 && n.channel < 16 && n.key >= 0 && n.key < 128
                 && std::isfinite (n.velocity))
-                p.engine.noteOn (n.key, (float) n.velocity, n.channel, n.note_id);
+                inputNoteOn (p, n.key, (float) n.velocity, n.channel, n.note_id);
             break;
         }
         case CLAP_EVENT_NOTE_OFF:
@@ -586,7 +622,7 @@ void setAll (Plugin& p, const float* values, uint32_t changes = valuesChanged)
     p.mainChanges.fetch_or (changes, std::memory_order_release);
     if (! p.active)
         for (int i = 0; i < paramCount; ++i)
-            p.applied[i] = values[i], p.engine.set ((uint32_t) i, values[i]);
+            applyEngineValue (p, i, values[i]);
     refreshChordControls (p, progressionBefore);
     requestPaint (p);
 }
@@ -717,8 +753,7 @@ bool pluginInit (const clap_plugin* plugin)
     for (int i = 0; i < paramCount; ++i)
     {
         p.values[i].store (paramTable[i].def, std::memory_order_relaxed);
-        p.applied[i] = paramTable[i].def;
-        p.engine.set ((uint32_t) i, paramTable[i].def);
+        applyEngineValue (p, i, paramTable[i].def);
     }
     (void) WaveBank::get(); // the waves, made once (main thread)
     (void) padsJson();
@@ -759,8 +794,7 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
     for (int i = 0; i < paramCount; ++i)
     {
         const float v = p.values[i].load (std::memory_order_relaxed);
-        p.applied[i] = v;
-        p.engine.set ((uint32_t) i, v);
+        applyEngineValue (p, i, v);
     }
     p.mainChanges.store (0, std::memory_order_relaxed);
     p.spare.assign (std::max<uint32_t> (maxFrames, 1) + 16, 0.0f);
@@ -832,7 +866,7 @@ REVERIE_AUDIO_CODE (playAudition) __attribute__((noinline)) void playAudition (P
         p.engine.noteOff (p.auditionKey);
         p.auditionKey = -1;
     }
-    if (strike)
+    if (strike && p.applied[ParamId::inputMode] == 0.0f)
     {
         p.auditionKey = auditionKeyBase + int (touch & auditionSlotMask);
         p.engine.noteOn (p.auditionKey, 0.8f);
@@ -899,7 +933,7 @@ REVERIE_AUDIO_CODE (pluginProcess) clap_process_status pluginProcess (const clap
         {
             const float v = p.values[i].load (std::memory_order_relaxed);
             if (v != p.applied[i])
-                p.applied[i] = v, p.engine.set ((uint32_t) i, v), p.valuesMoved = true;
+                applyEngineValue (p, i, v), p.valuesMoved = true;
         }
     tellHost (p, process->out_events, 0);
 
@@ -1023,7 +1057,7 @@ bool applyScreenEdits (Plugin& p, const hdui::Edits& edits)
         p.outgoing.set ((uint32_t) index);
         p.mainChanges.fetch_or (valuesChanged, std::memory_order_release);
         if (! p.active)
-            p.applied[index] = p.values[index].load (std::memory_order_relaxed), p.engine.set ((uint32_t) index, p.applied[index]);
+            applyEngineValue (p, index, p.values[index].load (std::memory_order_relaxed));
         changed = true;
     }
     if (changed && p.hostParams != nullptr)
@@ -1110,7 +1144,7 @@ bool applySp16Edits (Plugin& p, bool nextMotionDrag, const hdui::Edits& edits)
         p.values[index].store (value, std::memory_order_relaxed);
         p.mainChanges.fetch_or (valuesChanged, std::memory_order_release);
         if (! p.active)
-            p.applied[index] = value, p.engine.set ((uint32_t) index, value);
+            applyEngineValue (p, index, value);
         const bool paired = p.motionGesture == Motion::queued || p.motionGesture == Motion::coalesced;
         const bool axis = index == ParamId::motionX || index == ParamId::motionY;
         if (paired && axis)

@@ -54,7 +54,7 @@ enum : uint32_t
 #ifdef REVERIE_SP16
     phaserMix = 80, phaserRate, phaserFeedback, phaserEnv,
 #endif
-    mood, moodShift, originalProgression, progBank, count
+    mood, moodShift, originalProgression, progBank, inputMode, count
 };
 static_assert (osc2Wave == osc1Wave + 8 && width == 26 && motionShape == 50 && yAmt2 == 66 && volume == 79, "the ids are fixed");
 #ifdef REVERIE_SP16
@@ -66,6 +66,7 @@ constexpr uint32_t chordSection = 10; // the original chord rows
 // The archived wave sequencer uses public IDs 84 through 96. Keep the engine arrays compact.
 constexpr uint32_t firstMoodId = 97;
 inline constexpr uint32_t publicId (uint32_t row) { return row < mood ? row : firstMoodId + (row - mood); }
+inline constexpr bool isPadRow (uint32_t row) { return row < chordSection || (row >= mood && row < inputMode); }
 inline constexpr bool isSoundRow (uint32_t row) { return row >= chordSection && row < mood; }
 inline constexpr uint32_t osc (int o, uint32_t field) { return (o == 0 ? osc1Wave : osc2Wave) + field; }
 } // namespace ParamId
@@ -276,6 +277,8 @@ inline const Param* makeTable()
     static constexpr const char* banks[] = { "Original", "Factory" };
     b.add (originalProgression, "Original Prog", "PROG", "Chords", 0, progressionCount - 1, 0, K::choice, U::choice, progressionNames);
     b.add (progBank, "Prog Bank", "BANK", "Chords", 0, 1, 0, K::choice, U::choice, banks);
+    static constexpr const char* inputModes[] = { "Pad Mode", "Key Mode" };
+    b.add (inputMode, "Input Mode", "MODE", "Chords", 0, 1, 0, K::choice, U::choice, inputModes);
     return b.list;
 }
 
