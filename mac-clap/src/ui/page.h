@@ -3,6 +3,7 @@
 #pragma once
 
 #include "screen_art.h"
+#include "desktop_type.h"
 
 #include <algorithm>
 #include <cmath>
@@ -59,23 +60,44 @@ struct Raster
 {
     Ink* px;
     int w, h;
+    int scale = 1;
+
+    int stride() const { return w * scale; }
 
     void box (int x, int y, int wide, int high, Ink c) const
     {
-        const int left = std::max (0, x), right = std::min (w, x + wide);
-        if (right <= left) return;
-        for (int j = std::max (0, y); j < std::min (h, y + high); ++j)
-            std::fill (px + j * w + left, px + j * w + right, c);
+        pixelBox (x * scale, y * scale, wide * scale, high * scale, c);
     }
-    void dot (int x, int y, Ink c) const
-    {
-        if (x >= 0 && x < w && y >= 0 && y < h)
-            px[y * w + x] = c;
-    }
+    void dot (int x, int y, Ink c) const { box (x, y, 1, 1, c); }
     void blend (int x, int y, Ink c, int t256) const
     {
-        if (x >= 0 && x < w && y >= 0 && y < h)
-            px[y * w + x] = mix (px[y * w + x], c, t256);
+        for (int j = 0; j < scale; ++j)
+            for (int i = 0; i < scale; ++i)
+                pixelBlend (x * scale + i, y * scale + j, c, t256);
+    }
+
+    void image (int x, int y, int wide, int high, const Ink* pixels) const
+    {
+        const int pitch = stride();
+        for (int row = 0; row < high; ++row)
+        {
+            const auto* top = pixels + row * wide;
+            auto* dst = px + (y + row) * scale * pitch + x * scale;
+            if (scale == 1)
+                std::copy_n (top, wide, dst);
+            else
+            {
+                const auto* bottom = top + (row + 1 < high ? wide : 0);
+                for (int col = 0; col < wide; ++col)
+                {
+                    const int right = std::min (col + 1, wide - 1);
+                    dst[2 * col] = top[col];
+                    dst[2 * col + 1] = mix (top[col], top[right], 128);
+                    dst[pitch + 2 * col] = mix (top[col], bottom[col], 128);
+                    dst[pitch + 2 * col + 1] = mix (dst[2 * col + 1], mix (bottom[col], bottom[right], 128), 128);
+                }
+            }
+        }
     }
     void frame (int x, int y, int wide, int high, Ink c) const
     {
@@ -86,12 +108,16 @@ struct Raster
     }
     void line (int x, int y, int endX, int endY, Ink c) const
     {
+        x *= scale;
+        y *= scale;
+        endX *= scale;
+        endY *= scale;
         const int dx = std::abs (endX - x), dy = -std::abs (endY - y);
         const int sx = x < endX ? 1 : -1, sy = y < endY ? 1 : -1;
         int error = dx + dy;
         for (;;)
         {
-            dot (x, y, c);
+            pixelBox (x, y, scale, scale, c);
             if (x == endX && y == endY) return;
             const int twice = 2 * error;
             if (twice >= dy) { error += dy; x += sx; }
@@ -116,10 +142,13 @@ struct Raster
     // A filled disc and a ring (radius r, integer centre).
     void disc (int cx, int cy, int r, Ink c) const
     {
+        cx *= scale;
+        cy *= scale;
+        r *= scale;
         for (int j = -r; j <= r; ++j)
         {
             const int half = (int) std::sqrt ((float) (r * r - j * j) + 0.25f);
-            box (cx - half, cy + j, 2 * half + 1, 1, c);
+            pixelBox (cx - half, cy + j, 2 * half + scale, scale, c);
         }
     }
     void ring (int cx, int cy, int r, Ink c) const
@@ -136,8 +165,8 @@ struct Raster
     }
     void gradient (int x, int y, int wide, int high, Ink top, Ink bottom) const
     {
-        for (int j = 0; j < high; ++j)
-            box (x, y + j, wide, 1, mix (top, bottom, j * 256 / std::max (1, high - 1)));
+        for (int j = 0; j < high * scale; ++j)
+            pixelBox (x * scale, y * scale + j, wide * scale, 1, mix (top, bottom, j * 256 / std::max (1, high * scale - 1)));
     }
 
     // Cut corners, a bright upper reflection and a darker lower lip, all on native pixel boundaries.
@@ -181,17 +210,18 @@ struct Raster
         const auto* widths = size == 12 ? art::width12 : art::width10;
         const auto* offsets = size == 12 ? art::offset12 : art::offset10;
         const auto* mask = size == 12 ? art::mask12 : art::mask10;
+        const auto* offsets2x = size == 12 ? desktopType::offset12 : desktopType::offset10;
+        const auto* mask2x = size == 12 ? desktopType::mask12 : desktopType::mask10;
         for (; *s; ++s)
         {
             const unsigned ch = glyph (*s);
             const int width = widths[ch];
-            const auto* row = mask + offsets[ch];
-            for (int j = 0; j < size + 2; ++j)
-                for (int i = 0; i < width; ++i)
+            const auto* row = scale == 1 ? mask + offsets[ch] : mask2x + offsets2x[ch];
+            for (int j = 0; j < (size + 2) * scale; ++j)
+                for (int i = 0; i < width * scale; ++i)
                 {
                     const int a = *row++;
-                    if (a == 255) dot (x + i, y + j, color);
-                    else if (a) blend (x + i, y + j, color, a);
+                    if (a) pixelBlend (x * scale + i, y * scale + j, color, a == 255 ? 256 : a);
                 }
             x += width;
         }
@@ -206,6 +236,25 @@ struct Raster
         text (mid - measure (s, size) / 2, y, s, color, size);
     }
 private:
+    void pixelBox (int x, int y, int wide, int high, Ink c) const
+    {
+        const int pitch = stride();
+        const int left = std::max (0, x), right = std::min (pitch, x + wide);
+        if (right <= left) return;
+        for (int j = std::max (0, y); j < std::min (h * scale, y + high); ++j)
+            std::fill (px + j * pitch + left, px + j * pitch + right, c);
+    }
+
+    void pixelBlend (int x, int y, Ink c, int alpha) const
+    {
+        const int pitch = stride();
+        if (x >= 0 && x < pitch && y >= 0 && y < h * scale)
+        {
+            auto& pixel = px[y * pitch + x];
+            pixel = mix (pixel, c, alpha);
+        }
+    }
+
     static unsigned glyph (char c)
     {
         return c >= 32 && c <= 126 ? (unsigned) (c - 32) : (unsigned) ('?' - 32);

@@ -98,7 +98,8 @@ void PanelUI::layoutSurface()
     const int nw = nativeWidth(), nh = nativeHeight();
     tiles_.resize (1);
     tiles_[0].screenRect = {0, 0, w_, h_};
-    surfacePixels_.resize (size_t (nw) * nh);
+    const int density = p_->surface->metrics.paintScale;
+    surfacePixels_.resize (size_t (nw) * nh * density * density);
     for (size_t i = 0; i < std::size (surfaceItems); ++i)
     {
         const auto& b = p_->surface->metrics.controls[i];
@@ -353,7 +354,8 @@ bool PanelUI::updateSurface()
     for (size_t i = 0; i < std::size (surfaceItems); ++i)
         if (hoverItem_ == surfaceItems[i]) header.hovered = (SurfaceControl) i;
     p_->surface->paint (p_->inner, surfacePixels_.data(), &header);
-    c_.blitSharp (surfacePixels_.data(), nativeWidth(), nativeHeight(), dst);
+    const int density = p_->surface->metrics.paintScale;
+    c_.blitSharp (surfacePixels_.data(), nativeWidth() * density, nativeHeight() * density, dst);
     drawHighlight (0, overlay);
     if (popup_ != PopupKind::None) drawPopup();
     return true;

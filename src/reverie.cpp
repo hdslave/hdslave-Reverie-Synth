@@ -74,6 +74,7 @@ struct Plugin
     // The Key's text follows the progression's mode (Db in a major one, C# in a minor one): set when the host moved
     // the progression to the other mode, so the main thread tells the host to read the text again.
     std::atomic<bool> keyTextMoved { false };
+    bool shownKeyMode = false;
     bool shownFactoryBank = false; // main thread: bank last announced to the host
     float applied[paramCount] {};
     Telemetry telemetry;
@@ -102,9 +103,11 @@ void requestPaint (const Plugin& p, uint32_t flags = 0)
 void refreshChordControls (Plugin& p, int progressionBefore = -1)
 {
     const bool factory = p.values[ParamId::progBank].load (std::memory_order_relaxed) != 0;
-    if (factory != p.shownFactoryBank)
+    const bool keyMode = p.values[ParamId::inputMode].load (std::memory_order_relaxed) != 0.0f;
+    if (factory != p.shownFactoryBank || keyMode != p.shownKeyMode)
     {
         p.shownFactoryBank = factory;
+        p.shownKeyMode = keyMode;
         if (p.hostRemote && p.hostRemote->changed) p.hostRemote->changed (p.host);
     }
     if (progressionBefore >= 0
@@ -202,6 +205,26 @@ bool paramsFromText (const clap_plugin*, clap_id id, const char* text, double* v
     return true;
 }
 
+void applyEngineValue (Plugin& p, int index, float value)
+{
+    if (index == ParamId::inputMode)
+    {
+        if (p.applied[index] != value)
+        {
+            p.engine.inputModeChanged();
+        }
+    }
+    else p.engine.set ((uint32_t) index, value);
+    p.applied[index] = value;
+}
+
+void inputNoteOn (Plugin& p, int key, float velocity, int channel, int32_t noteId = -1)
+{
+    if (p.applied[ParamId::inputMode] != 0.0f)
+        p.engine.keyOn (key, velocity, channel, noteId);
+    else p.engine.noteOn (key, velocity, channel, noteId);
+}
+
 // MIDI: notes, pitch bend, and the controllers the engine reads: the mod wheel (1, moves Motion's Y), sustain (64),
 // Melodee's ties and slides (legato 68, portamento 84 naming the held pad) and the channel modes (120, 121, 123
 // at 0: they stop sound or notes and never move a parameter).
@@ -212,7 +235,7 @@ void midi (Plugin& p, const uint8_t* data)
     switch (status)
     {
         case 0x90:
-            if (b > 0) { p.engine.noteOn (a, (float) b / 127.0f, channel); break; }
+            if (b > 0) { inputNoteOn (p, a, (float) b / 127.0f, channel); break; }
             [[fallthrough]]; // MIDI 1.0 reserves velocity zero for a release.
         case 0x80: p.engine.noteOff (a, channel); break;
         case 0xb0: p.engine.controller (a, b, channel); break;
@@ -238,8 +261,8 @@ void handle (Plugin& p, const clap_event_header* e)
             const bool chordTextChanged = moved && (index == ParamId::progression
               || index == ParamId::originalProgression || index == ParamId::progBank);
             const int before = chordTextChanged ? selectedProgression (p.applied) : 0;
-            p.applied[index] = value;
             p.values[index].store (value, std::memory_order_relaxed);
+            applyEngineValue (p, index, value);
             if (chordTextChanged)
             {
                 const bool keyChanged = progressionMinor (before) != progressionMinor (selectedProgression (p.applied));
@@ -247,7 +270,8 @@ void handle (Plugin& p, const clap_event_header* e)
                 if ((keyChanged || index == ParamId::progBank) && p.host->request_callback)
                     p.host->request_callback (p.host);
             }
-            p.engine.set ((uint32_t) index, value);
+            if (moved && index == ParamId::inputMode && p.host->request_callback)
+                p.host->request_callback (p.host);
             p.valuesMoved |= moved;
             break;
         }
@@ -256,7 +280,7 @@ void handle (Plugin& p, const clap_event_header* e)
             const auto& n = *reinterpret_cast<const clap_event_note*> (e);
             if (n.port_index == 0 && n.channel >= 0 && n.channel < 16 && n.key >= 0 && n.key < 128
                 && std::isfinite (n.velocity))
-                p.engine.noteOn (n.key, (float) n.velocity, n.channel, n.note_id);
+                inputNoteOn (p, n.key, (float) n.velocity, n.channel, n.note_id);
             break;
         }
         case CLAP_EVENT_NOTE_OFF:
@@ -311,6 +335,9 @@ bool remoteGet (const clap_plugin* plugin, uint32_t index, clap_remote_controls_
     else
         *page = { "Chords", 1, "Chord Setup", { publicId (mood), publicId (moodShift), publicId (progBank),
                                                 bass, latch, glide, velocity, factory ? original : progression }, false };
+    if (of (plugin).values[inputMode].load (std::memory_order_relaxed) != 0.0f)
+        std::fill_n (page->param_ids, std::size (page->param_ids), CLAP_INVALID_ID);
+    if (index == 0) page->param_ids[6] = publicId (inputMode);
     return true;
 }
 const clap_plugin_remote_controls remoteExtension { remoteCount, remoteGet };
@@ -361,7 +388,7 @@ void setAll (Plugin& p, const float* values)
     p.mainChanged.store (true, std::memory_order_release);
     if (! p.active)
         for (int i = 0; i < paramCount; ++i)
-            p.applied[i] = values[i], p.engine.set ((uint32_t) i, values[i]);
+            applyEngineValue (p, i, values[i]);
     refreshChordControls (p, progressionBefore);
     requestPaint (p);
 }
@@ -480,8 +507,7 @@ bool pluginInit (const clap_plugin* plugin)
     for (int i = 0; i < paramCount; ++i)
     {
         p.values[i].store (paramTable[i].def, std::memory_order_relaxed);
-        p.applied[i] = paramTable[i].def;
-        p.engine.set ((uint32_t) i, paramTable[i].def);
+        applyEngineValue (p, i, paramTable[i].def);
     }
     (void) WaveBank::get(); // the waves, made once (main thread)
     (void) padsJson();
@@ -508,8 +534,7 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
     for (int i = 0; i < paramCount; ++i)
     {
         const float v = p.values[i].load (std::memory_order_relaxed);
-        p.applied[i] = v;
-        p.engine.set ((uint32_t) i, v);
+        applyEngineValue (p, i, v);
     }
     p.mainChanged.store (false, std::memory_order_relaxed);
     p.spare.assign (std::max<uint32_t> (maxFrames, 1) + 16, 0.0f);
@@ -577,7 +602,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         {
             const float v = p.values[i].load (std::memory_order_relaxed);
             if (v != p.applied[i])
-                p.applied[i] = v, p.engine.set ((uint32_t) i, v), p.valuesMoved = true;
+                applyEngineValue (p, i, v), p.valuesMoved = true;
         }
     tellHost (p, process->out_events, 0);
 
@@ -676,7 +701,7 @@ bool screenInput (const void* plugin, const melodee_screen_input_t* e)
         p.outgoing.set ((uint32_t) index);
         p.mainChanged.store (true, std::memory_order_release);
         if (! p.active)
-            p.applied[index] = p.values[index].load (std::memory_order_relaxed), p.engine.set ((uint32_t) index, p.applied[index]);
+            applyEngineValue (p, index, p.values[index].load (std::memory_order_relaxed));
         changed = true;
     }
     if (changed && p.hostParams != nullptr)

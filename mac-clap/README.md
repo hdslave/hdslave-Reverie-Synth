@@ -18,6 +18,14 @@ The last four entries in the 25-sound preset menu are Opal Rain, Lantern Ferry, 
 
 You may use these plug-ins to make, perform, record and sell music, including paid client work, without royalties or credit to hdslave. You may share complete, unchanged official releases for free with their notices intact. Selling the software, including it in a paid product or subscription, or distributing a modified version requires prior written permission from hdslave. Third-party components keep their own licenses. [Full plug-in license](../LICENSE.txt).
 
+## Play chords or keys
+
+Click **Pad Mode** in the Chord pads header to switch to **Key Mode**. Play a MIDI keyboard or click the onscreen keys
+to play individual synth notes. The grey chord pads and their controls are inactive. Click **Key Mode** to return to the
+saved pad setup. The plug-in instance remembers its mode when you save the project.
+
+The editor draws text and controls into a 1280 × 864 backing surface. You can resize the editor in your host.
+
 ## Progression and Mood
 
 With **Mood** set to **Off**, **Progression** selects the 46 original progressions, from Velvet Night through Moonstone. Choose a key and one of six voicing styles. A01–A08 play the eight chords in order. A09–A16 play their lifted voicings.

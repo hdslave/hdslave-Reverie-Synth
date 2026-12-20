@@ -22,6 +22,12 @@ These controls apply to **0.6.12**. The illustrations show 0.6.8. Use Minus and 
 
 </details>
 
+## Input mode
+
+On **Chords**, turn the wheel to **Input** below the pad grid and push to switch between **Pad Mode** and **Key Mode**.
+Pad Mode plays the saved chords and lifts. Key Mode plays incoming MIDI notes at their own pitch and disables the pad controls.
+The setting is saved with the plug-in. Choose Pad Mode again to recall the pad settings.
+
 ## Parameter sheets
 
 [Chords through Motion](#controls-01) · [Oscillators through Filter](#controls-02) · [Amplitude and LFO through Effects](#controls-03)

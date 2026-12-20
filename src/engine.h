@@ -163,13 +163,13 @@ class Engine
 public:
     explicit Engine (Telemetry* t) : tel (t)
     {
-        for (int i = 0; i < paramCount; ++i) target[i] = smooth[i] = paramTable[i].def;
+        for (int i = 0; i < engineParamCount; ++i) target[i] = smooth[i] = paramTable[i].def;
         rng.s = 0x9e3779b9u;
     }
 
     void set (uint32_t index, float v)
     {
-        if (index >= (uint32_t) paramCount) return;
+        if (index >= (uint32_t) engineParamCount) return;
         // The host may repeat the same value every tick. Compare its bits to preserve signed zero.
         if (running && std::memcmp (&target[index], &v, sizeof (v)) == 0) return;
         target[index] = v;
@@ -193,7 +193,7 @@ public:
     void reset()
     {
         for (auto& v : voices) v = Voice {};
-        for (int i = 0; i < paramCount; ++i) smooth[i] = target[i];
+        for (int i = 0; i < engineParamCount; ++i) smooth[i] = target[i];
         phaser.reset(), ensemble.reset(), delay.reset(), reverb.reset();
         for (auto& input : channels) input = {};
         fxChannels = 0;
@@ -369,6 +369,78 @@ public:
         if (! fxAwake && activeCount == 0) wokeAt = now;
         fxAwake = true;
         silentTicks = 0;
+    }
+
+    // Key Mode starts one voice with the incoming pitch and uses the ordinary release and render paths.
+    __attribute__((noinline)) void keyOn (int key, float velocity, int channel, int32_t noteId = -1)
+    {
+        auto& input = channels[channel];
+        input.portamentoFrom = -1;
+        velocity = std::clamp (velocity, 0.0f, 1.0f);
+        if ((dirty || smoothing) && ((! fxAwake && activeCount == 0) || wokeAt == now))
+        {
+            std::memcpy (smooth, target, sizeof (smooth));
+            dirty = smoothing = false;
+            stale = true;
+            volumeNow = target[ParamId::volume], volumeStep = 0.0f;
+        }
+        if (stale) derive(), stale = false;
+        if (input.strikeSample != now)
+        {
+            input.struck.reset();
+            input.strikeSample = now;
+        }
+        if (noteId < 0)
+        {
+            if (input.struck.test (key))
+            {
+                for (auto& voice : voices)
+                    if (voice.active && voice.pressed && voice.key == key && voice.channel == channel && voice.noteId < 0
+                        && velocity > voice.strikeVelocity)
+                    {
+                        voice.velocity = voice.strikeVelocity = velocity;
+                        voice.gain = velocity * outputGain;
+                        if (tickPos != 0 && voice.born == now)
+                        {
+                            const Rng next = rng;
+                            rng.s = voice.birthSeed;
+                            start (voice, key, voice.group, key, velocity, voice.gain, 0, 1, false, 0, false);
+                            rng = next;
+                        }
+                    }
+                return;
+            }
+            for (auto& voice : voices)
+                if (voice.active && voice.key == key && voice.channel == channel && voice.noteId < 0)
+                {
+                    voice.pressed = false;
+                    if (voice.gated) voice.replaceNow();
+                }
+            input.struck.set (key);
+        }
+        if (noteId < 0) input.strikeIds[key] = noteId;
+        const uint32_t group = ++groups;
+        auto slots = chordSlots (group);
+        Voice& voice = allocate (slots);
+        start (voice, key, group, key, velocity, velocity * outputGain, 0, 1, false, 0, false);
+        voice.jitter = 1.0f;
+        voice.level = outputGain;
+        voice.pressed = true;
+        voice.channel = channel;
+        voice.noteId = noteId;
+        voice.strikeVelocity = velocity;
+        fxChannels |= 1u << channel;
+        if (! fxAwake && activeCount == 0) wokeAt = now;
+        fxAwake = true;
+        silentTicks = 0;
+    }
+
+    void inputModeChanged()
+    {
+        allNotesOff();
+        for (auto& input : channels) input.portamentoFrom = -1;
+        tel->padsHeld.store (0, std::memory_order_relaxed);
+        tel->lastSlot.store (-1, std::memory_order_relaxed);
     }
 
     void noteOff (int key, int channel = -1, int32_t noteId = -1)
@@ -564,7 +636,8 @@ private:
     PingPong delay;
     Reverb reverb;
     Rng rng;
-    float target[paramCount] {}, smooth[paramCount] {};
+    static constexpr int engineParamCount = ParamId::inputMode;
+    float target[engineParamCount] {}, smooth[engineParamCount] {};
     float rate = 48000.0f, tickRate = 3000.0f, smoothCoef = 0.016f;
     bool running = false, dirty = true, smoothing = false, stale = true;
     int tickPos = 0;
@@ -962,7 +1035,7 @@ private:
         if (dirty || smoothing)
         {
             bool moving = false;
-            for (int i = 0; i < paramCount; ++i)
+            for (int i = 0; i < engineParamCount; ++i)
             {
                 if (smooth[i] == target[i]) continue;
                 if (paramTable[i].kind != Kind::continuous) { smooth[i] = target[i]; continue; }

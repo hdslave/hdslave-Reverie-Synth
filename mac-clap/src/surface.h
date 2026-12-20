@@ -14,12 +14,13 @@ struct Surface
     using Spot = hdslave_tile_hotspot_t;
 
     static constexpr SurfaceMetrics metrics {
-        640, 432,
+        640, 432, 2,
         { {429, 5, 17, 18}, {448, 5, 166, 18}, {616, 5, 17, 18},
           {429, 26, 100, 16}, {532, 26, 101, 16}, {429, 45, 204, 16} }
     };
     static constexpr int headingY[] = {66, 204, 318};
     static constexpr int chordTop = 80;
+    static constexpr SurfaceRect inputSwitch {229, 66, 86, 15};
     static constexpr SurfaceRect motionLens {324, 83, 120, 118};
     static constexpr SurfaceRect keyboard {4, chordTop + 108, 312, 14};
     static constexpr SurfaceRect scopes[] = { {4, 221, 154, 24}, {162, 221, 154, 24} };
@@ -77,19 +78,22 @@ struct Surface
     static void header (const Raster& r, const ScreenPlots& s, const SurfaceHeader& state)
     {
         using namespace hdui;
-        std::copy_n (desktopArt::masthead, std::size (desktopArt::masthead), r.px);
-        const auto& progression = progressionTable[s.choice (ParamId::progression)];
-        char key[8], mode[22];
-        s.formatted (ParamId::key, key, sizeof (key));
-        const int mood = s.choice (ParamId::mood);
-        if (mood) std::snprintf (mode, sizeof (mode), "Mood %+d", s.choice (ParamId::moodShift));
-        else std::snprintf (mode, sizeof (mode), "%s %s", key, progression.minor ? "minor" : "major");
-        const int keyW = r.measure (mode, 10) + 14;
-        r.gel (13, 44, keyW, 15, 0xff1f728b, 0xfff4ffff, 0xff8adcdf, 0xffc3eff4);
-        r.centre (13 + keyW / 2, 47, mode, ink::deep, 10);
-        const int px = 20 + keyW;
-        r.text (px, 47, mood ? moodNames[mood] : progression.name, ink::deep, 12);
-        r.text (px, 46, mood ? moodNames[mood] : progression.name, ink::white, 12);
+        r.image (0, 0, r.w, 66, desktopArt::masthead);
+        if (!s.keyMode())
+        {
+            const auto& progression = progressionTable[s.choice (ParamId::progression)];
+            char key[8], mode[22];
+            s.formatted (ParamId::key, key, sizeof (key));
+            const int mood = s.choice (ParamId::mood);
+            if (mood) std::snprintf (mode, sizeof (mode), "Mood %+d", s.choice (ParamId::moodShift));
+            else std::snprintf (mode, sizeof (mode), "%s %s", key, progression.minor ? "minor" : "major");
+            const int keyW = r.measure (mode, 10) + 14;
+            r.gel (13, 44, keyW, 15, 0xff1f728b, 0xfff4ffff, 0xff8adcdf, 0xffc3eff4);
+            r.centre (13 + keyW / 2, 47, mode, ink::deep, 10);
+            const int px = 20 + keyW;
+            r.text (px, 47, mood ? moodNames[mood] : progression.name, ink::deep, 12);
+            r.text (px, 46, mood ? moodNames[mood] : progression.name, ink::white, 12);
+        }
 
         char clearText[24];
         if (state.mappedCc) std::snprintf (clearText, sizeof (clearText), "Clear CC (%d)", state.mappedCc);
@@ -165,11 +169,11 @@ struct Surface
         using namespace hdui;
         // Stationary glass, printed section titles and control beds are baked once.
         static const auto base = [] {
-            std::vector<Ink> px (size_t (metrics.width) * metrics.height);
-            Raster r {px.data(), metrics.width, metrics.height};
+            std::vector<Ink> px (size_t (metrics.width) * metrics.height * metrics.paintScale * metrics.paintScale);
+            Raster r {px.data(), metrics.width, metrics.height, metrics.paintScale};
             for (int y = headingY[0]; y < r.h; ++y)
                 for (int x = 0; x < r.w; ++x)
-                    r.px[y * r.w + x] = desktopArt::glass[(y - headingY[0]) / 2 * 320 + x / 2];
+                    r.dot (x, y, desktopArt::glass[(y - headingY[0]) / 2 * 320 + x / 2]);
             constexpr const char* titles[] = {"Chord pads", "Motion", "Oscillators", "Filter & envelope", "Amplitude & LFO", "Effects & output"};
             for (int page = 0; page < Screen::pageCount; ++page)
             {
@@ -209,7 +213,7 @@ struct Surface
         const int size = c.h >= 15 && r.measure (value, 12) <= room ? 12 : 10;
         const int vx = c.x + std::max (labelW + 5, c.w - 3 - r.measure (value, size));
         fitText (r, vx, c.y + (c.h - size) / 2, value, c.x + c.w - vx - 1, enabled ? ink::deep : Screen::mutedText, size);
-        if (p.kind == Kind::continuous)
+        if (enabled && p.kind == Kind::continuous)
         {
             const float unit = (s.live (c.id) - p.min) / (p.max - p.min);
             r.box (c.x, c.y + c.h - 1, int ((c.w - 2) * unit), 1, 0xff64abb5);
@@ -246,12 +250,17 @@ struct Surface
     static void draw (const ScreenPlots& s, uint32_t sounding, uint32_t* pixels, const SurfaceHeader* state)
     {
         using namespace hdui;
-        Raster r {pixels, metrics.width, metrics.height};
+        Raster r {pixels, metrics.width, metrics.height, metrics.paintScale};
         const auto& base = chassis();
-        std::copy (base.begin() + 66 * r.w, base.end(), pixels + 66 * r.w);
+        const int headerPixels = headingY[0] * r.scale * r.stride();
+        std::copy (base.begin() + headerPixels, base.end(), pixels + headerPixels);
         header (r, s, *state);
 
-        Raster pads {pixels + chordTop * r.w, r.w, r.h - chordTop};
+        const auto& mode = inputSwitch;
+        r.gel (mode.x, mode.y, mode.w, mode.h, ink::teal, 0xffedffc6, 0xff9ed45b, 0xffd6ffaf);
+        r.centre (mode.x + mode.w / 2, mode.y + 1, s.keyMode() ? "Key Mode" : "Pad Mode", ink::deep, 12);
+
+        Raster pads {pixels + chordTop * r.scale * r.stride(), r.w, r.h - chordTop, r.scale};
         s.padGrid (pads, s.tel.padsHeld.load (std::memory_order_relaxed));
         s.keyboard (r, keyboard.x, keyboard.y, keyboard.w, keyboard.h, sounding);
         s.field (r, motionLens.x, motionLens.y, motionLens.w, motionLens.h, sounding, desktopArt::lens);
@@ -270,8 +279,7 @@ struct Surface
         Screen::section (r, 477, 270, 636, "Filter envelope");
         Screen::section (r, 157, 335, 316, "Amplitude envelope");
         Screen::section (r, 157, 383, 316, "LFO");
-        for (int y = 0; y < 63; ++y)
-            std::copy_n (desktopArt::tank + y * 103, 103, pixels + (335 + y) * r.w + 324);
+        r.image (324, 335, 103, 63, desktopArt::tank);
         r.frame (324, 335, 103, 63, ink::guide);
         s.outputMeter (r, 324, 399);
         Screen::section (r, 432, 334, 636, "Ensemble");
@@ -319,6 +327,7 @@ struct Surface
             *out = { HDSLAVE_HOTSPOT_NOTE_PAD, CLAP_INVALID_ID, CLAP_INVALID_ID, b.x, b.y, b.w, b.h, midi, false, false };
             return true;
         };
+        if (inputSwitch.contains (x, y)) return spot (inputSwitch, ParamId::publicId (ParamId::inputMode));
         const int row = y < headingY[1] ? 0 : y < headingY[2] ? 1 : 2;
         const int page = row * 2 + (x >= 320);
         const auto layout = Screen::layout (page);
@@ -334,7 +343,7 @@ struct Surface
             for (int i = 0; i < padSlots; ++i)
             {
                 const SurfaceRect pad {int16_t (4 + (i % 4) * 42), int16_t (chordTop + 3 + (3 - i / 4) * 25), 40, 24};
-                if (pad.contains (x, y)) return note (pad, 36 + i);
+                if (pad.contains (x, y)) return !of (plugin).screen.keyMode() && note (pad, 36 + i);
             }
             if (keyboard.contains (x, y))
             {

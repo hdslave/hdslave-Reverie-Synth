@@ -48,14 +48,15 @@ enum : uint32_t
     revMix = 73, revSize, revDecay, revDamp, revPredelay, shimmer,
     volume = 79,
     phaserMix = 80, phaserRate, phaserFeedback, phaserEnv,
-    mood, moodShift, count
+    mood, moodShift, inputMode, count
 };
 static_assert (osc2Wave == osc1Wave + 8 && width == 26 && motionShape == 50 && yAmt2 == 66 && volume == 79 && phaserEnv == 83 && mood == 84, "the ids are fixed");
 constexpr uint32_t chordSection = 10; // the original chord rows
 // The archived wave sequencer uses public IDs 84 through 96. Keep the engine arrays compact.
 constexpr uint32_t firstMoodId = 97;
-inline constexpr uint32_t publicId (uint32_t row) { return row < mood ? row : firstMoodId + (row - mood); }
-inline constexpr bool isSoundRow (uint32_t row) { return row >= chordSection && row < count && row != mood && row != moodShift; }
+inline constexpr uint32_t publicId (uint32_t row) { return row == inputMode ? 101 : (row < mood ? row : firstMoodId + (row - mood)); }
+inline constexpr bool isPadRow (uint32_t row) { return row < chordSection || (row >= mood && row < inputMode); }
+inline constexpr bool isSoundRow (uint32_t row) { return row >= chordSection && row < mood; }
 inline constexpr uint32_t osc (int o, uint32_t field) { return (o == 0 ? osc1Wave : osc2Wave) + field; }
 } // namespace ParamId
 
@@ -248,6 +249,8 @@ inline const Param* makeTable()
     b.add (phaserEnv, "Phaser Filter Env", "F.ENV", "Phaser", -1, 1, 0, K::continuous, U::bipolar);
     b.add (mood, "Mood", "MOOD", "Chords", 0, moodCount, 0, K::choice, U::choice, moodNames);
     b.add (moodShift, "Mood Transpose", "SHIFT", "Chords", -12, 12, 0, K::integer, U::semis);
+    static constexpr const char* inputModes[] = { "Pad Mode", "Key Mode" };
+    b.add (inputMode, "Input Mode", "MODE", "Chords", 0, 1, 0, K::choice, U::choice, inputModes);
     return b.list;
 }
 
@@ -257,7 +260,8 @@ inline const Param* const paramTable = makeTable();
 inline int paramIndex (uint32_t id)
 {
     if (id < ParamId::mood) return (int) id;
-    if (id >= ParamId::firstMoodId && id < ParamId::publicId (ParamId::count))
+    if (id == ParamId::publicId (ParamId::inputMode)) return ParamId::inputMode;
+    if (id >= ParamId::firstMoodId && id < ParamId::publicId (ParamId::moodShift) + 1)
         return (int) (id - ParamId::firstMoodId + ParamId::mood);
     return -1;
 }

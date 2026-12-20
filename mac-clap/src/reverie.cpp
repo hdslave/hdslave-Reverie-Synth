@@ -181,6 +181,26 @@ bool paramsFromText (const clap_plugin*, clap_id id, const char* text, double* v
     return true;
 }
 
+void applyEngineValue (Plugin& p, int index, float value)
+{
+    if (index == ParamId::inputMode)
+    {
+        if (p.applied[index] != value)
+        {
+            p.engine.inputModeChanged();
+        }
+    }
+    else p.engine.set ((uint32_t) index, value);
+    p.applied[index] = value;
+}
+
+void inputNoteOn (Plugin& p, int key, float velocity, int channel, int32_t noteId = -1)
+{
+    if (p.applied[ParamId::inputMode] != 0.0f)
+        p.engine.keyOn (key, velocity, channel, noteId);
+    else p.engine.noteOn (key, velocity, channel, noteId);
+}
+
 // MIDI: notes, pitch bend, and the controllers the engine reads: the mod wheel (1, moves Motion's Y), sustain (64)
 // and the channel modes (120, 121, 123 at 0: they stop sound or notes and never move a parameter).
 void midi (Plugin& p, const uint8_t* data)
@@ -190,7 +210,7 @@ void midi (Plugin& p, const uint8_t* data)
     switch (status)
     {
         case 0x90:
-            if (b > 0) { p.engine.noteOn (a, (float) b / 127.0f, channel); break; }
+            if (b > 0) { inputNoteOn (p, a, (float) b / 127.0f, channel); break; }
             [[fallthrough]]; // MIDI 1.0 reserves velocity zero for a release.
         case 0x80: p.engine.noteOff (a, channel); break;
         case 0xb0: p.engine.controller (a, b, channel); break;
@@ -214,8 +234,7 @@ void applyValue (Plugin& p, const clap_event_param_value& event)
     else
         p.values[index].fromHost (value);
     p.valuesMoved |= p.applied[index] != value;
-    p.applied[index] = value;
-    p.engine.set ((uint32_t) index, value);
+    applyEngineValue (p, index, value);
 }
 
 bool applyMappedCc (Plugin& p, const clap_event_midi& event, const MidiMapper* mapper)
@@ -245,7 +264,7 @@ void handle (Plugin& p, const clap_event_header* e, const MidiMapper* mapper)
             const auto& n = *reinterpret_cast<const clap_event_note*> (e);
             if (n.port_index == 0 && n.channel >= 0 && n.channel < 16 && n.key >= 0 && n.key < 128
                 && std::isfinite (n.velocity) && hdslave_desktop::PanelNote::validId (n, &p.clap))
-                p.engine.noteOn (n.key, (float) n.velocity, n.channel, n.note_id);
+                inputNoteOn (p, n.key, (float) n.velocity, n.channel, n.note_id);
             break;
         }
         case CLAP_EVENT_NOTE_OFF:
@@ -346,7 +365,7 @@ void setAll (Plugin& p, const float* values)
     p.mainChanged.store (true, std::memory_order_release);
     if (! p.active)
         for (int i = 0; i < paramCount; ++i)
-            p.applied[i] = values[i], p.engine.set ((uint32_t) i, values[i]);
+            applyEngineValue (p, i, values[i]);
     requestPaint (p);
 }
 
@@ -470,8 +489,7 @@ bool pluginInit (const clap_plugin* plugin)
     for (int i = 0; i < paramCount; ++i)
     {
         p.values[i].store (paramTable[i].def, std::memory_order_relaxed);
-        p.applied[i] = paramTable[i].def;
-        p.engine.set ((uint32_t) i, paramTable[i].def);
+        applyEngineValue (p, i, paramTable[i].def);
     }
     (void) WaveBank::get(); // the waves, made once (main thread)
     (void) padsJson();
@@ -495,8 +513,7 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
     for (int i = 0; i < paramCount; ++i)
     {
         const float v = p.values[i].load (std::memory_order_relaxed);
-        p.applied[i] = v;
-        p.engine.set ((uint32_t) i, v);
+        applyEngineValue (p, i, v);
     }
     p.mainChanged.store (false, std::memory_order_relaxed);
     p.spare.assign (std::max<uint32_t> (maxFrames, 1) + 16, 0.0f);
@@ -558,7 +575,7 @@ clap_process_status processEvents (const clap_plugin* plugin, const clap_process
         {
             const float v = p.values[i].load (std::memory_order_relaxed);
             if (v != p.applied[i])
-                p.applied[i] = v, p.engine.set ((uint32_t) i, v), p.valuesMoved = true;
+                applyEngineValue (p, i, v), p.valuesMoved = true;
         }
     tellHost (p, process->out_events, 0);
 
@@ -647,7 +664,7 @@ bool screenInput (const void* plugin, const melodee_screen_input_t* e)
         p.outgoing.set ((uint32_t) index);
         p.mainChanged.store (true, std::memory_order_release);
         if (! p.active)
-            p.applied[index] = p.values[index].load (std::memory_order_relaxed), p.engine.set ((uint32_t) index, p.applied[index]);
+            applyEngineValue (p, index, p.values[index].load (std::memory_order_relaxed));
         changed = true;
     }
     if (changed && p.hostParams != nullptr)

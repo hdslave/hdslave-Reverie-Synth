@@ -90,6 +90,11 @@ bool Screen::input (hdui::Key key, int amount, bool shift, hdui::Edits& out)
     const Param& p = paramTable[cell.id];
     if (key == Key::push)
     {
+        if (cell.id == ParamId::inputMode)
+        {
+            out.set (p.id, keyMode() ? 0.0f : 1.0f);
+            return true;
+        }
         if (p.unit == Unit::onOff)
         {
             out.set (p.id, live (cell.id) >= 0.5f ? 0.0f : 1.0f);
@@ -114,7 +119,7 @@ Screen::Layout Screen::layout (int p) const
 {
     using namespace ParamId;
     constexpr int16_t L = 175, R = 246, W = 70, H = 12;
-    static constexpr std::array<Cell, 13> chordCells {{
+    static constexpr std::array<Cell, 14> chordCells {{
         { progression, L, 1, 141, H, "Prog" }, { voicing, L, 14, 141, H, "Voicing" },
         { key, L, 27, W, H, "Key" }, { octave, R, 27, W, H, "Oct" },
         { strum, L, 40, W, H, "Strum" }, { humanize, R, 40, W, H, "Human" },
@@ -122,6 +127,7 @@ Screen::Layout Screen::layout (int p) const
         { latch, L, 66, W, H, "Latch" }, { glide, R, 66, W, H, "Glide" },
         { mood, L, 79, 141, H, "Mood" }, { moodShift, L, 92, W, H, "Shift" },
         { progBank, R, 92, W, H, "Bank" },
+        { inputMode, 4, 94, 166, H, "Input" },
     }};
     static constexpr auto originalCells = [] {
         auto cells = chordCells;
@@ -222,19 +228,27 @@ void Screen::header (const Raster& r) const
 {
     using namespace hdui;
     r.bitmap (0, 0, 320, 43, art::horizon);
-    const int prog = selectedProgression (values);
-    const auto& progression = progressionAt (prog);
-    char key[5], mode[16];
-    formatted (ParamId::key, key, sizeof (key));
-    const int mood = choice (ParamId::mood);
-    if (mood) std::snprintf (mode, sizeof (mode), "Mood %+d", choice (ParamId::moodShift));
-    else std::snprintf (mode, sizeof (mode), "%s %s", key, progression.minor ? "minor" : "major");
-    const int w = r.measure (mode, 10) + 12;
-    r.gel (141, 9, w, 14, 0xff4b9db8, 0xff346c86, 0xff17435e, 0xff19556e);
-    r.centre (141 + w / 2, 10, mode, ink::white, 10);
-    int x = r.text (8, 27, mood ? moodNames[mood] : progression.name, ink::white);
-    r.box (x + 5, 30, 1, 7, 0xff95d2de);
-    r.text (x + 12, 27, mood ? "16 pads" : voicingChoices[choice (ParamId::voicing)], ink::white);
+    if (keyMode())
+    {
+        r.gel (141, 9, 57, 14, mutedRule, 0xffeef1f1, mutedBed, 0xffc5cecf);
+        r.centre (169, 10, "Key Mode", mutedText, 10);
+    }
+    else
+    {
+        const int prog = selectedProgression (values);
+        const auto& progression = progressionAt (prog);
+        char key[5], mode[16];
+        formatted (ParamId::key, key, sizeof (key));
+        const int mood = choice (ParamId::mood);
+        if (mood) std::snprintf (mode, sizeof (mode), "Mood %+d", choice (ParamId::moodShift));
+        else std::snprintf (mode, sizeof (mode), "%s %s", key, progression.minor ? "minor" : "major");
+        const int w = r.measure (mode, 10) + 12;
+        r.gel (141, 9, w, 14, 0xff4b9db8, 0xff346c86, 0xff17435e, 0xff19556e);
+        r.centre (141 + w / 2, 10, mode, ink::white, 10);
+        int x = r.text (8, 27, mood ? moodNames[mood] : progression.name, ink::white);
+        r.box (x + 5, 30, 1, 7, 0xff95d2de);
+        r.text (x + 12, 27, mood ? "16 pads" : voicingChoices[choice (ParamId::voicing)], ink::white);
+    }
 
     static const char* const names[] = { "chords", "motion", "osc", "filter", "amp", "fx" };
     const int edges[] = { 17, 76, 135, 177, 226, 269, 301 };
@@ -353,12 +367,20 @@ void Screen::padGrid (const Raster& r, uint32_t held) const
     for (int slot = 0; slot < padSlots; ++slot)
     {
         const int col = slot % 4, row = 3 - slot / 4;
-        const int x = 4 + 42 * col, y = 3 + 25 * row;
+        const int x = 4 + 42 * col, y = 3 + 23 * row;
+        if (keyMode())
+        {
+            r.gel (x, y, 40, 22, mutedRule, 0xffedf0f0, mutedBed, 0xffc5cecf);
+            char number[4];
+            std::snprintf (number, sizeof (number), "%02d", slot + 1);
+            r.centre (x + 20, y + 6, number, mutedText, 10);
+            continue;
+        }
         const bool lift = ! mood && slot >= 8, on = (held >> slot) & 1u;
         const Ink rim = on ? 0xffa96419 : (lift ? 0xff65a86f : 0xff4c99ae);
-        if (on) r.gel (x, y, 40, 24, rim, 0xffffecb7, 0xffffb54a, 0xffffce69);
-        else if (lift) r.gel (x, y, 40, 24, rim, 0xffeeffcf, 0xffa8ddb3, 0xffb9edd2);
-        else r.gel (x, y, 40, 24, rim, 0xffddf9ff, 0xff98d4ec, 0xffb4e5f3);
+        if (on) r.gel (x, y, 40, 22, rim, 0xffffecb7, 0xffffb54a, 0xffffce69);
+        else if (lift) r.gel (x, y, 40, 22, rim, 0xffeeffcf, 0xffa8ddb3, 0xffb9edd2);
+        else r.gel (x, y, 40, 22, rim, 0xffddf9ff, 0xff98d4ec, 0xffb4e5f3);
         char root[12];
         const ChordSymbol& c = pp.chords[slot % 8];
         const char* q = chordQualityText (c);
@@ -379,7 +401,7 @@ void Screen::padGrid (const Raster& r, uint32_t held) const
         r.text (x + 4, y + 1, root, ink::text, rootSize);
         r.text (x + 4, y + 12, quality, ink::text, 10);
         if (slot == last)
-            r.box (x + 15, y + 21, 10, 2, on ? 0xff7d470f : ink::blue);
+            r.box (x + 15, y + 20, 10, 2, on ? 0xff7d470f : ink::blue);
         // The two-digit pad index sits top right, clear of the chord. A slash chord too long for that (Eb/Db) puts
         // it bottom right, beside a short quality; when both lines are long it gives way (the grid tells the pad).
         int indexY = y + 4;
@@ -415,7 +437,7 @@ void Screen::keyboard (const Raster& r, int x0, int y0, int w, int h, uint32_t s
             if (n >= 0 && n < 128) lit[n] = std::max (lit[n], std::min (1.0f, 0.25f + tel.levels[i].load (std::memory_order_relaxed) * 1.5f)), any = true;
         }
     int lowest = 128;
-    if (! any)
+    if (! any && !keyMode())
     {
         const int slot = tel.lastSlot.load (std::memory_order_relaxed);
         if (slot >= 0 && slot < padSlots)

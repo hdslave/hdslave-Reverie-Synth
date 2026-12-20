@@ -80,7 +80,7 @@ struct TilesAccess
             if (tile == Screen::chordsPage)
             {
                 // 4x4 MPC Chord Pad Grid (x: 4..168, by: 3..98)
-                if (x >= 4 && x < 168 && by >= 3 && by < 99)
+                if (x >= 4 && x < 168 && by >= 3 && by < 99 && !of (plugin).screen.keyMode())
                 {
                     const int col = std::clamp ((x - 4) / 41, 0, 3);
                     const int rowFromTop = std::clamp ((by - 3) / 24, 0, 3);

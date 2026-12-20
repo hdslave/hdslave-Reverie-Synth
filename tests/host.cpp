@@ -1680,6 +1680,20 @@ void testTuning()
     CHECK_NEAR (1200.0 * std::log2 (got / want), 0.0, 1.0);
 }
 
+void testKeyMode()
+{
+    using namespace ParamId;
+    const auto mode = publicId (inputMode);
+    const auto keyed = dry() + std::vector<Cue> { P (0, mode, 1), P (0, octave, -2),
+        P (0, strum, 1), P (0, latch, 1), On (0, 69, 0.8), Off (48000, 69) };
+    Instance instance;
+    const auto audio = instance.render (96000, keyed);
+    const double pitch = strongest (audio.l, 24000, 43200, 48000.0, 410.0, 470.0);
+    CHECK_NEAR (pitch, 440.0, 1.0);
+    CHECK (finite (audio));
+    CHECK (instance.value (mode) == 1);
+}
+
 void testExtremes()
 {
     using namespace ParamId;
@@ -1890,6 +1904,19 @@ void testScreen()
     CHECK (inst.screen->input (inst.plugin, &advance));
     inst.screen->controls (inst.plugin, ids);
     CHECK (ids[0] == 99 && ids[1] == ParamId::voicing && ids[2] == ParamId::key);
+    // The independent input toggle stays reachable while all pad controls are disabled.
+    const clap_id mode = ParamId::publicId (ParamId::inputMode);
+    advance = { MELODEE_SCREEN_WHEEL, 13, 0 };
+    CHECK (inst.screen->input (inst.plugin, &advance));
+    melodee_screen_input_t select { MELODEE_SCREEN_PUSH, 0, 0 };
+    CHECK (inst.screen->input (inst.plugin, &select) && inst.value (mode) == 1);
+    CHECK (remote->get (inst.plugin, 0, &page));
+    CHECK (page.param_ids[0] == CLAP_INVALID_ID && page.param_ids[6] == mode);
+    CHECK (inst.screen->draw (inst.plugin, &c));
+    writePng ((outDir + "/screen-key-mode.png").c_str(), px.data(), 320, 218, stride, 2);
+    CHECK (inst.screen->input (inst.plugin, &select) && inst.value (mode) == 0);
+    advance = { MELODEE_SCREEN_WHEEL, -13, 0 };
+    CHECK (inst.screen->input (inst.plugin, &advance));
     // a chord sounding, then each page drawn
     inst.render (24000, { On (0, 36), On (0, 44) });
     static const char* const names[] = { "chords", "motion", "osc", "filter", "amp", "fx" };
@@ -1978,6 +2005,7 @@ int main (int argc, char** argv)
     testPhaser();
     testTiming();
     testTuning();
+    testKeyMode();
     testExtremes();
     testSleep();
     testStoppedDelay();

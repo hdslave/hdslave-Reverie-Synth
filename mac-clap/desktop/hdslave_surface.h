@@ -1,10 +1,10 @@
 // Private contract between the desktop wrapper and an instrument's faceplate.
-// All rectangles and hotspots use native surface pixels. Main thread only.
+// All rectangles and hotspots use logical surface coordinates. Main thread only.
 #pragma once
 
 #include "hdslave_tiles.h"
 
-inline constexpr char CLAP_EXT_HDSLAVE_SURFACE[] = "com.hdslave.surface/3";
+inline constexpr char CLAP_EXT_HDSLAVE_SURFACE[] = "com.hdslave.surface/4";
 
 enum class SurfaceControl : uint8_t { Previous, Preset, Next, Learn, Clear, Readout, Count };
 
@@ -20,6 +20,7 @@ struct SurfaceRect
 struct SurfaceMetrics
 {
     int width, height;
+    int paintScale; // backing pixels per logical unit
     SurfaceRect controls[(int) SurfaceControl::Count];
 };
 

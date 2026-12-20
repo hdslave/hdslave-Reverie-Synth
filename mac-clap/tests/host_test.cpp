@@ -972,6 +972,8 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, boo
                 return false;
             }
         }
+        click (267, 73, 2);         // input mode
+        process (&inEv);
         if (ctx.edited.size() != pCount || !ctx.openGestures.empty())
         {
             std::fprintf (stderr, "FAIL: surface control coverage %zu/%u\n", ctx.edited.size(), pCount);
@@ -1283,6 +1285,29 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, boo
             process (&inEv);
             if (padLit (x, y)) { std::fprintf (stderr, "FAIL: keyboard release %d\n", key.key); return false; }
         }
+        // The input switch uses the same logical coordinates on the HiDPI editor.
+        click (267, 73);
+        process (&inEv);
+        if (value (101) != 1 || !dbg->ui_render (plug, 960, 648, 2, &w, &h) || w != 1920 || h != 1296)
+            return false;
+        auto keyState = MemStream::save (plug, state);
+        click (26, 166);
+        process (&inEv);
+        if (padLit (26, 166)) return false;
+        click (267, 73);
+        process (&inEv);
+        if (value (101) != 0 || !keyState.load (plug, state) || value (101) != 1)
+            return false;
+        if (!snapDir.empty())
+        {
+            const auto* keys = dbg->ui_render (plug, 1280, 864, 1, &w, &h);
+            writePpm (snapDir + "/" + baseName + "-key-mode.ppm", keys, w, h);
+            dbg->ui_render (plug, 960, 648, 2, &w, &h);
+        }
+        click (267, 73);
+        process (&inEv);
+        if (value (101) != 0) return false;
+
         // The preset controls run through the real host callback trampolines.
         int rescans = ctx.paramRescans;
         click (624, 14);

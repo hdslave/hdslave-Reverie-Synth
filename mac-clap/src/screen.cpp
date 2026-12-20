@@ -346,6 +346,14 @@ void ScreenPlots::padGrid (const Raster& r, uint32_t held) const
     {
         const int col = slot % 4, row = 3 - slot / 4;
         const int x = 4 + 42 * col, y = 3 + 25 * row;
+        if (keyMode())
+        {
+            r.gel (x, y, 40, 24, mutedRule, 0xffedf0f0, mutedBed, 0xffc5cecf);
+            char number[4];
+            std::snprintf (number, sizeof (number), "%02d", slot + 1);
+            r.centre (x + 20, y + 6, number, mutedText, 10);
+            continue;
+        }
         const bool lift = ! mood && slot >= 8, on = (held >> slot) & 1u;
         const Ink rim = on ? 0xffa96419 : (lift ? 0xff65a86f : 0xff4c99ae);
         if (on) r.gel (x, y, 40, 24, rim, 0xffffecb7, 0xffffb54a, 0xffffce69);
@@ -401,7 +409,7 @@ void ScreenPlots::keyboard (const Raster& r, int x0, int y0, int w, int h, uint3
             if (n >= 0 && n < 128) lit[n] = std::max (lit[n], std::min (1.0f, 0.25f + tel.levels[i].load (std::memory_order_relaxed) * 1.5f)), any = true;
         }
     int lowest = 128;
-    if (! any)
+    if (! any && !keyMode())
     {
         const int slot = tel.lastSlot.load (std::memory_order_relaxed);
         if (slot >= 0 && slot < padSlots)
@@ -475,8 +483,7 @@ void ScreenPlots::field (const Raster& r, int x0, int y0, int w, int h, uint32_t
         return px;
     }();
     const Ink* glassPixels = backdrop ? backdrop : lens.data();
-    for (int j = 0; j < gh; ++j)
-        std::copy_n (glassPixels + j * gw, gw, r.px + (y0 + j) * r.w + x0);
+    r.image (x0, y0, gw, gh, glassPixels);
     auto px = [&] (float v) { return x0 + w / 2 + (int) std::lround (v * 45); };
     auto py = [&] (float v) { return y0 + 53 - (int) std::lround (v * 45); };
     const float cx = live (ParamId::motionX), cy = live (ParamId::motionY);
