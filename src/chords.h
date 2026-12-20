@@ -607,7 +607,7 @@ constexpr int noteKeyCount = auditionKeyBase + padSlots;
 #else
 constexpr int noteKeyCount = 128;
 #endif
-inline PadKey padOf (int key)
+constexpr PadKey padOf (int key)
 {
 #ifdef REVERIE_SP16
     if (key >= auditionKeyBase) return { key - auditionKeyBase, 0 };
@@ -618,4 +618,20 @@ inline PadKey padOf (int key)
     const int bank = from >= 0 ? from / padSlots : -((-from + padSlots - 1) / padSlots);
     return { from - bank * padSlots, 12 * std::clamp (bank, -2, 2) };
 }
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+// Publishing held pads needs only the slot. Unsigned wrap gives the same
+// slot below bank A without computing the octave shift for every voice.
+constexpr int heldPadSlot (uint32_t key)
+{
+    static_assert (padSlots == 16);
+    const uint32_t base = key >= auditionKeyBase ? auditionKeyBase
+                          : key - sp16PadKeyBase < padSlots ? sp16PadKeyBase : 36u;
+    return (key - base) & (padSlots - 1u);
+}
+static_assert ([] {
+    for (int key = 0; key < noteKeyCount; ++key)
+        if (heldPadSlot (key) != padOf (key).slot) return false;
+    return true;
+} ());
+#endif
 } // namespace reverie

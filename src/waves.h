@@ -150,10 +150,12 @@ private:
         // Physical order and gaps measured with the SP-16 chord workloads (README, Cost).
         // Interleave short bands with long ones to spread their reads across the A9's
         // cache sets. The segment index stays in pitch order for the audio thread.
-        struct Band { uint8_t level, gapLines; };
+        // In each group of four waves, space the two pairs apart to reduce
+        // conflicts between simultaneous oscillators. Both gaps count cache lines.
+        struct Band { uint8_t level, gapLines, pairGap; };
         constexpr Band layout[] {
-            { 0, 0 }, { 6, 0 }, { 5, 0 }, { 1, 23 }, { 4, 25 },
-            { 2, 9 }, { 7, 0 }, { 3, 3 }, { 8, 0 }, { 9, 0 }
+            { 6, 0, 0 }, { 7, 0, 0 }, { 8, 0, 0 }, { 3, 10, 6 }, { 4, 20, 3 },
+            { 2, 2, 0 }, { 9, 0, 0 }, { 1, 11, 0 }, { 0, 0, 0 }, { 5, 0, 10 }
         };
         // The allocation counts every pitch band exactly once.
         static_assert ([] (const Band (&bands)[waveLevels]) {
@@ -167,7 +169,9 @@ private:
         } (layout), "each pitch band must appear once");
         constexpr auto countLines = [] (const Band (&bands)[waveLevels]) {
             size_t lines = 0;
-            for (auto band : bands) lines += band.gapLines;
+            // The second pair starts at wave indices 2, 6, 10, ...
+            constexpr size_t secondPairs = (waveCount + 1) / 4;
+            for (auto band : bands) lines += band.gapLines + secondPairs * band.pairGap;
             return lines;
         };
         constexpr size_t gapFloats = countLines (layout) * lineFloats;
@@ -203,8 +207,11 @@ private:
             const int l = band.level;
             out += band.gapLines * lineFloats;
             for (int w = 0; w < waveCount; ++w)
+            {
+                if ((w & 3) == 2) out += band.pairGap * lineFloats;
                 for (int s = 0; s < waveFrames - 1; ++s)
                     copySegment (w, s, l);
+            }
         }
 #else
         for (int w = 0; w < waveCount; ++w)

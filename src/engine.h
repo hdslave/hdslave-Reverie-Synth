@@ -2310,10 +2310,13 @@ private:
 
     // One lane per unison stream. The phase and morph advance once per sample,
     // and the four stereo contributions are still added in stream order.
-    // Short event spans already carry the scaled stereo gains.
+    // When pan is null the caller has checked that NEON matches the host FP mode.
+    // Short spans and the scalar fallback supply their own scaled stereo gains.
     template <bool panIsPrepared = false, bool overwrite = false>
-    __attribute__((noinline)) static void renderFourStreams (VoiceRenderState& v, int o, float* lr, int n, const float* pan, uint32_t fpMode)
+    __attribute__((noinline)) static void renderFourStreams (VoiceRenderState& v, int oscillator, float* lr, int n, const float* pan)
     {
+        // Only oscillator zero starts a fresh buffer in the paired mixer.
+        const int o = overwrite ? 0 : oscillator;
         static_assert (maxUnison == 4, "each unison stream occupies one NEON lane");
         const int first = o * maxUnison;
         const auto table = v.table[o];
@@ -2322,7 +2325,7 @@ private:
         float morph = v.morphNow[o];
         const float morphStep = v.morphStep[o];
         float32x4_t firstGains, lastGains;
-        if (! panIsPrepared && ! pan && fast::neonMatchesScalar (fpMode))
+        if (! panIsPrepared && ! pan)
         {
             const float32x2_t gain = vld1_dup_f32 (v.oscGain + o);
             firstGains = vmulq_lane_f32 (vld1q_f32 (v.pan->left + first), gain, 0);
@@ -2333,18 +2336,6 @@ private:
         }
         else
         {
-            // Only the scalar fallback needs scratch space. VLD1 accepts float alignment.
-            float direct[2 * maxUnison];
-            if (! panIsPrepared && ! pan)
-            {
-                // The host rounding mode also applies to the stereo gain products.
-                for (int j = 0; j < maxUnison; ++j)
-                {
-                    direct[2 * j] = v.pan->left[first + j] * v.oscGain[o];
-                    direct[2 * j + 1] = v.pan->right[first + j] * v.oscGain[o];
-                }
-                pan = direct;
-            }
             firstGains = vld1q_f32 (pan);
             lastGains = vld1q_f32 (pan + 4);
         }
@@ -2578,6 +2569,18 @@ private:
     }
 
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    // Keep scalar rounding and its temporary products outside the NEON kernel.
+    __attribute__((noinline, cold)) static void renderScalarPan (VoiceRenderState& v, int o, float* lr, int n)
+    {
+        float pan[2 * maxUnison];
+        for (int j = 0; j < maxUnison; ++j)
+        {
+            pan[2 * j] = v.pan->left[o * maxUnison + j] * v.oscGain[o];
+            pan[2 * j + 1] = v.pan->right[o * maxUnison + j] * v.oscGain[o];
+        }
+        renderFourStreams<true> (v, o, lr, n, pan);
+    }
+
     // The planar and paired mixers share one kernel for each long span length.
     template <int fixedFrames>
     __attribute__((noinline)) void renderLongOscillator (VoiceRenderState& voice, int o, float* lr, int n)
@@ -2591,7 +2594,12 @@ private:
         for (int o = 0; o < 2; ++o)
         {
             if (sh.unison[o] == maxUnison && voice.oscGain[o] > 0.0f)
-                renderFourStreams (voice, o, lr, n, nullptr, fpMode);
+            {
+                if (fast::neonMatchesScalar (fpMode))
+                    renderFourStreams (voice, o, lr, n, nullptr);
+                else
+                    renderScalarPan (voice, o, lr, n);
+            }
             else
                 renderLongOscillator<fixedFrames> (voice, o, lr, n);
         }
@@ -2619,7 +2627,7 @@ private:
             for (int o = 0; o < 2; ++o)
             {
                 if (sh.unison[o] == maxUnison && v.oscGain[o] > 0.0f)
-                    renderFourStreams<true> (v, o, lr, n, shortPan + 2 * o * maxUnison, mix.fpMode);
+                    renderFourStreams<true> (v, o, lr, n, shortPan + 2 * o * maxUnison);
                 else
                     renderOscillator<fixedFrames> (v, o, lr, n, shortPan);
             }
@@ -2726,8 +2734,8 @@ private:
         if (sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
             && voice.oscGain[0] > 0.0f && voice.oscGain[1] > 0.0f)
         {
-            renderFourStreams (voice, 0, lr, n, pan, fpMode);
-            renderFourStreams (voice, 1, lr, n, pan ? pan + 2 * maxUnison : nullptr, fpMode);
+            renderFourStreams (voice, 0, lr, n, pan);
+            renderFourStreams (voice, 1, lr, n, pan ? pan + 2 * maxUnison : nullptr);
             return;
         }
         if (! pan)
@@ -2899,10 +2907,10 @@ private:
         {
             const float* panA = n < longSpanFrames ? groupedShortPan (a, fpMode) : nullptr;
             const float* panB = n < longSpanFrames ? groupedShortPan (b, fpMode) : nullptr;
-            renderFourStreams<false, true> (a, 0, lrA, n, panA, fpMode);
-            renderFourStreams<false, true> (b, 0, lrB, n, panB, fpMode);
-            renderFourStreams<false, false> (a, 1, lrA, n, panA ? panA + 2 * maxUnison : nullptr, fpMode);
-            renderFourStreams<false, false> (b, 1, lrB, n, panB ? panB + 2 * maxUnison : nullptr, fpMode);
+            renderFourStreams<false, true> (a, 0, lrA, n, panA);
+            renderFourStreams<false, true> (b, 0, lrB, n, panB);
+            renderFourStreams<false, false> (a, 1, lrA, n, panA ? panA + 2 * maxUnison : nullptr);
+            renderFourStreams<false, false> (b, 1, lrB, n, panB ? panB + 2 * maxUnison : nullptr);
         }
         else
         {
@@ -3424,8 +3432,12 @@ private:
             if (on) sounding |= 1u << i;
             if (v.active && v.gated && v.releaseIn < 0)
             {
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+                held |= 1u << heldPadSlot (v.key);
+#else
                 const PadKey pad = padOf (v.key);
                 held |= 1u << pad.slot;
+#endif
             }
             int note = -1;
             if (on)

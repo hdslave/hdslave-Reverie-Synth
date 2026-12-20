@@ -133,7 +133,7 @@ static uint64_t ensembleRun (float rate)
 
 // Write slot zero using the scalar path, then read across it in the NEON
 // path. Alternate modes at ring wraps and clear once while the tail rings.
-static uint64_t feedbackWrap (float rate)
+static uint64_t feedbackWrap (float rate, bool cycleBypass = false)
 {
     const uint32_t saved = fpscr();
     reverie::Reverb effect;
@@ -144,7 +144,8 @@ static uint64_t feedbackWrap (float rate)
         if (block == 1711) effect.reset();
         const int tick = block < 1711 ? block : block - 1711;
         setFpscr ((saved & ~(7u << 22)) | (tick % 32 == 0 ? 0u : 1u << 24));
-        effect.control (0.85f, 0.45f, 3.0f, 3200.0f, 0.0f, 0.0f);
+        const bool dry = cycleBypass && tick % 211 < 23;
+        effect.control (dry ? 0.0f : 0.85f, 0.45f, 3.0f, 3200.0f, 0.0f, 0.0f);
         float left[reverie::tickSize] {}, right[reverie::tickSize] {};
         left[tick & 15] = 0.625f;
         right[(tick + 7) & 15] = -0.375f;
@@ -222,6 +223,15 @@ int main()
         const uint64_t expected = rate == 8000 ? 0xd9f5c86a7ef6dab8ull : 0xdfde57886998df3eull;
         passed &= hash == expected;
         std::printf ("feedback wrap at %d Hz: %016llx\n", rate, (unsigned long long) hash);
+    }
+    // Resume from bypass across event splits and changes in the host FP mode.
+    // Compare the wet tails with the original scalar modulation steps.
+    for (int rate : { 8000, 44100 })
+    {
+        const uint64_t hash = feedbackWrap ((float) rate, true);
+        const uint64_t expected = rate == 8000 ? 0xb2eeee55ee6610a4ull : 0xfcdf4d7fe39baf97ull;
+        passed &= hash == expected;
+        std::printf ("bypass and resume at %d Hz: %016llx\n", rate, (unsigned long long) hash);
     }
     const bool echo = firstPingPongEcho();
     std::printf ("fractional first echo across event splits: %s\n", echo ? "passed" : "failed");

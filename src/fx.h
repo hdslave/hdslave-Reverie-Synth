@@ -1107,14 +1107,35 @@ private:
         shiftFilled = shift.full();
     }
 
-    void run (float* l, float* r, int n)
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    __attribute__((noinline, cold))
+#endif
+    void advanceDry (int n)
     {
-        if (mixNow <= 0.0f)
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        static_assert (lines == 8);
+        // Bypass still advances each delay by one rounded step per sample.
+        if (fast::neonMatchesScalar())
         {
+            float32x4_t a = vld1q_f32 (mod), b = vld1q_f32 (mod + 4);
+            const float32x4_t da = vld1q_f32 (modStep), db = vld1q_f32 (modStep + 4);
             for (int k = 0; k < n; ++k)
-                for (int i = 0; i < lines; ++i) mod[i] += modStep[i];
+            {
+                a = vaddq_f32 (a, da);
+                b = vaddq_f32 (b, db);
+            }
+            vst1q_f32 (mod, a);
+            vst1q_f32 (mod + 4, b);
             return;
         }
+#endif
+        for (int k = 0; k < n; ++k)
+            for (int i = 0; i < lines; ++i) mod[i] += modStep[i];
+    }
+
+    void run (float* l, float* r, int n)
+    {
+        if (mixNow <= 0.0f) return advanceDry (n);
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         if (fast::neonMatchesScalar())
             return runWet<true> (l, r, n);
