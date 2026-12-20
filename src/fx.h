@@ -864,21 +864,31 @@ public:
         clean = false;
         reset();
         const float scale = rate / 48000.0f;
-        // Request one extra cache line per feedback buffer to reduce conflicts
-        // between power-of-two rings. Delay taps and masks use the original size.
 #if defined(REVERIE_SP16) && defined(__arm__)
-        // Alignment consumes at most seven floats, leaving one for slot zero.
-        constexpr size_t feedbackPadding = 32 / sizeof (float);
+        // Stagger power-of-two buffers across cache sets at allocation time.
+        // One line covers alignment and the mirrored slot. Extra spacing
+        // changes neither the usable ring length nor any delay tap.
+        static constexpr uint8_t paddingLines[lines] { 2, 1, 1, 3, 8, 1, 1, 1 };
+        static_assert ([] {
+            for (auto count : paddingLines)
+                if (count == 0) return false;
+            return true;
+        } (), "each ring needs space for alignment and a mirrored sample");
         static_assert ([] {
             for (float length : reverbLines.baseLength)
                 if (length < reverbLines.baseLength[0]) return false;
             return true;
         } (), "the first feedback ring must wrap at least as often as the others");
-#else
-        constexpr size_t feedbackPadding = 0;
 #endif
         for (int i = 0; i < lines; ++i)
+        {
+#if defined(REVERIE_SP16) && defined(__arm__)
+            const size_t feedbackPadding = paddingLines[i] * (32 / sizeof (float));
+#else
+            constexpr size_t feedbackPadding = 0;
+#endif
             fdn[i].allocate ((size_t) (baseLength[i] * maxSize * scale) + 64, feedbackPadding);
+        }
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         for (int j = 0; j < lines; ++j)
         {
