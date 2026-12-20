@@ -131,6 +131,38 @@ static uint64_t ensembleRun (float rate)
     return hash;
 }
 
+// Write slot zero using the scalar path, then read across it in the NEON
+// path. Alternate modes at ring wraps and clear once while the tail rings.
+static uint64_t feedbackWrap (float rate)
+{
+    const uint32_t saved = fpscr();
+    reverie::Reverb effect;
+    effect.prepare (rate);
+    uint64_t hash = 14695981039346656037ull;
+    for (int block = 0; block < 3200; ++block)
+    {
+        if (block == 1711) effect.reset();
+        const int tick = block < 1711 ? block : block - 1711;
+        setFpscr ((saved & ~(7u << 22)) | (tick % 32 == 0 ? 0u : 1u << 24));
+        effect.control (0.85f, 0.45f, 3.0f, 3200.0f, 0.0f, 0.0f);
+        float left[reverie::tickSize] {}, right[reverie::tickSize] {};
+        left[tick & 15] = 0.625f;
+        right[(tick + 7) & 15] = -0.375f;
+        effect.process (left, right, 1);
+        setFpscr ((saved & ~(7u << 22)) | (1u << 24));
+        effect.process (left + 1, right + 1, reverie::tickSize - 1);
+        for (int i = 0; i < reverie::tickSize; ++i)
+            for (float sample : { left[i], right[i] })
+            {
+                uint32_t bits;
+                std::memcpy (&bits, &sample, sizeof (bits));
+                hash = (hash ^ bits) * 1099511628211ull;
+            }
+    }
+    setFpscr (saved);
+    return hash;
+}
+
 int main()
 {
     const uint32_t saved = fpscr();
@@ -182,6 +214,14 @@ int main()
         const uint64_t expected = rate == 8000 ? 0x8148d8d47b125090ull : 0xefb557ccc2ec7c11ull;
         passed &= hash == expected;
         std::printf ("diffuser tail at %d Hz: %016llx\n", rate, (unsigned long long) hash);
+    }
+    // Reference output from the independent, separately masked tap reads.
+    for (int rate : { 8000, 44100 })
+    {
+        const uint64_t hash = feedbackWrap ((float) rate);
+        const uint64_t expected = rate == 8000 ? 0xd9f5c86a7ef6dab8ull : 0xdfde57886998df3eull;
+        passed &= hash == expected;
+        std::printf ("feedback wrap at %d Hz: %016llx\n", rate, (unsigned long long) hash);
     }
     const bool echo = firstPingPongEcho();
     std::printf ("fractional first echo across event splits: %s\n", echo ? "passed" : "failed");

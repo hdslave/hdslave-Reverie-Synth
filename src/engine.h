@@ -494,6 +494,14 @@ public:
     // which may have been cached under a different host rounding mode.
     static constexpr int longSpanFrames = 8;
 
+    // A short render since the start of this tick has already established the
+    // pan gains for every sounding voice in the current rounding mode. A fade
+    // may still have gains from a previous tick, and a note can add a fresh voice.
+    bool canReusePan (uint32_t sinceNote) const
+    {
+        return tickPos < longSpanFrames && (uint32_t) tickPos <= sinceNote && fadingSlots == 0;
+    }
+
     // Once a tick has started, its render coefficients and ramps are fixed. set() only
     // changes inputs for the next tick or note. Keep every publish() that would update
     // the panel, even if the events are closer together than one control tick.
@@ -2181,7 +2189,7 @@ private:
 #endif
         const MixOptions mix { fpMode, vectorMix };
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        if (vectorMix && (n >= longSpanFrames || (n == 4 && fadingSlots != 0)) && (fadingSlots != 0 || activeCount >= 16))
+        if (vectorMix && (fadingSlots != 0 || activeCount >= 16))
             breathing = renderStereoMix (left, right, air, fpMode, n);
         else
 #endif

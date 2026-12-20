@@ -867,7 +867,13 @@ public:
         // Request one extra cache line per feedback buffer to reduce conflicts
         // between power-of-two rings. Delay taps and masks use the original size.
 #if defined(REVERIE_SP16) && defined(__arm__)
+        // Alignment consumes at most seven floats, leaving one for slot zero.
         constexpr size_t feedbackPadding = 32 / sizeof (float);
+        static_assert ([] {
+            for (float length : reverbLines.baseLength)
+                if (length < reverbLines.baseLength[0]) return false;
+            return true;
+        } (), "the first feedback ring must wrap at least as often as the others");
 #else
         constexpr size_t feedbackPadding = 0;
 #endif
@@ -925,7 +931,13 @@ public:
     {
         filled = shiftFilled = false;
         writePosition = diffWritten = diffOffset = diffSpan = 0;
-        for (auto& d : fdn) d.clear();
+        for (auto& d : fdn)
+        {
+            d.clear();
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            if (! d.buffer.empty()) d.data()[d.mask + 1] = 0.0f;
+#endif
+        }
         for (int c = 0; c < 2; ++c)
         {
             pre[c].clear();
@@ -1141,22 +1153,24 @@ private:
     }
 
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-    // ARMv7 has no gather instruction. Load the four taps directly into
-    // their NEON lanes without first spilling the tap values to scratch.
-    static float32x4_t readFeedback (uint32x4_t addresses)
+    // Adjacent points feed the two interpolation lanes together. The last
+    // slot of each ring is followed by a copy of slot zero for a wrapped pair.
+    static float32x4x2_t readFeedback (uint32x4_t addresses)
     {
         uint32_t a, b, c, d;
         asm ("vmov %0, %1, %P2" : "=r" (a), "=r" (b) : "w" (vget_low_u32 (addresses)));
         asm ("vmov %0, %1, %P2" : "=r" (c), "=r" (d) : "w" (vget_high_u32 (addresses)));
-        float32x4_t values;
-        asm ("vld1.32 {%e0[0]}, %1\n\t"
-             "vld1.32 {%e0[1]}, %2\n\t"
-             "vld1.32 {%f0[0]}, %3\n\t"
-             "vld1.32 {%f0[1]}, %4\n\t"
-             : "=w" (values)
-             : "Q" (*reinterpret_cast<const float*> (a)), "Q" (*reinterpret_cast<const float*> (b)),
-               "Q" (*reinterpret_cast<const float*> (c)), "Q" (*reinterpret_cast<const float*> (d)));
-        return values;
+        using Tap = float[2];
+        register float32x4_t even asm ("q8");
+        register float32x4_t odd asm ("q9");
+        asm ("vld2.32 {%e0[0], %e1[0]}, %2\n\t"
+             "vld2.32 {%e0[1], %e1[1]}, %3\n\t"
+             "vld2.32 {%f0[0], %f1[0]}, %4\n\t"
+             "vld2.32 {%f0[1], %f1[1]}, %5"
+             : "=w" (even), "=w" (odd)
+             : "Q" (*reinterpret_cast<const Tap*> (a)), "Q" (*reinterpret_cast<const Tap*> (b)),
+               "Q" (*reinterpret_cast<const Tap*> (c)), "Q" (*reinterpret_cast<const Tap*> (d)));
+        return { even, odd };
     }
 
     static void writeFeedback (const uintptr_t* bases, const uint32_t* masks, uint32_t at, float32x4_t values)
@@ -1247,13 +1261,10 @@ private:
                     const uint32x4_t k = vcvtq_u32_f32 (d);
                     const float32x4_t f = vsubq_f32 (d, vcvtq_f32_u32 (k));
                     const uint32x4_t mask = vld1q_u32 (feedbackMasks + j);
-                    const uint32x4_t raw = vsubq_u32 (vdupq_n_u32 (at - 1u), k);
-                    const uint32x4_t first = vandq_u32 (raw, mask);
-                    const uint32x4_t second = vandq_u32 (vsubq_u32 (raw, vdupq_n_u32 (1)), mask);
+                    const uint32x4_t raw = vsubq_u32 (vdupq_n_u32 (at - 2u), k);
                     const auto bases = vld1q_u32 (feedbackAddresses + j);
-                    const auto a = readFeedback (vaddq_u32 (bases, vshlq_n_u32 (first, 2)));
-                    const auto b = readFeedback (vaddq_u32 (bases, vshlq_n_u32 (second, 2)));
-                    return vmlaq_f32 (a, vsubq_f32 (b, a), f);
+                    const auto taps = readFeedback (vaddq_u32 (bases, vshlq_n_u32 (vandq_u32 (raw, mask), 2)));
+                    return vmlaq_f32 (taps.val[1], vsubq_f32 (taps.val[0], taps.val[1]), f);
                 };
                 y0 = readGroup (0, m0);
                 m0 = vaddq_f32 (m0, vld1q_f32 (modStep));
@@ -1326,6 +1337,13 @@ private:
                 for (int j = 0; j < lines; ++j)
                     feedbackLine (j)[at & lineMask[j]] = h[j] * 0.35355339f + in[j & 1];
             }
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            // Ring lengths are powers of two and the first ring is the shortest.
+            if (__builtin_expect ((at & lineMask[0]) == 0, false))
+                for (int j = 0; j < lines; ++j)
+                    if ((at & lineMask[j]) == 0)
+                        feedbackLine (j)[lineMask[j] + 1] = feedbackLine (j)[0];
+#endif
             ++at;
             // Shimmer: the reverb an octave up (two heads sliding through a short line, crossfaded), filtered
             if (hasShimmer)
