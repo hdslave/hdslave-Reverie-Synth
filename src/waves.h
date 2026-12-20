@@ -154,8 +154,8 @@ private:
         // conflicts between simultaneous oscillators. Both gaps count cache lines.
         struct Band { uint8_t level, gapLines, pairGap; };
         constexpr Band layout[] {
-            { 6, 0, 0 }, { 7, 0, 0 }, { 8, 0, 0 }, { 3, 10, 6 }, { 4, 20, 3 },
-            { 2, 2, 0 }, { 9, 0, 0 }, { 1, 11, 0 }, { 0, 0, 0 }, { 5, 1, 9 }
+            { 6, 0, 0 }, { 7, 0, 0 }, { 8, 0, 0 }, { 3, 11, 7 }, { 4, 16, 2 },
+            { 2, 5, 0 }, { 9, 0, 0 }, { 1, 11, 0 }, { 0, 0, 0 }, { 5, 1, 6 }
         };
         // The allocation counts every pitch band exactly once.
         static_assert ([] (const Band (&bands)[waveLevels]) {

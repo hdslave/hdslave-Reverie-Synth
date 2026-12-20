@@ -504,6 +504,23 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
+### SP-16 callback work since 0.4.4-sp16.30
+
+The ARMv7 build reuses pan gains across short parameter spans, advances reverb modulation in groups of four when dry, and staggers the reverb buffers and wavetable bands in memory. The buffers are laid out during preparation. Their usable lengths, oscillator samples and delay taps stay the same.
+
+The table compares the released .30 binary below with the development build (`68f8e68e1f18bcf3c3e8eb45c9ca3101ce3ef38e74dde97de655ca9a0f903144`). The [callback benchmark](tools/bench-sp16.sh) uses Cortex-A9 QEMU at 44.1 kHz with 64-frame blocks. All 17 workloads kept their audio hashes and used fewer guest instructions at the peak.
+
+| Workload | Peak guest instructions in .30 | Development build |
+| --- | ---: | ---: |
+| Repeated parameter every frame | 597,712 | 273,851 |
+| Repeated parameter every two frames | 426,928 | 270,492 |
+| Dense second strike | 360,817 | 353,260 |
+| Offset strike | 336,688 | 324,638 |
+| Burst | 327,351 | 321,001 |
+| Separate 192-chord passage | 401,805 | 390,666 |
+
+The split tests repeat the same parameter value. Use `--passage` for the 3,467-block chord sequence and `--cache` for the two stack layouts at callback 128. Compared with .30, modeled data misses fell on the dense and offset strikes in both layouts. Burst misses rose from 5,020 to 5,024 and 5,044. These counts vary with memory placement. Actual callback duration and playback under load still need testing on the SP-16.
+
 ### SP-16 wavetable placement in 0.4.4-sp16.30
 
 The ARMv7 build interleaves short and long pitch bands in memory so that busy oscillators compete for fewer of the same Cortex-A9 cache sets. This costs 768 extra bytes once for the shared bank. The 360 segments still contain the same samples and wrap pairs. The audio thread looks them up in pitch order and does the same arithmetic.

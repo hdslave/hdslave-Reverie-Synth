@@ -868,7 +868,7 @@ public:
         // Stagger power-of-two buffers across cache sets at allocation time.
         // One line covers alignment and the mirrored slot. Extra spacing
         // changes neither the usable ring length nor any delay tap.
-        static constexpr uint8_t paddingLines[lines] { 2, 1, 1, 3, 8, 1, 1, 1 };
+        static constexpr uint8_t paddingLines[lines] { 2, 2, 1, 2, 8, 1, 1, 1 };
         static_assert ([] {
             for (auto count : paddingLines)
                 if (count == 0) return false;
