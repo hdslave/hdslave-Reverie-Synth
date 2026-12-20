@@ -504,13 +504,13 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
-### SP-16 callback work since 0.4.4-sp16.30
+### Callback performance in 0.4.4-sp16.30
 
 The ARMv7 build reuses pan gains across short parameter spans, advances reverb modulation in groups of four when dry, and staggers the reverb buffers and wavetable bands in memory. The buffers are laid out during preparation. Their usable lengths, oscillator samples and delay taps stay the same.
 
-The table compares the released .30 binary below with the development build (`68f8e68e1f18bcf3c3e8eb45c9ca3101ce3ef38e74dde97de655ca9a0f903144`). The [callback benchmark](tools/bench-sp16.sh) uses Cortex-A9 QEMU at 44.1 kHz with 64-frame blocks. All 17 workloads kept their audio hashes and used fewer guest instructions at the peak.
+The table compares the earlier .30 source build at `8453318` with the .30 release candidate (`68f8e68e1f18bcf3c3e8eb45c9ca3101ce3ef38e74dde97de655ca9a0f903144`). The repository’s `tools/bench-sp16.sh` benchmark uses Cortex-A9 QEMU at 44.1 kHz with 64-frame blocks. All 17 workloads kept their audio hashes and used fewer guest instructions at the peak.
 
-| Workload | Peak guest instructions in .30 | Development build |
+| Workload | Peak guest instructions at `8453318` | Release candidate |
 | --- | ---: | ---: |
 | Repeated parameter every frame | 597,712 | 273,851 |
 | Repeated parameter every two frames | 426,928 | 270,492 |
@@ -519,13 +519,13 @@ The table compares the released .30 binary below with the development build (`68
 | Burst | 327,351 | 321,001 |
 | Separate 192-chord passage | 401,805 | 390,666 |
 
-The split tests repeat the same parameter value. Use `--passage` for the 3,467-block chord sequence and `--cache` for the two stack layouts at callback 128. Compared with .30, modeled data misses fell on the dense and offset strikes in both layouts. Burst misses rose from 5,020 to 5,024 and 5,044. These counts vary with memory placement. Actual callback duration and playback under load still need testing on the SP-16.
+The split tests repeat the same parameter value. Use `--passage` for the 3,467-block chord sequence and `--cache` for the two stack layouts at callback 128. Compared with `8453318`, modeled data misses fell on the dense and offset strikes in both layouts. Burst misses rose from 5,020 to 5,024 and 5,044. These counts vary with memory placement. Actual callback duration and playback under load still need testing on the SP-16.
 
-### SP-16 wavetable placement in 0.4.4-sp16.30
+### Wavetable placement in the earlier .30 source build
 
 The ARMv7 build interleaves short and long pitch bands in memory so that busy oscillators compete for fewer of the same Cortex-A9 cache sets. This costs 768 extra bytes once for the shared bank. The 360 segments still contain the same samples and wrap pairs. The audio thread looks them up in pitch order and does the same arithmetic.
 
-The table compares the last local build before the reverb and mixer changes (`5dcdfebc35e626fe329b4ead52f22c7a45ea78d5205b39d9a34594a24c83111c`) with `0.4.4-sp16.30` (`f4e6a85dd808333549abf0097c9c1f07faac1e64805d625d7da63e78ac51110e`). It shows Cortex-A9 QEMU guest instructions and modeled L1 misses at callback 128 after 80 warm-up callbacks. The instruction savings come from the audio changes in the next section. The new layout keeps those counts and reduces data misses on both test stacks.
+The table compares the last local build before the reverb and mixer changes (`5dcdfebc35e626fe329b4ead52f22c7a45ea78d5205b39d9a34594a24c83111c`) with the earlier .30 source build (`f4e6a85dd808333549abf0097c9c1f07faac1e64805d625d7da63e78ac51110e`). It shows Cortex-A9 QEMU guest instructions and modeled L1 misses at callback 128 after 80 warm-up callbacks. The instruction savings come from the audio changes in the next section. The new layout keeps those counts and reduces data misses on both test stacks.
 
 | Chord | Guest instructions | Data misses, short stack | Data misses, long stack | Instruction misses |
 | --- | ---: | ---: | ---: | ---: |
