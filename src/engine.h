@@ -488,7 +488,8 @@ public:
 
     void inputModeChanged()
     {
-        allNotesOff();
+        // Release the previous mode's notes while preserving a physically held pedal.
+        allNotesOff<false>();
         for (auto& input : channels) input.portamentoFrom = -1;
         tel->padsHeld.store (0, std::memory_order_relaxed);
         tel->lastSlot.store (-1, std::memory_order_relaxed);
@@ -518,6 +519,7 @@ public:
     // The effects' resets that had something to clear (for the tests).
     uint32_t fxResets() const { return ensemble.resets + delay.resets + reverb.resets; }
 
+    template<bool clearSustain = true>
     void allNotesOff (int channel = -1)
     {
         for (auto& v : voices)
@@ -528,7 +530,11 @@ public:
                 else if (v.gated) v.letGoNow(); // at once: struck on this sample, it never sounds (as one yet to strum)
             }
         for (int i = 0; i < 16; ++i)
-            if (channel < 0 || channel == i) channels[i].struck.reset(), channels[i].sustain = false;
+            if (channel < 0 || channel == i)
+            {
+                channels[i].struck.reset();
+                if constexpr (clearSustain) channels[i].sustain = false;
+            }
     }
 
     void controller (int cc, int value, int channel = 0)

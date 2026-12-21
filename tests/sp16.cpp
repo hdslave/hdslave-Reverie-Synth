@@ -715,6 +715,18 @@ static void checkKeyMode (const clap_plugin_factory_t& factory, const char* out)
     f.setValue (dlyMix, 0);
     f.setValue (revMix, 0);
     f.setValue (ampRelease, 0);
+    auto midi = [&] (uint8_t status, uint8_t key, uint8_t value) {
+        clap_event_midi_t event { { sizeof (event), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0 },
+                                  0, { status, key, value } };
+        clap_input_events list { &event,
+            [] (const clap_input_events*) { return 1u; },
+            [] (const clap_input_events* e, uint32_t) { return &static_cast<const clap_event_midi_t*> (e->ctx)->header; } };
+        f.process.in_events = &list;
+        const float peak = f.block();
+        f.process.in_events = &f.in;
+        return peak;
+    };
+    midi (0xb0, 64, 127);
     assert (f.value (mode) == 0 && f.frame (true));
     const auto pad = f.padPixel (0);
     assert (f.block (CLAP_EVENT_NOTE_ON) > 0);
@@ -740,17 +752,6 @@ static void checkKeyMode (const clap_plugin_factory_t& factory, const char* out)
     f.setValue (air, 0);
     f.setValue (motionDepth, 0);
     f.setValue (lfoPitch, 0);
-    auto midi = [&] (uint8_t status, uint8_t key, uint8_t value) {
-        clap_event_midi_t event { { sizeof (event), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0 },
-                                  0, { status, key, value } };
-        clap_input_events list { &event,
-            [] (const clap_input_events*) { return 1u; },
-            [] (const clap_input_events* e, uint32_t) { return &static_cast<const clap_event_midi_t*> (e->ctx)->header; } };
-        f.process.in_events = &list;
-        const float peak = f.block();
-        f.process.in_events = &f.in;
-        return peak;
-    };
     assert (midi (0x90, 69, 100) > 0);
     for (int i = 0; i < 48; ++i) f.block();
     int crossings = 0;
@@ -765,7 +766,6 @@ static void checkKeyMode (const clap_plugin_factory_t& factory, const char* out)
         }
     }
     assert (std::abs (crossings * 48000.0 / (48 * 256) - 440.0) < 5.0);
-    midi (0xb0, 64, 127);
     midi (0x90, 69, 0);
     for (int i = 0; i < 32; ++i) f.block();
     assert (f.block() > 0);
