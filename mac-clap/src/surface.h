@@ -78,7 +78,6 @@ struct Surface
     static void header (const Raster& r, const ScreenPlots& s, const SurfaceHeader& state)
     {
         using namespace hdui;
-        r.image (0, 0, r.w, 66, desktopArt::masthead);
         if (!s.keyMode())
         {
             const auto& progression = progressionTable[s.choice (ParamId::progression)];
@@ -189,6 +188,10 @@ struct Surface
                     r.text (c.x + 3, c.y + (c.h - 10) / 2, c.label, ink::label, 10);
                 }
             }
+            r.image (0, 0, r.w, headingY[0], desktopArt::masthead);
+            r.image (motionLens.x, motionLens.y, motionLens.w, motionLens.h, desktopArt::lens);
+            r.image (324, 335, 103, 63, desktopArt::tank);
+            r.frame (324, 335, 103, 63, ink::guide);
             r.box (319, 66, 1, r.h - 66, 0xff8bbbc5);
             return px;
         }();
@@ -252,8 +255,7 @@ struct Surface
         using namespace hdui;
         Raster r {pixels, metrics.width, metrics.height, metrics.paintScale};
         const auto& base = chassis();
-        const int headerPixels = headingY[0] * r.scale * r.stride();
-        std::copy (base.begin() + headerPixels, base.end(), pixels + headerPixels);
+        std::copy (base.begin(), base.end(), pixels);
         header (r, s, *state);
 
         const auto& mode = inputSwitch;
@@ -263,7 +265,7 @@ struct Surface
         Raster pads {pixels + chordTop * r.scale * r.stride(), r.w, r.h - chordTop, r.scale};
         s.padGrid (pads, s.tel.padsHeld.load (std::memory_order_relaxed));
         s.keyboard (r, keyboard.x, keyboard.y, keyboard.w, keyboard.h, sounding);
-        s.field (r, motionLens.x, motionLens.y, motionLens.w, motionLens.h, sounding, desktopArt::lens);
+        s.field (r, motionLens.x, motionLens.y, motionLens.w, motionLens.h, sounding, true);
         for (int i = 0; i < 2; ++i)
         {
             const auto& b = scopes[i];
@@ -279,8 +281,6 @@ struct Surface
         Screen::section (r, 477, 270, 636, "Filter envelope");
         Screen::section (r, 157, 335, 316, "Amplitude envelope");
         Screen::section (r, 157, 383, 316, "LFO");
-        r.image (324, 335, 103, 63, desktopArt::tank);
-        r.frame (324, 335, 103, 63, ink::guide);
         s.outputMeter (r, 324, 399);
         Screen::section (r, 432, 334, 636, "Ensemble");
         Screen::section (r, 432, 358, 636, "Tempo delay");

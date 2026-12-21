@@ -51,7 +51,7 @@ protected:
 
     void padGrid (const Raster& r, uint32_t held) const;
     void keyboard (const Raster& r, int x0, int y0, int w, int h, uint32_t sounding) const;
-    void field (const Raster& r, int x0, int y0, int w, int h, uint32_t sounding, const Ink* backdrop = nullptr) const;
+    void field (const Raster& r, int x0, int y0, int w, int h, uint32_t sounding, bool backdropPainted = false) const;
     static void well (const Raster& r, int x, int y, int w, int h);
     void scope (const Raster& r, int x0, int y0, int w, int h, int o) const;
     void response (const Raster& r, int x0, int y0, int w, int h) const;

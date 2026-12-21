@@ -40,4 +40,28 @@ int main()
         return 1;
     }
     std::puts ("PASS: six simultaneous pads keep the same 24 pitches as MPC and SP-16");
+
+    engine.reset();
+    engine.set (ParamId::ampRelease, 0.0f);
+    engine.controller (64, 127);
+    engine.inputModeChanged();
+    engine.keyOn (69, 0.8f, 0);
+    engine.render (left.data(), right.data(), left.size());
+    engine.noteOff (69);
+    for (int block = 0; block < 16; ++block)
+        engine.render (left.data(), right.data(), left.size());
+    if (telemetry.sounding.load() == 0)
+    {
+        std::fputs ("Key Mode lost the held sustain pedal\n", stderr);
+        return 1;
+    }
+    engine.controller (64, 0);
+    for (int block = 0; block < 16; ++block)
+        engine.render (left.data(), right.data(), left.size());
+    if (telemetry.sounding.load() != 0)
+    {
+        std::fputs ("Sustain pedal release left a note held\n", stderr);
+        return 1;
+    }
+    std::puts ("PASS: a held sustain pedal survives switching modes and releases new notes");
 }

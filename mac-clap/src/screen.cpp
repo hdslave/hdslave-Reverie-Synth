@@ -450,40 +450,42 @@ void ScreenPlots::keyboard (const Raster& r, int x0, int y0, int w, int h, uint3
 }
 
 // The X / Y field: its grid, the path around (X, Y), the notes on it.
-void ScreenPlots::field (const Raster& r, int x0, int y0, int w, int h, uint32_t sounding, const Ink* backdrop) const
+void ScreenPlots::field (const Raster& r, int x0, int y0, int w, int h, uint32_t sounding, bool backdropPainted) const
 {
     using namespace hdui;
-    // The meridians and the specular highlight belong to the lens, so bake them once.
-    static constexpr int gw = 120, gh = 118;
-    static const auto lens = [] {
-        std::array<Ink, gw * gh> px {};
-        Raster glass { px.data(), gw, gh };
-        glass.gradient (0, 0, gw, gh, 0xff0d526f, 0xff052e4c);
-        constexpr int cx = 60, cy = 53, radius = 45;
-        for (int y = -radius; y <= radius; ++y)
-        {
-            const int half = (int) std::sqrt ((float) (radius * radius - y * y));
-            for (int x = -half; x <= half; ++x)
+    if (!backdropPainted)
+    {
+        // The meridians and the specular highlight belong to the lens, so bake them once.
+        static constexpr int gw = 120, gh = 118;
+        static const auto lens = [] {
+            std::array<Ink, gw * gh> px {};
+            Raster glass { px.data(), gw, gh };
+            glass.gradient (0, 0, gw, gh, 0xff0d526f, 0xff052e4c);
+            constexpr int cx = 60, cy = 53, radius = 45;
+            for (int y = -radius; y <= radius; ++y)
             {
-                const float nx = (float) x / radius, ny = (float) y / radius;
-                const float nz = std::sqrt (std::max (0.f, 1.f - nx * nx - ny * ny));
-                const float light = std::clamp (0.52f * nz - 0.33f * nx - 0.45f * ny, 0.f, 1.f);
-                Ink color = mix (0xff053f63, 0xff4bbccb, (int) (light * 220));
-                const float hx = (nx + .33f) / .68f, hy = (ny + .68f) / .32f;
-                const float reflection = std::max (0.f, 1.f - hx * hx - hy * hy);
-                color = mix (color, ink::white, (int) (reflection * 125.f));
-                glass.dot (cx + x, cy + y, color);
+                const int half = (int) std::sqrt ((float) (radius * radius - y * y));
+                for (int x = -half; x <= half; ++x)
+                {
+                    const float nx = (float) x / radius, ny = (float) y / radius;
+                    const float nz = std::sqrt (std::max (0.f, 1.f - nx * nx - ny * ny));
+                    const float light = std::clamp (0.52f * nz - 0.33f * nx - 0.45f * ny, 0.f, 1.f);
+                    Ink color = mix (0xff053f63, 0xff4bbccb, (int) (light * 220));
+                    const float hx = (nx + .33f) / .68f, hy = (ny + .68f) / .32f;
+                    const float reflection = std::max (0.f, 1.f - hx * hx - hy * hy);
+                    color = mix (color, ink::white, (int) (reflection * 125.f));
+                    glass.dot (cx + x, cy + y, color);
+                }
+                if (y % 15 == 0) glass.box (cx - half, cy + y, 2 * half + 1, 1, 0xff458f9e);
+                for (int meridian = -2; meridian <= 2; ++meridian)
+                    glass.dot (cx + meridian * half / 3, cy + y, 0xff5599a4);
             }
-            if (y % 15 == 0) glass.box (cx - half, cy + y, 2 * half + 1, 1, 0xff458f9e);
-            for (int meridian = -2; meridian <= 2; ++meridian)
-                glass.dot (cx + meridian * half / 3, cy + y, 0xff5599a4);
-        }
-        glass.ring (cx, cy, radius, 0xff69aeba);
-        glass.frame (0, 0, gw, gh, ink::guide);
-        return px;
-    }();
-    const Ink* glassPixels = backdrop ? backdrop : lens.data();
-    r.image (x0, y0, gw, gh, glassPixels);
+            glass.ring (cx, cy, radius, 0xff69aeba);
+            glass.frame (0, 0, gw, gh, ink::guide);
+            return px;
+        }();
+        r.image (x0, y0, gw, gh, lens.data());
+    }
     auto px = [&] (float v) { return x0 + w / 2 + (int) std::lround (v * 45); };
     auto py = [&] (float v) { return y0 + 53 - (int) std::lround (v * 45); };
     const float cx = live (ParamId::motionX), cy = live (ParamId::motionY);
@@ -518,7 +520,7 @@ void ScreenPlots::field (const Raster& r, int x0, int y0, int w, int h, uint32_t
             r.dot (x - 1, y - 1, ink::white);
         }
     auto caption = [&] (int x, int y, const char* text, Ink color, int size) {
-        if (backdrop)
+        if (backdropPainted)
         {
             // Key each live glyph against the glass, including the curved rim.
             constexpr Ink shadow = 0xff052d3d;

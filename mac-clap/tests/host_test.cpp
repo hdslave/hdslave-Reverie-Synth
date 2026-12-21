@@ -1291,9 +1291,22 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, boo
         if (value (101) != 1 || !dbg->ui_render (plug, 960, 648, 2, &w, &h) || w != 1920 || h != 1296)
             return false;
         auto keyState = MemStream::save (plug, state);
-        click (26, 166);
+        plug->reset (plug);
+        auto silent = [&] {
+            auto zero = [] (float sample) { return sample == 0.0f; };
+            return std::all_of (std::begin (outL), std::end (outL), zero)
+                && std::all_of (std::begin (outR), std::end (outR), zero);
+        };
+        mouse (0, 26, 166);
         process (&inEv);
-        if (padLit (26, 166)) return false;
+        if (!silent()) { std::fputs ("FAIL: a disabled chord pad sounded in Key Mode\n", stderr); return false; }
+        mouse (2, 26, 166);
+        mouse (0, 14, 200);
+        process (&inEv);
+        if (silent()) { std::fputs ("FAIL: an onscreen key was silent in Key Mode\n", stderr); return false; }
+        mouse (2, 14, 200);
+        process (&inEv);
+        plug->reset (plug);
         click (267, 73);
         process (&inEv);
         if (value (101) != 0 || !keyState.load (plug, state) || value (101) != 1)

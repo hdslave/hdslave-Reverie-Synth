@@ -1684,13 +1684,15 @@ void testKeyMode()
 {
     using namespace ParamId;
     const auto mode = publicId (inputMode);
-    const auto keyed = dry() + std::vector<Cue> { P (0, mode, 1), P (0, octave, -2),
-        P (0, strum, 1), P (0, latch, 1), On (0, 69, 0.8), Off (48000, 69) };
+    const auto keyed = dry() + std::vector<Cue> { Midi (0, 0xb0, 64, 127), P (0, mode, 1),
+        P (0, octave, -2), P (0, strum, 1), P (0, latch, 1), P (0, ampRelease, 0),
+        On (0, 69, 0.8), Off (48000, 69), Midi (72000, 0xb0, 64, 0) };
     Instance instance;
     const auto audio = instance.render (96000, keyed);
     const double pitch = strongest (audio.l, 24000, 43200, 48000.0, 410.0, 470.0);
     CHECK_NEAR (pitch, 440.0, 1.0);
-    CHECK (finite (audio));
+    CHECK (finite (audio) && rms (audio.l, 54000, 70000) > 0.01);
+    CHECK (peak (audio, 90000) == 0.0);
     CHECK (instance.value (mode) == 1);
 }
 
