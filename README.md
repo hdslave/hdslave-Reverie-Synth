@@ -74,7 +74,8 @@ ignore it.
 
 **Ring prints and pots.** Since 0.6.13 Reverie tells the host how long its Delay and Reverb can ring after the last
 chord (none with both off), so hdslaveOS's Ring print waits for the next repeat instead of ending in the gap before it.
-It is an upper bound. A Ring print still renders ten seconds of ringing at the most, and the reported tail does not
+It is an upper bound. How much of it a Ring print renders is the host's choice: older hdslaveOS versions stop after ten
+seconds of ringing, newer ones go on for up to 30 when the reported tail is longer than ten. The reported tail does not
 change when Reverie sleeps. A page edit and a host value (a pot, automation) for one control in the same block no longer
 leave the host showing the page's value while Reverie plays the host's. Neither has been run on the MPC yet.
 
@@ -541,7 +542,7 @@ Undertow Wah layers a low Choir oscillator with Hollow Pulse. A 315 ms filter en
 
 ## Cost
 
-MPC 0.6.13 takes 120 to 123 more instructions per 128-frame block than 0.6.12 while it plays (`tools/bench.sh`, four seconds: worst 685,423, storm 711,994, pad 198,549, typical 251,291) and 2,464 when silent, up from 2,408. They go to the crossfade's checks for a new filter type or wave, the reported tail and the page's values under a host's.
+MPC 0.6.13 takes 120 to 123 more instructions per 128-frame block than 0.6.12 while it plays (both in one `tools/bench.sh` run, four seconds: worst 685,303 to 685,423, storm 711,871 to 711,994, pad 198,429 to 198,549, typical 251,171 to 251,291) and 56 more when silent (2,408 to 2,464). They go to the crossfade's checks for a new filter type or wave, the reported tail and the page's values under a host's. The next paragraph's figures are from an earlier run, in which 0.6.12's storm and silent each came out one instruction apart from these.
 
 MPC 0.6.12 adds the strum release described under STRUM. In `tools/bench.sh`'s four-second Callgrind runs against 0.6.11, the worst, pad and typical modes each take 4 more instructions per 128-frame block (worst: 685,299 to 685,303), storm takes 48 more (711,822 to 711,870), and silent stays at 2,409. The release's two new functions run only while a strummed note let go early is waiting, and they stay out of line so the event handler and the control tick keep their code.
 
