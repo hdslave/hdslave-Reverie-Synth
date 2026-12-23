@@ -47,6 +47,8 @@ std::string outDir;
 int remoteChanges = 0;
 int rescans = 0, textRescans = 0, callbacks = 0, paints = 0, processRequests = 0, presetsLoaded = 0, presetErrors = 0, flushes = 0;
 int padCalls = 0;
+int tailChanges = 0, tailChangesOutside = 0; // told of a new tail; and told outside the audio thread's process call
+bool processing = false;
 bool padHost = false, padsLit = false; // the host lights pads (an older one does not); the plug-in's lights are on
 uint32_t padColours[16] {};
 const void* hostExtension (const clap_host*, const char* id)
@@ -68,6 +70,8 @@ const void* hostExtension (const clap_host*, const char* id)
     if (padHost && std::strcmp (id, SAMPLE_SCREEN_CLAP_HOST_2) == 0) return &lights;
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &params;
     if (std::strcmp (id, CLAP_EXT_PRESET_LOAD) == 0) return &presetLoad;
+    static const clap_host_tail tail { [] (const clap_host*) { ++tailChanges, tailChangesOutside += ! processing; } };
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0) return &tail;
     return nullptr;
 }
 
@@ -161,12 +165,18 @@ struct Instance
         return v;
     }
     bool preset (const char* key) { return presets->from_location (plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, key); }
+    clap_output_events telling { this, [] (const clap_output_events* o, const clap_event_header* h) {
+                                     if (h->type == CLAP_EVENT_PARAM_VALUE)
+                                     {
+                                         const auto* v = reinterpret_cast<const clap_event_param_value*> (h);
+                                         static_cast<Instance*> (o->ctx)->told.push_back ({ v->param_id, v->value });
+                                     }
+                                     return true; } };
     void flush (std::vector<std::pair<uint32_t, double>> values)
     {
         Events e;
         for (auto& [id, v] : values) e.param (0, id, v);
-        clap_output_events out { this, [] (const clap_output_events*, const clap_event_header*) { return true; } };
-        params->flush (plugin, &e.in, &out);
+        params->flush (plugin, &e.in, &telling);
     }
 
     Stereo render (uint64_t frames, const std::vector<Cue>& cues = {}, uint32_t block = 128, bool playing = false, double bpm = 120.0)
@@ -176,13 +186,6 @@ struct Instance
         statuses.clear();
         clap_event_transport t {};
         t.header = { sizeof (t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT, 0 };
-        clap_output_events out { this, [] (const clap_output_events* o, const clap_event_header* h) {
-                                     if (h->type == CLAP_EVENT_PARAM_VALUE)
-                                     {
-                                         const auto* v = reinterpret_cast<const clap_event_param_value*> (h);
-                                         static_cast<Instance*> (o->ctx)->told.push_back ({ v->param_id, v->value });
-                                     }
-                                     return true; } };
         for (uint64_t at = 0; at < frames; at += block)
         {
             const uint32_t n = (uint32_t) std::min<uint64_t> (block, frames - at);
@@ -211,9 +214,11 @@ struct Instance
             p.audio_outputs = &buffer;
             p.audio_outputs_count = 1;
             p.in_events = &e.in;
-            p.out_events = &out;
+            p.out_events = &telling;
             p.transport = &t;
+            processing = true;
             statuses.push_back (plugin->process (plugin, &p));
+            processing = false;
         }
         return s;
     }
@@ -2037,6 +2042,130 @@ void testScreen()
     bad.width = 100;
     CHECK (! inst.screen->draw (inst.plugin, &bad));
 }
+
+// A page edit and the host's own value (a knob, automation) for one parameter, in one block and in one flush: the host's
+// is the newer, so the plug-in plays it and never tells the host the page's. Every control the page reaches.
+void testPageAndHost()
+{
+    Instance inst;
+    const auto send = [&] (uint32_t kind, int32_t value) {
+        const melodee_screen_input_t e { kind, value, 0 };
+        inst.screen->input (inst.plugin, &e);
+    };
+    std::set<int> rows;
+    for (int page = 0; page < 6; ++page, send (MELODEE_SCREEN_STEP, 1))
+        for (int cell = 0; cell < 16; ++cell, send (MELODEE_SCREEN_WHEEL, 1))
+            for (const bool flushed : { false, true })
+            {
+                inst.render (128);
+                double before[paramCount];
+                for (int i = 0; i < paramCount; ++i) before[i] = inst.value (paramTable[i].id);
+                const auto edited = [&] {
+                    for (int i = 0; i < paramCount; ++i)
+                        if (inst.value (paramTable[i].id) != before[i]) return i;
+                    return -1;
+                };
+                send (MELODEE_SCREEN_PUSH, 0); // a switch flips; anything else opens for the wheel, until the next Push
+                int row = edited();
+                if (row < 0)
+                {
+                    send (MELODEE_SCREEN_WHEEL, 1);
+                    row = edited();
+                    send (MELODEE_SCREEN_PUSH, 0);
+                }
+                if (row < 0) continue;
+                rows.insert (row);
+                const auto& param = paramTable[row];
+                const double page = inst.value (param.id), hosts = page == param.min ? param.max : param.min;
+                double believed = hosts; // what the host ends up showing
+                inst.told.clear();
+                if (flushed) inst.flush ({ { param.id, hosts } });
+                else inst.render (128, { P (0, param.id, hosts) });
+                inst.render (128);
+                for (const auto& [id, v] : inst.told)
+                    if (id == param.id) believed = v;
+                CHECK (inst.value (param.id) == hosts);
+                CHECK (believed == hosts);
+            }
+    CHECK (rows.size() > 40 && *rows.rbegin() >= 64); // both words of the edits still to tell
+    // the host's value for another parameter takes nothing from the page's
+    Instance other;
+    for (const auto& [kind, value] : std::vector<std::pair<uint32_t, int32_t>> {
+             { MELODEE_SCREEN_WHEEL, 2 }, { MELODEE_SCREEN_PUSH, 0 }, { MELODEE_SCREEN_WHEEL, 1 } })
+    {
+        const melodee_screen_input_t e { kind, value, 0 };
+        CHECK (other.screen->input (other.plugin, &e));
+    }
+    other.render (128, { P (0, ParamId::cutoff, 0.25) });
+    CHECK (other.told.size() == 1 && other.told[0].first == ParamId::key && other.told[0].second == other.value (ParamId::key));
+}
+
+// clap.tail: as long as the delay and the reverb ring after a note, down to 100 dB under it, and not much longer; 0 with
+// both off; and the host told, from the audio thread, when it changes.
+void testTail()
+{
+    using namespace ParamId;
+    constexpr double rate = 44100.0;
+    const auto tailOf = [] (const Instance& inst) { // as hdslaveOS reads it: an instrument that offers none has none
+        const auto* e = static_cast<const clap_plugin_tail*> (inst.plugin->get_extension (inst.plugin, CLAP_EXT_TAIL));
+        return e != nullptr ? (double) e->get (inst.plugin) / inst.rate : 0.0;
+    };
+    const float two = std::log (2.0f / 0.4f) / std::log (100.0f); // Rev Decay at 2 s
+    double floor = 0.0; // 100 dB under the dry chord, which every case plays
+    struct Case { const char* name; std::vector<Cue> fx; double bpm; };
+    for (const Case& c : std::vector<Case> {
+             { "off", { P (0, dlyFeedback, 1), P (0, revDecay, 1) }, 120.0 },
+             { "delay", { P (0, dlyMix, 0.6), P (0, dlyTime, 8) }, 120.0 },
+             { "one repeat", { P (0, dlyMix, 1), P (0, dlyTime, 10), P (0, dlyFeedback, 0) }, 90.0 },
+             { "longest repeat", { P (0, dlyMix, 1), P (0, dlyTime, 11), P (0, dlyFeedback, 0.1) }, 20.0 },
+             { "full feedback", { P (0, dlyMix, 1), P (0, dlyTime, 1), P (0, dlyFeedback, 1) }, 120.0 },
+             { "reverb", { P (0, revMix, 1), P (0, revDecay, two), P (0, revDamp, 1), P (0, shimmer, 0), P (0, revPredelay, 1) }, 120.0 },
+             { "short reverb", { P (0, revMix, 1), P (0, revDecay, 0), P (0, revSize, 1), P (0, shimmer, 0) }, 120.0 },
+             { "shimmer", { P (0, revMix, 1), P (0, revDecay, two), P (0, revDamp, 1), P (0, revSize, 0), P (0, shimmer, 0.6) }, 120.0 },
+             { "delay into reverb", { P (0, dlyMix, 1), P (0, dlyTime, 8), P (0, revMix, 1), P (0, revDecay, two) }, 120.0 } })
+    {
+        Instance inst (rate);
+        const uint64_t off = 4410;
+        const Stereo s = inst.render ((uint64_t) (rate * 20), dry() + c.fx + std::vector<Cue> { P (0, ampRelease, 0), On (0, 36, 1.0), Off (off, 36) }, 128, false, c.bpm);
+        const bool none = std::strcmp (c.name, "off") == 0;
+        if (none) floor = 1e-5 * peak (s, 0, off);
+        size_t last = 0;
+        for (size_t i = off; i < s.l.size(); ++i)
+            if (std::fabs (s.l[i]) > floor || std::fabs (s.r[i]) > floor) last = i - off;
+        const double ring = (double) last / rate, tail = tailOf (inst);
+        const bool honest = none ? tail == 0.0 && ring < 0.02 : ring > 0.5 && tail + 0.02 >= ring && tail <= 3.0 * ring;
+        CHECK (honest);
+        if (! honest) std::printf ("  %s: rings %.2f s, tail %.2f s\n", c.name, ring, tail);
+    }
+    // told when it changes, once, and only then
+    Instance inst;
+    const auto changesIn = [&] (const std::vector<Cue>& cues, double bpm = 120.0) {
+        const int before = tailChanges;
+        inst.render (1280, cues, 128, false, bpm);
+        return tailChanges - before;
+    };
+    inst.render (128);
+    double tail = tailOf (inst);
+    const auto moved = [&] { const double was = tail; tail = tailOf (inst); return tail != was; };
+    CHECK (tail > 0.0);
+    CHECK (changesIn ({ On (0, 36), P (0, cutoff, 0.3), P (200, volume, 0.5) }) == 0 && ! moved());
+    CHECK (changesIn ({ P (300, dlyTime, 3) }) == 1 && moved());
+    CHECK (changesIn ({}, 97.0) == 1 && moved());
+    CHECK (changesIn ({}, 97.0) == 0 && ! moved());
+    CHECK (changesIn ({ P (0, revDecay, 0.9) }, 97.0) == 1 && moved());
+    CHECK (inst.preset ("glass-cathedral"));
+    CHECK (changesIn ({}, 97.0) == 1 && moved());
+    CHECK (changesIn ({ P (0, dlyMix, 0), P (0, revMix, 0) }, 97.0) == 1 && moved() && tail == 0.0);
+    // read, then other values before it is activated
+    Instance idle (48000.0, 4096, false);
+    CHECK (tailOf (idle) > 0.0);
+    idle.flush ({ { dlyMix, 0 }, { revMix, 0 } });
+    CHECK (idle.plugin->activate (idle.plugin, 48000.0, 1, 4096) && idle.plugin->start_processing (idle.plugin));
+    const int before = tailChanges;
+    idle.render (256);
+    CHECK (tailChanges == before + 1 && tailOf (idle) == 0.0);
+    CHECK (tailChangesOutside == 0);
+}
 } // namespace
 
 int main (int argc, char** argv)
@@ -2069,6 +2198,8 @@ int main (int argc, char** argv)
     testResetFirstNote();
     testShortNotesAndLp24();
     testScreen();
+    testPageAndHost();
+    testTail();
     entry->deinit();
     std::printf ("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

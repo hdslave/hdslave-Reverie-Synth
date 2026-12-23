@@ -36,7 +36,7 @@ Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melo
 
 Inspired by Korg's M3 workstation (its X/Y MOTION pad, dual-oscillator programs, and chord-trigger pads), Reverie is an original design, not a model of the M3. Korg and M3 are trademarks of their owner; this plug-in is not made or endorsed by Korg. The Factory bank uses the chords of the M3's factory pad chord sets and of the chord sets of Pioneer DJ's TORAIZ SQUID sequencer (below); their names are Reverie's own. Pioneer DJ, TORAIZ and SQUID are trademarks of their owner, who does not make or endorse this plug-in either.
 
-Hosts list it as **hdslave Reverie** (id `com.hdslave.reverie`, version 0.6.12 in this source build). Physical MPC Sample testing of this build remains open.
+Hosts list it as **hdslave Reverie** (id `com.hdslave.reverie`, version 0.6.13 in this source build). Physical MPC Sample testing of this build remains open.
 
 ## Donate
 
@@ -71,6 +71,12 @@ ignore it.
 | A01-A08 (the bottom two rows) | the progression's eight chords, in order |
 | A09-A16 (the top two rows) | the same eight chords **lifted**: voiced higher, each above its own chord, with one colour tone more where it fits |
 | bank B (notes 52-67) | the sixteen again, an octave up; bank C two octaves up; the notes below 36 an octave down per bank |
+
+**Ring prints and pots.** Since 0.6.13 Reverie tells the host how long its Delay and Reverb can ring after the last
+chord (none with both off), so hdslaveOS's Ring print waits for the next repeat instead of ending in the gap before it.
+It is an upper bound. A Ring print still renders ten seconds of ringing at the most, and the reported tail does not
+change when Reverie sleeps. A page edit and a host value (a pot, automation) for one control in the same block no longer
+leave the host showing the page's value while Reverie plays the host's. Neither has been run on the MPC yet.
 
 **Pad lights.** Since 0.6.13, on a host with the screen SDK's `pads()` (hdslaveOS and Melodee 1.1), the pads look as
 they do on the Chords page: the chords blue, the lifts green, a held or latched chord amber. In Key Mode the pads keep
@@ -596,7 +602,9 @@ image in the `colima-melodee` Docker context; start it with `colima start melode
   earliest one's), state recall across the Original, Factory and Mood banks, the effects cleared sounding exactly as
   wiped ones (and All Sound Off on 16 channels costing what one does), LP 24 left and come back to while a chord
   sounds (the same to the bit whatever its second stage did before), tuning at 44.1, 48 and 96 kHz, bounded output
-  at every extreme, sleeping, and the page (it writes `build/screen-*.png`). It also checks the voicing table
+  at every extreme, sleeping, the reported tail (never shorter than Delay, Reverb and Shimmer measure, none when they
+  are off, and the host told when it changes), a page edit and a host value for one control in one block or flush, and
+  the page (it writes `build/screen-*.png`). It also checks the voicing table
   against the search, set by set.
 - `tests/fingerprint.cpp` compares 80 stereo renders with the 77 reference hashes in `tests/fingerprint.txt`.
   The two chord-hit scenes cover voice stealing. The block-size check renders the same passage at 1, 37, 128 and
