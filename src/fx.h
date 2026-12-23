@@ -29,32 +29,32 @@
 #define REVERIE_AUDIO_SECTION_NAME(place) ".text.sorted.reverie." #place
 #define REVERIE_AUDIO_SECTION(place) __attribute__((section (REVERIE_AUDIO_SECTION_NAME (place))))
 #define REVERIE_AUDIO_CODE(function) REVERIE_AUDIO_SECTION (REVERIE_PLACE_##function)
-#define REVERIE_PLACE_renderStereoMix 10
-#define REVERIE_PLACE_control 11
-#define REVERIE_PLACE_renderIntoMix 12
-#define REVERIE_PLACE_prepareShortPan 13
-#define REVERIE_PLACE_renderVoice 14
-#define REVERIE_PLACE_delayProcess 15
-#define REVERIE_PLACE_requestPaint 16
-#define REVERIE_PLACE_routeMotion 17
-#define REVERIE_PLACE_renderByVoice 18
-#define REVERIE_PLACE_finishOutput 19
-#define REVERIE_PLACE_playAudition 20
-#define REVERIE_PLACE_voiceModulation 21
-#define REVERIE_PLACE_fillVoicePan 22
-#define REVERIE_PLACE_groupedShortPan 23
-#define REVERIE_PLACE_tellHost 24
-#define REVERIE_PLACE_render 25
-#define REVERIE_PLACE_sharedMotionPoint 26
-#define REVERIE_PLACE_sinesOfPhases 27
-#define REVERIE_PLACE_limit 28
-#define REVERIE_PLACE_derive 29
-#define REVERIE_PLACE_pluginProcess 30
-#define REVERIE_PLACE_addStereoAir 31
+#define REVERIE_PLACE_renderPairIntoMix 10
+#define REVERIE_PLACE_finishOutput 11
+#define REVERIE_PLACE_control 12
+#define REVERIE_PLACE_delayProcess 13
+#define REVERIE_PLACE_addStereoAir 14
+#define REVERIE_PLACE_prepareShortPan 15
+#define REVERIE_PLACE_renderByVoice 16
+#define REVERIE_PLACE_renderVoice 17
+#define REVERIE_PLACE_playAudition 18
+#define REVERIE_PLACE_routeMotion 19
+#define REVERIE_PLACE_renderStereoMix 20
+#define REVERIE_PLACE_groupedShortPan 21
+#define REVERIE_PLACE_renderIntoMix 22
+#define REVERIE_PLACE_fillVoicePan 23
+#define REVERIE_PLACE_voiceModulation 24
+#define REVERIE_PLACE_limit 25
+#define REVERIE_PLACE_render 26
+#define REVERIE_PLACE_sharedMotionPoint 27
+#define REVERIE_PLACE_derive 28
+#define REVERIE_PLACE_pluginProcess 29
+#define REVERIE_PLACE_sinesOfPhases 30
+#define REVERIE_PLACE_tellHost 31
 #define REVERIE_PLACE_tick 32
-#define REVERIE_PLACE_renderPairIntoMix 33
-#define REVERIE_PLACE_noteOn 34
-#define REVERIE_PLACE_handle 35
+#define REVERIE_PLACE_noteOn 33
+#define REVERIE_PLACE_handle 34
+#define REVERIE_PLACE_requestPaint 35
 #define REVERIE_PLACE_reverbControl 36
 #define REVERIE_PLACE_end 99
 #else

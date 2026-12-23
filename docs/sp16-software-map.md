@@ -729,9 +729,29 @@ preset renders, 14 panel draws and the plug-in probe apart from the version. The
 reference hashes passed with the shared sources. These are Cortex-A9 QEMU instruction counts and a cache
 model. Physical SP-16 callback times, cache counters and audible crackling remain unverified.
 
+### Unison streams in registers and paired filters
+
+This pass changes no sound. It covers the sounds that use fewer than four unison streams or the band-pass and high-pass filters.
+
+- **One to three streams.** `renderStreams` renders one oscillator for a voice pair, four samples at a time. The stereo
+  mix, the wave morph and each stream's four phases stay in NEON registers while the streams add to the mix in their
+  order. The kernel is assembly with fixed registers, because three streams take all sixteen and the compiler spilled
+  them. The gains and the morph stay scalar products and ordered scalar sums, as in the code they replace. A span's
+  last one to three samples go through the short-span kernels.
+- **Filters.** `renderPairIntoMix` now takes voice pairs with any filter. Band-pass and high-pass pairs run in
+  `filterOtherPair`, outside the placed group. The LP24 pair runs both stages in one assembly block without spills.
+- **Code order.** The [fx.h](../src/fx.h) table comes from a search over the ten scenes' instruction traces and
+  thirteen data traces: a function's literal pool moves with its code and competes with the audio data for cache
+  sets. The search kept an order whose predicted data misses did not rise, and the rebuilt clap matched the
+  prediction in the `--cache` comparison.
+
+The `unit-streams` fingerprint plays every pair of stream counts at full polyphony with each filter, while Motion
+silences one oscillator or the other and events split the control ticks. Its hash comes from the build before this
+pass. The [README](../README.md#callback-performance-in-044-sp1631) has the counts for all 25 factory sounds.
+
 ### Reproduce the comparison
 
-Run these commands inside the unit toolchain image after generating the artwork as described in the [build instructions](../README.md#build-and-check-the-sp-16-clap). `tests/fingerprint-sp16.txt` uses the original bundled binary with SHA-256 `18bf21a66f12e5f8d268a213ff180598735171fd0b467ec486bb4a2f41d40893` for its original 74 scenes, sp16.24 for the five added chord-hit scenes, and the preceding chord-hit build for the width/unison fade scene. The latch/steal scene was checked against the bundled sp16.24 binary. The sp16.21 binary measured above has SHA-256 `94b90b2ee797bb89007ffa8755a27a87705ba7d69ff31a6f3a7b749bf0c76c8c`.
+Run these commands inside the unit toolchain image after generating the artwork as described in the [build instructions](../README.md#build-and-check-the-sp-16-clap). `tests/fingerprint-sp16.txt` uses the original bundled binary with SHA-256 `18bf21a66f12e5f8d268a213ff180598735171fd0b467ec486bb4a2f41d40893` for its original 74 scenes, sp16.24 for the five added chord-hit scenes, and the preceding chord-hit build for the width/unison fade scene. The latch/steal scene was checked against the bundled sp16.24 binary, and the stream-count scene against the build at `88010e2`. The sp16.21 binary measured above has SHA-256 `94b90b2ee797bb89007ffa8755a27a87705ba7d69ff31a6f3a7b749bf0c76c8c`.
 
 ```sh
 make sp16 build/sp16-test-arm build/sp16-fingerprint-arm
@@ -741,7 +761,7 @@ qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot build/sp16-fingerprint-arm \
     build/Reverie-sp16.clap tests/fingerprint-sp16.txt
 ```
 
-For a quick polyphony-only audio check, prefix the last command with `FINGERPRINT_ONLY=unit-`. It covers the six original load scenes, five chord-hit scenes, six event spacings and five block sizes for unison changes during voice stealing. It also changes width and unison across two strikes 12 samples apart. The complete run prints 81 reference hashes, including all 25 factory sounds. It also checks block-size equivalence within the run. [Fixture source](../tests/fingerprint.cpp) · [ARM reference](../tests/fingerprint-sp16.txt)
+For a quick polyphony-only audio check, prefix the last command with `FINGERPRINT_ONLY=unit-`. It covers the six original load scenes, five chord-hit scenes, six event spacings and five block sizes for unison changes during voice stealing. It also plays every pair of unison stream counts with each filter and changes width and unison across two strikes 12 samples apart. The complete run prints 82 reference hashes, including all 25 factory sounds. It also checks block-size equivalence within the run. [Fixture source](../tests/fingerprint.cpp) · [ARM reference](../tests/fingerprint-sp16.txt)
 
 To reproduce the cache table, use the same toolchain and QEMU 7.x header as the instruction benchmark.
 The command checks each stereo hash and the measured callback count, and uses a fixed guest path for
