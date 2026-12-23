@@ -11,6 +11,7 @@
 #include "../src/engine.h"
 #include "mood_notes.h"
 #include "../src/melodee_screen.h"
+#include "../src/sample_screen.h"
 #include "../src/params.h"
 #include "../src/presets.h"
 #include "../src/ui/page.h"
@@ -45,6 +46,9 @@ std::string outDir;
 
 int remoteChanges = 0;
 int rescans = 0, textRescans = 0, callbacks = 0, paints = 0, processRequests = 0, presetsLoaded = 0, presetErrors = 0, flushes = 0;
+int padCalls = 0;
+bool padHost = false, padsLit = false; // the host lights pads (an older one does not); the plug-in's lights are on
+uint32_t padColours[16] {};
 const void* hostExtension (const clap_host*, const char* id)
 {
     static const clap_host_params params { [] (const clap_host*, clap_param_rescan_flags f) {
@@ -59,6 +63,9 @@ const void* hostExtension (const clap_host*, const char* id)
         [] (const clap_host*, uint32_t, const char*, const char*) { ++presetsLoaded; },
     };
     if (std::strcmp (id, MELODEE_SCREEN_CLAP_HOST) == 0) return &screen;
+    static const sample_screen_host_2_t lights { [] (const void*, uint32_t) {}, [] (const void*, uint32_t) {},
+        [] (const void*, const uint32_t c[16]) { ++padCalls; padsLit = c != nullptr; if (c) std::copy_n (c, 16, padColours); } };
+    if (padHost && std::strcmp (id, SAMPLE_SCREEN_CLAP_HOST_2) == 0) return &lights;
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &params;
     if (std::strcmp (id, CLAP_EXT_PRESET_LOAD) == 0) return &presetLoad;
     return nullptr;
@@ -1696,6 +1703,53 @@ void testKeyMode()
     CHECK (instance.value (mode) == 1);
 }
 
+// The pads' lights: blue chords and green lifts, amber while held or latched, the host's own in Key Mode.
+void testPadLights()
+{
+    using namespace ParamId;
+    padCalls = 0;
+    { Instance without; without.render (256, { On (0, 36, 0.8) }); CHECK (padCalls == 0); }
+    padHost = true;
+    {
+        Instance i;
+        CHECK (i.plugin->get_extension (i.plugin, SAMPLE_SCREEN_CLAP) == i.plugin->get_extension (i.plugin, MELODEE_SCREEN_CLAP));
+        CHECK (padCalls == 1 && padsLit);
+        uint32_t idle[16];
+        std::copy_n (padColours, 16, idle);
+        for (int k = 0; k < 16; ++k) CHECK (idle[k] != 0 && idle[k] == idle[k < 8 ? 0 : 8]);
+        CHECK (idle[0] != idle[8]);
+        const auto turn = [&] { i.plugin->on_main_thread (i.plugin); };
+        // Held in bank B (key 54: pad 3 an octave up), let go, then latched. Nothing is told from the audio thread.
+        i.render (4800, { P (0, publicId (latch), 0), On (0, 54, 0.8) });
+        CHECK (padCalls == 1);
+        turn();
+        CHECK (padCalls == 2 && padColours[2] != idle[2] && padColours[0] == idle[0] && padColours[3] == idle[3]);
+        i.render (4800, { Off (0, 54) });
+        turn();
+        CHECK (padCalls == 3 && std::equal (idle, idle + 16, padColours));
+        i.render (4800, { P (0, publicId (latch), 1), On (0, 45, 0.8), Off (2400, 45) });
+        turn();
+        CHECK (padCalls == 4 && padColours[9] == 0xff8000);
+        i.plugin->reset (i.plugin); // STOP: no chord is held, though no block follows
+        turn();
+        CHECK (padCalls == 5 && std::equal (idle, idle + 16, padColours));
+        // A Mood's sixteen are all chords; Key Mode gives the lights back.
+        i.render (256, { P (0, publicId (mood), 1) });
+        turn();
+        CHECK (padCalls == 6 && padColours[8] == padColours[0] && padColours[0] == idle[0]);
+        i.render (256, { P (0, publicId (inputMode), 1) });
+        turn();
+        CHECK (padCalls == 7 && ! padsLit);
+        i.render (4800, { On (0, 60, 0.8), Off (2400, 60) });
+        turn();
+        CHECK (padCalls == 7);
+        i.render (256, { P (0, publicId (inputMode), 0) });
+        turn();
+        CHECK (padCalls == 8 && padsLit);
+    }
+    padHost = false;
+}
+
 void testExtremes()
 {
     using namespace ParamId;
@@ -2008,6 +2062,7 @@ int main (int argc, char** argv)
     testTiming();
     testTuning();
     testKeyMode();
+    testPadLights();
     testExtremes();
     testSleep();
     testStoppedDelay();

@@ -59,6 +59,9 @@ licence files from `licenses/` beside it (as the staged card holds them: `hdslav
 Pick it on a PLUGIN track (SYNTH on Stage): Plugin, hdslave, hdslave Reverie. hdslaveOS reads Reverie's embedded drum map and sets the track to Drums. On stock Melodee 0.7.1 select Drums on Keys. With Drums selected, pad A01 is note 36, A16 note 51, whatever the key or the octave, and
 hdslaveOS names them Chord 1-8 and Lift 1-8. The custom screen uses `melodee.screen/1` on Melodee 0.7 and hdslaveOS based on it. Open Edit on the plug-in track for the host controls, or select PANEL on Stage for Reverie’s Chords page.
 
+Copy `assets/picker.png` beside it as `hdslave Reverie.png`: hdslaveOS 1.1 shows it in the Plug-ins picker. Other hosts
+ignore it.
+
 ## The pads
 
 ![Velvet Night chords lighting up the pads and keyboard in hdslaveOS](docs/reverie-chords.webp)
@@ -68,6 +71,11 @@ hdslaveOS names them Chord 1-8 and Lift 1-8. The custom screen uses `melodee.scr
 | A01-A08 (the bottom two rows) | the progression's eight chords, in order |
 | A09-A16 (the top two rows) | the same eight chords **lifted**: voiced higher, each above its own chord, with one colour tone more where it fits |
 | bank B (notes 52-67) | the sixteen again, an octave up; bank C two octaves up; the notes below 36 an octave down per bank |
+
+**Pad lights.** Since 0.6.13, on a host with the screen SDK's `pads()` (hdslaveOS and Melodee 1.1), the pads look as
+they do on the Chords page: the chords blue, the lifts green, a held or latched chord amber. In Key Mode the pads keep
+the host's own lights. The colours are the **Drums** pad layout's: another layout, picked on the Keys page, plays other
+notes under them. Not yet run on the MPC.
 
 A chord sounds while its pad is held. A pad struck again while it still holds its chord (Melodee sends on, on, off
 when a step repeats) starts the chord fresh and lets the old one ring out. Two strikes of one pad on the same sample
@@ -601,4 +609,4 @@ image in the `colima-melodee` Docker context; start it with `colima start melode
 ## Licence
 
 The page uses Barlow SemiBold (SIL Open Font License, `licenses/OFL-barlow.txt`);
-the CLAP headers are MIT (`third_party/clap/LICENSE`); `src/melodee_screen.h` is MIT.
+the CLAP headers are MIT (`third_party/clap/LICENSE`); `src/melodee_screen.h` and `src/sample_screen.h` are MIT.

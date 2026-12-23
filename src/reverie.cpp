@@ -3,6 +3,7 @@
 // side: the factory, ports, parameters, state, presets, notes and MIDI, Melodee's screen page and the process call.
 #include "engine.h"
 #include "melodee_screen.h"
+#include "mpc_host.h"
 #include "params.h"
 #include "presets.h"
 #include "screen.h"
@@ -89,6 +90,8 @@ struct Plugin
     RowBits outgoing;
     bool valuesMoved = false;
     uint32_t shownStrikes = 0, shownSounding = 0, shownHeld = 0;
+    PadLights lights;
+    uint32_t lightsSeen = 0; // audio thread: what the lights were last asked to show
 };
 
 Plugin& of (const clap_plugin* p) { return *static_cast<Plugin*> (p->plugin_data); }
@@ -97,6 +100,21 @@ void requestPaint (const Plugin& p, uint32_t flags = 0)
 {
     if (p.hostScreen != nullptr && p.hostScreen->redraw != nullptr)
         p.hostScreen->redraw (p.host, flags);
+}
+
+// [main thread] The pads' lights, as the CHORDS page draws them: blue for chords, green for the lifted ones, amber
+// while a chord is held or latched. Every bank plays the same sixteen, an octave apart. Key Mode plays notes, so the
+// host's own lights come back.
+void lightPads (Plugin& p)
+{
+    if (! p.lights.table) return;
+    if (p.values[ParamId::inputMode].load (std::memory_order_relaxed) != 0.0f) { p.lights.leave (p.host); return; }
+    const bool mood = p.values[ParamId::mood].load (std::memory_order_relaxed) != 0.0f;
+    const uint32_t held = p.telemetry.padsHeld.load (std::memory_order_relaxed);
+    uint32_t colours[16];
+    for (int k = 0; k < 16; ++k)
+        colours[k] = (held >> k) & 1u ? 0xff8000 : PadLights::dim (! mood && k >= 8 ? 0x20ff50 : 0x1080ff, 35);
+    p.lights.show (p.host, colours);
 }
 
 // [main thread] The host reads the Key's text again when the progression moved to the other mode.
@@ -318,7 +336,7 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
     }
     tellHost (p, out, 0);
     if (changed)
-        requestPaint (p);
+        requestPaint (p), p.lights.ask (p.host);
 }
 
 // The MPC's standard Edit view and custom panel bind their first knob to the same bank.
@@ -390,6 +408,7 @@ void setAll (Plugin& p, const float* values)
         for (int i = 0; i < paramCount; ++i)
             applyEngineValue (p, i, values[i]);
     refreshChordControls (p, progressionBefore);
+    lightPads (p);
     requestPaint (p);
 }
 
@@ -515,7 +534,9 @@ bool pluginInit (const clap_plugin* plugin)
     p.hostRemote = static_cast<const clap_host_remote_controls*> (p.host->get_extension (p.host, CLAP_EXT_REMOTE_CONTROLS));
     if (! p.hostRemote)
         p.hostRemote = static_cast<const clap_host_remote_controls*> (p.host->get_extension (p.host, CLAP_EXT_REMOTE_CONTROLS_COMPAT));
-    p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
+    p.hostScreen = static_cast<const melodee_screen_host_t*> (screenHostOf (p.host));
+    p.lights.find (p.host);
+    lightPads (p);
     return true;
 }
 
@@ -550,6 +571,8 @@ void pluginDeactivate (const clap_plugin* plugin)
     auto& p = of (plugin);
     p.active = false;
     p.engine.deactivate();
+    p.telemetry.padsHeld.store (0, std::memory_order_relaxed);
+    lightPads (p);
 }
 bool pluginStart (const clap_plugin*) { return true; }
 void pluginStop (const clap_plugin*) {}
@@ -558,6 +581,9 @@ void pluginReset (const clap_plugin* plugin)
     auto& p = of (plugin);
     p.delayWakeRemaining = 0;
     p.engine.reset();
+    p.telemetry.padsHeld.store (0, std::memory_order_relaxed); // no chord is held now, whether or not a block follows
+    p.lightsSeen &= ~0xffffu;
+    p.lights.ask (p.host);
 }
 
 // Denormals: flushed to zero for the block (filters, envelopes and reverb tails decay into them).
@@ -628,6 +654,8 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     const uint32_t strikes = p.telemetry.strikes.load (std::memory_order_relaxed);
     const uint32_t sounding = p.telemetry.sounding.load (std::memory_order_relaxed);
     const uint32_t held = p.telemetry.padsHeld.load (std::memory_order_relaxed);
+    const uint32_t seen = (held & 0xffffu) | (p.applied[ParamId::mood] != 0.0f ? 1u << 16 : 0u) | (p.applied[ParamId::inputMode] != 0.0f ? 1u << 17 : 0u);
+    if (seen != p.lightsSeen) p.lightsSeen = seen, p.lights.ask (p.host);
     if (p.valuesMoved || strikes != p.shownStrikes || sounding != p.shownSounding || held != p.shownHeld)
     {
         p.shownStrikes = strikes, p.shownSounding = sounding, p.shownHeld = held;
@@ -709,6 +737,7 @@ bool screenInput (const void* plugin, const melodee_screen_input_t* e)
         if (p.hostParams->rescan != nullptr)
             p.hostParams->rescan (p.host, CLAP_PARAM_RESCAN_VALUES);
         refreshChordControls (p, progressionBefore);
+        lightPads (p);
         if (p.hostParams->request_flush != nullptr)
             p.hostParams->request_flush (p.host);
     }
@@ -733,7 +762,8 @@ const melodee_screen_t screenExtension { screenDraw, screenInput, screenControls
 
 const void* pluginExtension (const clap_plugin*, const char* id)
 {
-    if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
+    // The Sample Plugin SDK's ID for the same table, for a host that knows only that one.
+    if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0 || std::strcmp (id, SAMPLE_SCREEN_CLAP) == 0) return &screenExtension;
     if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0) return &remoteExtension;
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;
@@ -743,7 +773,11 @@ const void* pluginExtension (const clap_plugin*, const char* id)
     return nullptr;
 }
 
-void pluginMainThread (const clap_plugin* plugin) { refreshChordControls (of (plugin)); }
+void pluginMainThread (const clap_plugin* plugin)
+{
+    refreshChordControls (of (plugin));
+    if (of (plugin).lights.take()) lightPads (of (plugin));
+}
 
 // Factory -----------------------------------------------------------------------------------------------------
 
