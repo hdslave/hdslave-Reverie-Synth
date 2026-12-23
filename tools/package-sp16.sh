@@ -14,19 +14,19 @@ repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
-mkdir -p "$stage/docs/licenses" "$stage/docs/docs"
-mkdir -p "$stage/docs/docs/control-guides"
-cp -R "$repo/docs/control-guides/sp16" "$stage/docs/docs/control-guides/"
-# Keep user documentation local. Source links in the software map open the release branch.
-source_url=https://github.com/hdslave/hdslave-Reverie-Synth/blob/sp16-screen
-sed -e "s@](\.\./@]($source_url/@g" \
-    -e "s@]($source_url/README\.md@](../README.md@g" \
-    "$repo/docs/sp16-software-map.md" > "$stage/docs/docs/sp16-software-map.md"
-cp "$repo/docs/reverie-pages.gif" "$stage/docs/docs/"
+mkdir -p "$stage/docs/licenses" "$stage/docs/control-guides"
+
+# The guide for this device alone: the repository README also covers the other editions and how to build them.
+sed -e 's@](\.\./LICENSE\.txt)@](licenses/LICENSE-hdslave-plugin.txt)@g' "$repo/docs/sp16-guide.md" > "$stage/docs/README.md"
+cp -R "$repo/docs/control-guides/sp16" "$stage/docs/control-guides/"
+sed -e 's@\[Back to the project README\](\.\./\.\./\.\./README\.md)@[Back to the guide](../../README.md)@' \
+    "$repo/docs/control-guides/sp16/README.md" > "$stage/docs/control-guides/sp16/README.md"
 
 cp "$2" "$stage/Reverie.clap"
-sed 's@](LICENSE.txt)@](licenses/LICENSE-hdslave-plugin.txt)@g' "$repo/README.md" > "$stage/docs/README.md"
-cp "$repo"/licenses/*.txt "$stage/docs/licenses/"
+# licenses/MIT-melodee-screen.txt covers a header that the SP-16 build does not compile.
+for license in GCC-runtime-exception GPL-3.0 MIT-freesp16-sdk OFL-barlow; do
+    cp "$repo/licenses/$license.txt" "$stage/docs/licenses/"
+done
 cp "$repo/LICENSE.txt" "$stage/docs/licenses/LICENSE-hdslave-plugin.txt"
 cp "$repo/third_party/clap/LICENSE" "$stage/docs/licenses/MIT-CLAP.txt"
 

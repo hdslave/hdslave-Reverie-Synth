@@ -53,6 +53,7 @@ struct Fixture
         assert (plugin && plugin->init (plugin));
         screen = static_cast<const sixteen_plugin_screen_v1_t*> (plugin->get_extension (plugin, SIXTEEN_EXT_SCREEN_V1));
         params = static_cast<const clap_plugin_params_t*> (plugin->get_extension (plugin, CLAP_EXT_PARAMS));
+        assert (! plugin->get_extension (plugin, "melodee.screen/1")); // the MPC edition's page
         assert (screen && params && plugin->activate (plugin, 48000.0, 1, 256) && plugin->start_processing (plugin));
 
         in.ctx = this;

@@ -44,7 +44,8 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
 - **Prog banks.** Original Prog (99) has the 46 progressions from the first MPC release. Both the symbols and baked MIDI notes are shared with desktop Reverie in `mac-clap/src/progressions.h` and `mac-clap/src/voicings.inc`. Prog Bank (100) defaults to Original. Keep the Chords panel and the host’s first remote control bound to the active bank’s parameter.
 - **Factory compatibility.** ID 0 retains the released order and range of the 208 Factory progressions. The first 172 are M3 chord sets and the last 36 are paired eight-pad versions of the SQUID sets. `tools/make_progressions.py` generates the table from the two private chord packs outside the repo. Keep the packs private. The Factory voicing search runs at build time in `tools/voicings.cpp`. State version 2 restores Factory. Version 1 restores a recognized Original slot.
 - **SP-16 encoders.** On Perform → Chord pads → Progression, encoder 1 follows the active bank and encoder 6 selects that bank. Latch is on Feel. Mood disables the Prog, Voicing, Key and Bank slots.
-- **Drum map.** The `.clap` embeds one, so hdslaveOS plays the pads as notes 36-51.
+- **MPC only.** The drum map (`padMapJson`), Melodee's header and the page's own code are left out of the SP-16 build with `#ifndef REVERIE_SP16`. Its panel shares the plots that remain in `src/screen.cpp`. The SP-16 ZIP carries `docs/sp16-guide.md` as its README.
+- **Drum map.** The MPC `.clap` embeds one, so hdslaveOS plays the pads as notes 36-51.
 - **The page.** It is `src/screen.cpp` with `src/ui/screen_art.h`, baked by `tools/bake_screen_art.py` from `assets/`, whose prompts are in `assets/README.md`.
 
 ## Release packaging

@@ -2,7 +2,9 @@
 // voiced on a two-oscillator wavetable voice with Motion (engine.h) and lush effects (fx.h). This file is the CLAP
 // side: the factory, ports, parameters, state, presets, notes and MIDI, Melodee's screen page and the process call.
 #include "engine.h"
+#ifndef REVERIE_SP16 // the page and the pad map of the MPC edition's host are not in the SP-16 build
 #include "melodee_screen.h"
+#endif
 #include "params.h"
 #include "presets.h"
 #include "screen.h"
@@ -32,6 +34,7 @@ const clap_plugin_descriptor descriptor {
     features,
 };
 
+#ifndef REVERIE_SP16
 // The pads as Melodee reads them from a plug-in's library: with this, a plug-in track on Reverie plays its pads as
 // notes 36-51 (pads A01-A16) whatever the key or octave, and names them. Kept in the binary by padsJson() below.
 [[gnu::used]] const char padMapJson[] =
@@ -49,6 +52,7 @@ const char* padsJson()
     const char* volatile json = padMapJson;
     return json;
 }
+#endif
 
 // A bit a parameter row, set from any thread, taken (and cleared) by the audio thread.
 struct RowBits
@@ -145,7 +149,9 @@ struct Plugin
     std::vector<float> spare; // the right channel of a mono output
     const clap_host_params* hostParams = nullptr;
     const clap_host_remote_controls* hostRemote = nullptr;
+#ifndef REVERIE_SP16
     const melodee_screen_host_t* hostScreen = nullptr;
+#endif
     Screen screen { values, telemetry };
 #ifdef REVERIE_SP16
     const sixteen_host_screen_t* hostScreen16 = nullptr;
@@ -229,16 +235,20 @@ void finishMotion (Plugin& p)
 }
 #endif
 
-REVERIE_AUDIO_CODE (requestPaint) void requestPaint (Plugin& p, uint32_t flags = 0)
-{
-    if (p.hostScreen != nullptr && p.hostScreen->redraw != nullptr)
-        p.hostScreen->redraw (p.host, flags);
 #ifdef REVERIE_SP16
+REVERIE_AUDIO_CODE (requestPaint) void requestPaint (Plugin& p)
+{
     p.sp16Moving.store (true, std::memory_order_relaxed);
     if (p.sp16Open.load (std::memory_order_relaxed))
         askRedraw16 (p);
-#endif
 }
+#else
+void requestPaint (Plugin& p, uint32_t flags = 0)
+{
+    if (p.hostScreen != nullptr && p.hostScreen->redraw != nullptr)
+        p.hostScreen->redraw (p.host, flags);
+}
+#endif
 
 // [main thread] The host reads the Key's text again when the progression moved to the other mode.
 void refreshChordControls (Plugin& p, int progressionBefore = -1)
@@ -756,13 +766,16 @@ bool pluginInit (const clap_plugin* plugin)
         applyEngineValue (p, i, paramTable[i].def);
     }
     (void) WaveBank::get(); // the waves, made once (main thread)
+#ifndef REVERIE_SP16
     (void) padsJson();
+#endif
     p.hostParams = static_cast<const clap_host_params*> (p.host->get_extension (p.host, CLAP_EXT_PARAMS));
     p.hostRemote = static_cast<const clap_host_remote_controls*> (p.host->get_extension (p.host, CLAP_EXT_REMOTE_CONTROLS));
     if (! p.hostRemote)
         p.hostRemote = static_cast<const clap_host_remote_controls*> (p.host->get_extension (p.host, CLAP_EXT_REMOTE_CONTROLS_COMPAT));
+#ifndef REVERIE_SP16
     p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
-#ifdef REVERIE_SP16
+#else
     const auto* s16 = static_cast<const sixteen_host_screen_t*> (p.host->get_extension (p.host, SIXTEEN_EXT_SCREEN_HOST));
     if (s16 != nullptr && s16->struct_size >= sizeof (sixteen_host_screen_t) && s16->version >= SIXTEEN_SCREEN_VERSION)
         p.hostScreen16 = s16;
@@ -1011,6 +1024,7 @@ REVERIE_AUDIO_CODE (pluginProcess) clap_process_status pluginProcess (const clap
     return p.engine.quiet() && count == 0 ? CLAP_PROCESS_SLEEP : CLAP_PROCESS_CONTINUE;
 }
 
+#ifndef REVERIE_SP16
 // Melodee's screen ---------------------------------------------------------------------------------------------
 
 hdui::Host hostOf (const melodee_screen_frame_t* f)
@@ -1097,8 +1111,9 @@ void screenControls (const void* plugin, uint32_t ids[3])
 }
 
 const melodee_screen_t screenExtension { screenDraw, screenInput, screenControls };
+#else
+// The SP-16's screen ------------------------------------------------------------------------------------------
 
-#ifdef REVERIE_SP16
 void wakeSp16 (Plugin& p)
 {
     if (p.host != nullptr && p.host->request_process != nullptr)
@@ -1395,8 +1410,9 @@ const void* pluginExtension (const clap_plugin*, const char* id)
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &sp16V2Extension;
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &sp16Extension;
     if (std::strcmp (id, CLAP_EXT_TIMER_SUPPORT) == 0) return &timerExtension;
-#endif
+#else
     if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
+#endif
     if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0) return &remoteExtension;
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;

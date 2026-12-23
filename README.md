@@ -1,10 +1,10 @@
 # hdslave Reverie
 
-**A chord-progression and X/Y Motion pad synthesizer for hdslaveOS-SP16 on the TORAIZ SP-16.**
+**A chord-progression and X/Y Motion pad synthesizer for DriftOS on the TORAIZ SP-16.**
 
 ![Dawn chords and the X/Y Motion control on SP-16](https://raw.githubusercontent.com/hdslave/hdslave-Reverie-Synth/main/docs/reverie-sp16.webp)
 
-[SP-16 release downloads](https://github.com/hdslave/hdslave-Reverie-Synth/releases) · [Illustrated SP-16 control guide](docs/control-guides/sp16/README.md). [MPC and desktop downloads and instructions.](https://github.com/hdslave/hdslave-Reverie-Synth/tree/main)
+[SP-16 release downloads](https://github.com/hdslave/hdslave-Reverie-Synth/releases) · [SP-16 guide](docs/sp16-guide.md) · [Illustrated SP-16 control guide](docs/control-guides/sp16/README.md). [MPC and desktop downloads and instructions.](https://github.com/hdslave/hdslave-Reverie-Synth/tree/main)
 
 New tracks start on Velvet Night, the first of 46 Original progressions. The Factory bank adds 208 progressions. Both banks support six voicings and can be transposed to any key. Mood sets replace either bank with sixteen individually voiced chords. The synth layers dual morphing wavetable oscillators with per-note X/Y Motion, a stereo phaser, ensemble chorus, tempo-synced delay and shimmer reverb.
 
@@ -454,7 +454,7 @@ Undertow Wah sweeps a low Choir and Hollow Pulse through an envelope-driven phas
 For its reference chord, select the Factory bank and Bow and Gourd in D with Quartal voicing, a 30 ms
 strum, 5% Humanize and 70% Bass, then hold pad 3 for about 0.7 seconds.
 
-Use freesp16's **SCALE** pad mode with Chromatic, Key Shift 0 and the default
+Use DriftOS's **SCALE** pad mode with Chromatic, Key Shift 0 and the default
 window to play Reverie from the physical pads. This sends notes 60–75. Each
 physical pad plays the onscreen chord or lift with the same number and the same
 octave. Direct CLAP notes 36–51 also address chords 1–8 and lifts 1–8 at their
@@ -462,7 +462,7 @@ programmed octave. In standard Play mode the physical pads play their correspond
 
 ### Build and check the SP-16 CLAP
 
-Generate the art on the Mac and run `make sp16` in the freesp16 toolchain
+Generate the art on the Mac and run `make sp16` in the SP-16 toolchain
 image. The voicing generator uses the MPC build's AArch64 flags to preserve
 the table across the two builds.
 
@@ -476,10 +476,9 @@ docker --context colima run --rm -v "$PWD:/work" -w /work --ulimit stack=2684354
     '
 ```
 
-The build output is `build/Reverie-sp16.clap`. The filename on a freesp16 USB
-stick can be `Plugins/Reverie.clap`, the plug-in folder every app on the stick
-shares (builds made before 2026-11-28 read `freesp16-data/freesp16/Plugins/`
-instead); the release's SP-16 ZIP puts it there. The ARMv7
+The build output is `build/Reverie-sp16.clap`. On the USB
+stick it is `Plugins/Reverie.clap`, in the plug-in folder every app on the stick
+shares. The release's SP-16 ZIP puts it there. The ARMv7
 candidate passed the screen and audio smoke test under QEMU and the glibc
 2.13 check. freesp16's Linux host opened the native preview build on
 `40747ce` and exercised the touchscreen, encoders and sound selection. Unit
@@ -488,7 +487,7 @@ playback and real-time CPU load remain unverified.
 The 0.4.4-sp16.22 source build tracks overlapping strikes of the same pad by CLAP note ID, so either strike can be released or choked independently.
 
 To create a stick ZIP after building, use a local [sp16plugins checkout](https://github.com/hdslave/sp16plugins).
-The ZIP contains `Plugins/Reverie.clap` and `PluginDocs/hdslave Reverie-docs/`.
+The ZIP contains `Plugins/Reverie.clap` and `PluginDocs/hdslave Reverie-docs/`, which holds the [SP-16 guide](docs/sp16-guide.md), the illustrated controls and the licenses.
 
 ```sh
 tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.30-SP-16.zip

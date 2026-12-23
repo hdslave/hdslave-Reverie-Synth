@@ -12,6 +12,9 @@
 // The wheel moves between controls, Push edits one (and flips a switch at once), Minus and Plus turn the pages;
 // K1-K3 hold the control picked and the next two (on MOTION: X, Y and Depth to begin with). Shift shows the
 // controls. Nothing is redrawn while nothing changes; while notes sound the page moves at 25 frames a second.
+//
+// The SP-16 build leaves the page out. Its own panel (screen_sp16.h) draws the keyboard, the path, the scopes and the
+// other plots of this class.
 #pragma once
 
 #include "chords.h"
@@ -30,17 +33,22 @@ namespace reverie
 class Screen final
 {
     using Raster = hdui::Raster;
+#ifndef REVERIE_SP16
     using Host = hdui::Host;
+#endif
     using Ink = hdui::Ink;
 
 public:
     Screen (const std::atomic<float>* values, const Telemetry& telemetry) : values (values), tel (telemetry)
     {
+#ifndef REVERIE_SP16
         for (int i = 0; i < paramCount; ++i) seen[i] = paramTable[i].def;
+#endif
     }
 
     enum Page { chordsPage, motionPage, oscPage, filterPage, ampPage, fxPage, pageCount };
 
+#ifndef REVERIE_SP16
     void knobs (uint32_t ids[3]) const;
 
     bool animating() const { return animated; }
@@ -50,9 +58,12 @@ public:
     bool input (hdui::Key key, int amount, bool shift, hdui::Edits& out);
 
     bool paint (const Host& h, uint32_t* pixels, int stride, bool whole);
+#endif
 
 private:
+#ifdef REVERIE_SP16
     friend class Sp16Screen;
+#else
     static constexpr int headH = 59, bodyH = 124, dockH = hdui::height - headH - bodyH;
 
     // --- Layout -----------------------------------------------------------------------------------------------------
@@ -60,6 +71,7 @@ private:
     struct Layout { const Cell* cells; int count; };
 
     Layout layout (int p) const;
+#endif
 
     float live (uint32_t id) const { return values[id].load (std::memory_order_relaxed); }
     int choice (uint32_t id) const { return (int) std::lround (live (id)); }
@@ -72,6 +84,7 @@ private:
                 && row != ParamId::key && row != ParamId::voicing)
             || choice (ParamId::mood) == 0;
     }
+#ifndef REVERIE_SP16
     void formatted (uint32_t id, char* s, uint32_t n) const;
 
     bool moving (uint32_t* pixels, int stride, uint32_t sounding);
@@ -82,8 +95,11 @@ private:
     void body (const Raster& r, uint32_t sounding, uint32_t held);
     void cell (const Raster& r, const Cell& c, bool focused, bool edited) const;
     void padGrid (const Raster& r, uint32_t held) const;
-    void keyboard (const Raster& r, int x0, int y0, int w, int h, uint32_t sounding) const;
     void field (const Raster& r, int x0, int y0, int w, int h, uint32_t sounding) const;
+    static void knob (const Raster& r, int x, int y, float unit, Ink trackColor);
+    void dock (const Raster& r, const Host& h) const;
+#endif
+    void keyboard (const Raster& r, int x0, int y0, int w, int h, uint32_t sounding) const;
     struct MotionCursor { int x = 0, y = 0; };
     MotionCursor motionCursor (int radius) const;
     void motionTrace (const Raster& r, int centerX, int centerY, int radius, int shape, uint32_t sounding, MotionCursor cursor) const;
@@ -93,11 +109,10 @@ private:
     void envelope (const Raster& r, int x0, int y0, int w, int h, uint32_t first, float now, Ink c, bool sounding, bool drawWell = true) const;
     void lfoPicture (const Raster& r, int x0, int y0, int w, int h, bool drawWell = true) const;
     void outputMeter (const Raster& r, int x, int y) const;
-    static void knob (const Raster& r, int x, int y, float unit, Ink trackColor);
-    void dock (const Raster& r, const Host& h) const;
 
     const std::atomic<float>* values;
     const Telemetry& tel;
+#ifndef REVERIE_SP16
     float seen[paramCount] {};
     hdui::Picture picture;
     int page = chordsPage;
@@ -108,5 +123,6 @@ private:
     uint64_t frameAt = 0;
     Host lastHost {};
     Ink accent = hdui::ink::foam;
+#endif
 };
 } // namespace reverie

@@ -2,6 +2,7 @@
 
 namespace reverie
 {
+#ifndef REVERIE_SP16
 bool Screen::paint (const Host& h, uint32_t* pixels, int stride, bool whole)
 {
     whole |= first;
@@ -404,6 +405,8 @@ void Screen::padGrid (const Raster& r, uint32_t held) const
     }
 }
 
+#endif
+
 // Notes C1 to C7; the sounding ones lit (the bass gold), else the last chord's, dim.
 void Screen::keyboard (const Raster& r, int x0, int y0, int w, int h, uint32_t sounding) const
 {
@@ -460,6 +463,7 @@ void Screen::keyboard (const Raster& r, int x0, int y0, int w, int h, uint32_t s
 
 }
 
+#ifndef REVERIE_SP16
 // The X / Y field: its grid, the path around (X, Y), the notes on it.
 void Screen::field (const Raster& r, int x0, int y0, int w, int h, uint32_t sounding) const
 {
@@ -500,6 +504,7 @@ void Screen::field (const Raster& r, int x0, int y0, int w, int h, uint32_t soun
     r.text (x0 + 5, y0 + h - 15, motionChoices[std::clamp (shape, 0, Motion::count - 1)], ink::white);
     r.right (x0 + w - 5, y0 + h - 14, "X / Y", ink::ice, 10);
 }
+#endif
 
 Screen::MotionCursor Screen::motionCursor (int radius) const
 {
@@ -719,6 +724,7 @@ void Screen::outputMeter (const Raster& r, int x, int y) const
     }
 }
 
+#ifndef REVERIE_SP16
 void Screen::knob (const Raster& r, int x, int y, float unit, Ink trackColor)
 {
     using namespace hdui;
@@ -791,4 +797,5 @@ void Screen::dock (const Raster& r, const Host& h) const
         }
     }
 }
+#endif
 } // namespace reverie
