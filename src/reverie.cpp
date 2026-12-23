@@ -1199,10 +1199,11 @@ bool applySp16Edits (Plugin& p, bool nextMotionDrag, const hdui::Edits& edits)
     return changed || gestureChanged;
 }
 
-void suggestSp16Page (Plugin& p, uint32_t prevPage)
+// `tapped`: the player tapped its tab, so the encoders come back to it from another page (SPEC 6.2).
+void suggestSp16Page (Plugin& p, uint32_t prevPage, bool tapped = false)
 {
     const uint32_t nowPage = p.sp16Screen.currentPageId();
-    if (nowPage != prevPage && p.hostRemote != nullptr && p.hostRemote->suggest_page != nullptr)
+    if ((tapped || nowPage != prevPage) && p.hostRemote != nullptr && p.hostRemote->suggest_page != nullptr)
         p.hostRemote->suggest_page (p.host, nowPage);
 }
 
@@ -1258,7 +1259,7 @@ bool sp16TouchCommon (const void* plugin, int32_t phase, int32_t x, int32_t y, b
         askRedraw16 (p);
     }
     if (suggest)
-        suggestSp16Page (p, prevPage);
+        suggestSp16Page (p, prevPage, touch.tab);
     return touch.used;
 }
 

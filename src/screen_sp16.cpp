@@ -353,7 +353,7 @@ Sp16Screen::Touch Sp16Screen::touch (int phase, int x, int y)
             const int view = (x - patchX) * 3 / patchW;
             if (page / 2 != view) page = view * 2;
             soundsOpen = false;
-            dirty = result.used = true;
+            dirty = result.used = result.tab = true;
             return result;
         }
         if (soundsOpen)
@@ -378,7 +378,7 @@ Sp16Screen::Touch Sp16Screen::touch (int phase, int x, int y)
                     banks[page] = i;
                     break;
                 }
-            dirty = result.used = true;
+            dirty = result.used = result.tab = true;
             return result;
         }
         if (page / 2 == 0 && !plots.keyMode() && inside (x, y, padX, padY, 3 * padDX + padW, 3 * padDY + padH))

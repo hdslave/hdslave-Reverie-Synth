@@ -745,8 +745,8 @@ This pass changes no sound. It covers the sounds that use fewer than four unison
   sets. The search kept an order whose predicted data misses did not rise, and the rebuilt clap matched the
   prediction in the `--cache` comparison.
 
-The `unit-streams` fingerprint plays every pair of stream counts at full polyphony with each filter, while Motion
-silences one oscillator or the other and events split the control ticks. Its hash comes from the build before this
+The `unit-streams` fingerprint plays all 16 pairs of stream counts at full polyphony, each with one of the four filters,
+while Motion silences one oscillator or the other and events split the control ticks. Its hash comes from the build before this
 pass. The [README](../README.md#callback-performance-in-044-sp1631) has the counts for all 25 factory sounds.
 
 ### Reproduce the comparison
@@ -761,7 +761,7 @@ qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot build/sp16-fingerprint-arm \
     build/Reverie-sp16.clap tests/fingerprint-sp16.txt
 ```
 
-For a quick polyphony-only audio check, prefix the last command with `FINGERPRINT_ONLY=unit-`. It covers the six original load scenes, five chord-hit scenes, six event spacings and five block sizes for unison changes during voice stealing. It also plays every pair of unison stream counts with each filter and changes width and unison across two strikes 12 samples apart. The complete run prints 82 reference hashes, including all 25 factory sounds. It also checks block-size equivalence within the run. [Fixture source](../tests/fingerprint.cpp) · [ARM reference](../tests/fingerprint-sp16.txt)
+For a quick polyphony-only audio check, prefix the last command with `FINGERPRINT_ONLY=unit-`. It covers the six original load scenes, five chord-hit scenes, six event spacings and five block sizes for unison changes during voice stealing. It also plays every pair of unison stream counts, each with one of the four filters, and changes width and unison across two strikes 12 samples apart. The complete run prints 82 reference hashes, including all 25 factory sounds. It also checks block-size equivalence within the run. [Fixture source](../tests/fingerprint.cpp) · [ARM reference](../tests/fingerprint-sp16.txt)
 
 To reproduce the cache table, use the same toolchain and QEMU 7.x header as the instruction benchmark.
 The command checks each stereo hash and the measured callback count, and uses a fixed guest path for

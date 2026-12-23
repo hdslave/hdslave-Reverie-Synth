@@ -308,8 +308,8 @@ std::vector<Scenario> scenarios()
     for (uint32_t block : { 1u, 2u, 3u, 7u, 64u })
         list.push_back ({ "unit-unison-" + std::to_string (block), "", transitions, 44100.0, 0.14, block });
 
-    // Every pair of stream counts at full polyphony and with each filter, while Motion silences one oscillator or the
-    // other of each voice in turn. Events split the control ticks after every number of samples.
+    // Every pair of stream counts at full polyphony, each with one of the four filters, while Motion silences one
+    // oscillator or the other of each voice in turn. Events split the control ticks after every number of samples.
     std::vector<Event> streams { P (0, voicing, Voicing::open), P (0, strum, 0.0), P (0, ampRelease, 0.9), P (0, motionShape, Motion::star),
                                  P (0, motionRate, 0.9), P (0, motionDepth, 1), P (0, motionSpread, 1), P (0, xDest1, Dest::oscMix),
                                  P (0, xAmt1, 1), P (0, xDest2, Dest::oscMix), P (0, xAmt2, 1), P (0, yDest1, Dest::waves), P (0, yAmt1, 0.6) };

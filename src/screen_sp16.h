@@ -32,6 +32,7 @@ public:
         int pad = -1;
         int sound = -1;
         bool release = false;
+        bool tab = false; // a view, section or bank was tapped, the shown one included
         hdui::Edits edits;
     };
     Touch touch (int phase, int x, int y);

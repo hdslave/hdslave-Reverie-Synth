@@ -599,8 +599,9 @@ public:
 
     // --- Rendering -------------------------------------------------------------------------------------------------
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-    // Short spans use cached pan products. A longer span recomputes the gains,
-    // which may have been cached under a different host rounding mode.
+    // Shorter spans use cached pan products, and so do the last one to three samples of a longer
+    // one unless both oscillators have four streams. The rest of a longer span recomputes the
+    // gains, which may have been cached under a different host rounding mode.
     static constexpr int longSpanFrames = 8;
 
     // A short render since the start of this tick has already established the

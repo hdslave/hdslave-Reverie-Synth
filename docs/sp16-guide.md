@@ -25,7 +25,7 @@ Each pad plays one chord. Reverie starts in this mode.
 | 1 to 8 | 36 to 43 | The eight chords of the progression |
 | 9 to 16 | 44 to 51 | The same chords voiced higher, most of them with one more colour tone |
 
-The next sixteen notes play the pads an octave higher, and the notes below 36 play them an octave lower. In DriftOS, the **SCALE** pad mode with Chromatic, Key Shift 0 and the default window sends notes 60 to 75, so each physical pad plays the onscreen pad with the same number. You can also hold a pad on the panel.
+Notes 60 to 75 play all sixteen pads again at the same pitches. Between and around them, 52 to 59 play pads 1 to 8 an octave higher, 76 to 83 play pads 9 to 16 two octaves higher, 20 to 35 play the pads an octave lower and the notes below 20 two octaves lower. In DriftOS, the **SCALE** pad mode with Chromatic, Key Shift 0 and the default window sends notes 60 to 75, so each physical pad plays the onscreen pad with the same number. You can also hold a pad on the panel.
 
 **Prog Bank** switches between 46 Original and 208 Factory progressions. **Key**, **Octave** and **Voicing** move and spread the chords. **Mood** replaces the progression with one of 18 sets of sixteen chords until you turn it off.
 
@@ -37,7 +37,7 @@ Tap **Pad Mode** on Perform to change to **Key Mode**. Every incoming note then 
 
 ## Track transpose
 
-In Pad Mode a note chooses a chord, so moving the note would pick another pad. Reverie takes the track's transpose from the host separately: the same pad plays the same chord, moved by that many semitones. In Key Mode the transpose moves each key. Notes that already sound keep their pitch. The value belongs to the track. Reverie does not store it in its sound or project state.
+In Pad Mode a note chooses a chord, so moving the note would pick another pad. Reverie takes the track's transpose from the host separately: the same pad plays the same chord, moved by that many semitones. In Key Mode the transpose moves each key. Notes that already sound keep their pitch. The keyboard on the panel shows the keys that sound. The chord names stay in the plug-in's own **Key**. The value belongs to the track. Reverie does not store it in its sound or project state.
 
 This needs a host with `org.sixteen.transpose/1`. Other hosts keep doing what they did, and the **Key**, **Octave** and **Mood Transpose** controls work everywhere.
 

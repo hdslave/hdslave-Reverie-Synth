@@ -74,6 +74,7 @@ unit-unison-2 1009005ddd178554
 unit-unison-3 1009005ddd178554
 unit-unison-7 1009005ddd178554
 unit-unison-64 1009005ddd178554
+unit-streams 3b0de9733d848d97
 unit-fade-pan 8a6bd2c5adcc299e
 unit-latch-steal b5401c81253db004
 blocks-128 b0671a11da9a5da1

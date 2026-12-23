@@ -439,9 +439,10 @@ the selector steps through banks. Pressing it advances to the next section.
 On **Perform → Chord pads → Progression**, encoder 1 selects a progression and encoder 6 selects **Prog Bank**. New tracks use **Original**, beginning with Velvet Night, Moonlit Two-Five and Sunday Sanctuary. Older SP-16 projects reopen on **Factory**. Latch is on the **Feel** bank. An active Mood overrides either bank with its sixteen chords and transposition. Set **Mood** to **Off** to return to the selected Prog.
 
 **Pad Mode** plays a chord from each pad. Tap it to change to **Key Mode**, where every incoming note plays at its own
-pitch and the chord pads wait. The host's track transpose moves the chord's notes in Pad Mode, so the same pad keeps the
-same chord, and the key itself in Key Mode, by octaves back into the MIDI range past either end. Notes that already sound
-keep their pitch. A project or a sound does not store the value.
+pitch and the chord pads wait. A host with `org.sixteen.transpose/1` can hand over the track's transpose. It moves the
+chord's notes in Pad Mode, so the same pad keeps the same chord, and the key itself in Key Mode, by octaves back into the
+MIDI range past either end. Notes that already sound keep their pitch, and the chord names stay in the plug-in's own
+**Key**. A project or a sound does not store the value.
 
 Touch and hold a chord or lift to audition it. The pad goes amber and the
 keyboard highlights the sounding notes. Drag the globe on Motion to set X/Y.
@@ -519,7 +520,7 @@ Every factory sound costs less, and every sample stays the same.
 
 Oscillators with four streams keep their kernel.
 
-The table is the output of `tools/bench-sp16.sh --presets`. Each sound fills its 24 voices with five chords, then takes nine more five-chord strikes, every other one off the control grid. The bench counts the 642 callbacks after the warm-up and fails when the two builds differ in one sample. It ran at 44.1 kHz with 64-frame blocks under Cortex-A9 QEMU. The builds are the released 0.4.4-sp16.29 (`c709565ba14be4410090e5bd5b84f3392781994c750b457cb2a66b4f11cf37f2`), the last .30 source at `88010e2` (`37051f5e1e39141b1b7e7c65f1dc78fdf6282a3dd03feba7e1afc926aba1845e`) and this version (`5dbb293fffa1e91f268ce7e0a0ab03947a04b7f48c997086d21a5ca9cd72a84e`). The columns give guest instructions per callback.
+The table is the output of `tools/bench-sp16.sh --presets`. Each sound fills its 24 voices with five chords, then takes nine more five-chord strikes, every other one off the control grid. The bench counts the 642 callbacks after the warm-up and fails when the two builds differ in one sample. It ran at 44.1 kHz with 64-frame blocks under Cortex-A9 QEMU. The builds are the released 0.4.4-sp16.29 (`c709565ba14be4410090e5bd5b84f3392781994c750b457cb2a66b4f11cf37f2`), the last .30 source at `88010e2` (`37051f5e1e39141b1b7e7c65f1dc78fdf6282a3dd03feba7e1afc926aba1845e`) and this version (`b65d202c2dc356042ef5cce0e7c7779187f9a12df90acf6f3dfbb81dfd3ec4d4`). The columns give guest instructions per callback.
 
 | Sound | Peak, .29 | Peak, .30 | Peak, .31 | Mean, .30 | Mean, .31 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -555,9 +556,9 @@ At callback 128 the cache model of `--cache` reports:
 
 | Chord | Guest instructions | Data misses, short stack | Data misses, long stack | Instruction misses |
 | --- | ---: | ---: | ---: | ---: |
-| Burst | 321,025 → 320,146 | 5,035 → 5,014 | 5,047 → 5,030 | 335 → 261 |
-| Dense second strike | 353,304 → 352,115 | 6,150 → 6,124 | 6,129 → 6,110 | 404 → 314 |
-| Offset strike | 324,662 → 323,619 | 5,630 → 5,616 | 5,633 → 5,610 | 382 → 329 |
+| Burst | 321,025 → 320,146 | 5,035 → 5,022 | 5,047 → 5,039 | 335 → 257 |
+| Dense second strike | 353,304 → 352,115 | 6,150 → 6,128 | 6,129 → 6,110 | 404 → 309 |
+| Offset strike | 324,662 → 323,619 | 5,630 → 5,628 | 5,633 → 5,629 | 382 → 324 |
 
 These are instruction counts and a cache model, not time. No build of .31 has run on an SP-16. Callback duration and the crackle reported with some sounds still need testing there.
 

@@ -1312,6 +1312,13 @@ int main (int argc, char** argv)
         // Selector turn advances bank within Chord pads -> suggest_page(1).
         assert (v2->selector_turn (p2, 1));
         assert (st.suggested.size() == 1 && st.suggested.back() == 1);
+        // A tap on the shown view or section suggests its page again: the player may have paged the encoders away.
+        for (const auto& [x, y] : { std::pair { 520, 60 }, { 389, 97 } })
+        {
+            assert (v2->touch (p2, SIXTEEN_TOUCH_DOWN, x, y));
+            v2->touch (p2, SIXTEEN_TOUCH_UP, x, y);
+        }
+        assert (st.suggested == std::vector<clap_id> ({ 1, 1, 1 }));
         const auto before = px;
         s2.now_ms += 45;
         n = v2->render (p2, &s2, false, rects, 4);
@@ -1342,6 +1349,7 @@ int main (int argc, char** argv)
         evs.clear();
         assert (v2->touch (p2, SIXTEEN_TOUCH_DOWN, 472, 188));
         assert (v2->touch (p2, SIXTEEN_TOUCH_MOVE, 500, 160));
+        assert (st.suggested.size() == 3); // not a tab
         v2->on_close (p2);
         assert (st.unregTimers.size() == 1 && st.unregTimers[0] == st.regTimers[0].first);
         pr->flush (p2, &emptyIn, &capOut);

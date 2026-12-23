@@ -36,6 +36,7 @@ if [ "$1" = "--presets" ]; then
     cp -- "$3" "$work/cand/Reverie.clap"
     (cd "$work" && sha256sum base/Reverie.clap cand/Reverie.clap)
     sed -n 's/^ *REVERIE_PRESET ("\([a-z0-9-]*\)",.*/\1/p' src/presets.h > "$work/keys"
+    [ -s "$work/keys" ] || { echo "no presets found in src/presets.h" >&2; exit 1; }
     qemu=$(command -v qemu-arm)
     # shellcheck disable=SC2016
     (cd "$work" && awk '{ print "base/" $1; print "cand/" $1 }' keys | xargs -P "${BENCH_JOBS:-4}" -I{} sh -c '
