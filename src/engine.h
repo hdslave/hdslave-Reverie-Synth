@@ -3002,21 +3002,6 @@ private:
             b = { vget_high_f32 (s1), vget_high_f32 (s2) };
         }
 
-        static Coefficients join (const StereoSvf::Coefficients& a, const StereoSvf::Coefficients& b)
-        {
-            return { vcombine_f32 (a.a1, b.a1), vcombine_f32 (a.a2, b.a2), vcombine_f32 (a.a3, b.a3) };
-        }
-
-        float32x4_t step (float32x4_t x, const Coefficients& c)
-        {
-            const float32x4_t v3 = vsubq_f32 (x, s2);
-            const float32x4_t v1 = vmlaq_f32 (vmulq_f32 (s1, c.a1), v3, c.a2);
-            const float32x4_t v2 = vmlaq_f32 (vmlaq_f32 (s2, s1, c.a2), v3, c.a3);
-            s1 = vsubq_f32 (vaddq_f32 (v1, v1), s1);
-            s2 = vsubq_f32 (vaddq_f32 (v2, v2), s2);
-            return v2;
-        }
-
         // The band output in v1, with the low-pass one returned.
         float32x4_t step (float32x4_t x, const Coefficients& c, float32x4_t& v1)
         {
@@ -3029,8 +3014,131 @@ private:
         }
     };
 
+    // LP 12, or both stages of LP 24, over two voices into the mix: PairSvf::step, two samples a turn. A next state is
+    // 2 * v1 - s1, a doubling and a subtraction, but s1 - 2 * v1 is one instruction and gives it negated. So the first
+    // sample of a turn leaves every state negated. The second one adds s2 to its input in place of subtracting it, and its
+    // v1 and output come out negated, which turns the states back. The second stage takes the negated input with its own
+    // negated states as it stands. Rounding to nearest is symmetric, so only the sign of a zero can differ, and the mix
+    // drops it: it starts at +0 and stays there when a zero of either sign is added.
+    // The registers are assigned by hand, because two stages take all sixteen and the compiler spilled them:
+    //   d0, d1       the two gains and their steps          q8, q9    the first stage's states
+    //   d2           two                                    q10, q11  the second stage's
+    //   q2, q4, q3   LP 24's first stage: a1, a2, a3        q12-q14   the input, v1 and v2
+    //   q5-q7        the resonant stage                     q15       two samples of the mix
+    template <bool twoStages>
+    __attribute__((always_inline)) static inline void lowPassPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, uint32_t fpMode, int n)
+    {
+        using V = VoiceRenderState;
+        if constexpr (twoStages)
+        {
+            // The host changed its rounding or flush mode after control() or during the steal fade.
+            for (V* v : { &a, &b })
+                if (__builtin_expect (v->filterFpMode != fpMode, false))
+                    v->firstA1 = vget_lane_f32 (firstStageForMode (v->cutoffOrDamping).a1, 0), v->filterFpMode = (uint8_t) fpMode;
+        }
+        // Each load takes neighbouring members of one voice into its half of their registers.
+        static_assert (offsetof (V, ampStep) == offsetof (V, ampNow) + 4 && offsetof (V, cutoffOrDamping) == offsetof (V, firstA1) + 4
+                       && offsetof (V, a2) == offsetof (V, a1) + 4 && offsetof (V, a3) == offsetof (V, a1) + 8);
+        register float32x4_t gains asm ("q0");
+        register float32x4_t a1 asm ("q2");
+        register float32x4_t a2 asm ("q4");
+        register float32x4_t a3 asm ("q3");
+        register float32x4_t b1 asm ("q5");
+        register float32x4_t b2 asm ("q6");
+        register float32x4_t b3 asm ("q7");
+        asm ("vld2.32 {d0[0], d1[0]}, [%[ampA]]\n\t"
+             "vld2.32 {d0[1], d1[1]}, [%[ampB]]\n\t"
+             "vld3.32 {d10[], d12[], d14[]}, [%[resonantA]]\n\t"
+             "vld3.32 {d11[], d13[], d15[]}, [%[resonantB]]\n\t"
+             ".if %c[twoStages]\n\t"
+             "vld2.32 {d4[], d6[]}, [%[firstA]]\n\t"
+             "vld2.32 {d5[], d7[]}, [%[firstB]]\n\t"
+             "vmul.f32 q4, q2, q3\n\t"
+             "vmul.f32 q3, q4, q3\n\t"
+             ".endif"
+             : "=&w" (gains), "=&w" (a1), "=&w" (a2), "=&w" (a3), "=&w" (b1), "=&w" (b2), "=&w" (b3)
+             : [ampA] "r" (&a.ampNow), [ampB] "r" (&b.ampNow), [resonantA] "r" (&a.a1), [resonantB] "r" (&b.a1),
+               [firstA] "r" (&a.firstA1), [firstB] "r" (&b.firstA1), [twoStages] "i" (twoStages), "m" (a), "m" (b));
+        register float32x4_t s1 asm ("q8") = vcombine_f32 (a.filterState[0].s1, b.filterState[0].s1);
+        register float32x4_t s2 asm ("q9") = vcombine_f32 (a.filterState[0].s2, b.filterState[0].s2);
+        register float32x4_t t1 asm ("q10") = vcombine_f32 (a.filterState[1].s1, b.filterState[1].s1);
+        register float32x4_t t2 asm ("q11") = vcombine_f32 (a.filterState[1].s2, b.filterState[1].s2);
+        register float32x2_t two asm ("d2") = vdup_n_f32 (2.0f);
+        // One sample into `out`. `enter` and `add` carry the sign of the first stage's states.
+#define REVERIE_LOW_PASS(enter, add, a1, a2, a3) \
+    "vld1.32 {d24}, [%[lrA] :64]!\n\t" \
+    "vld1.32 {d25}, [%[lrB] :64]!\n\t" \
+    "vmul.f32 q13, q8, " a1 "\n\t" \
+    enter " q12, q12, q9\n\t" \
+    "vmov q14, q9\n\t" \
+    add " q13, q12, " a2 "\n\t" \
+    "vmla.f32 q14, q8, " a2 "\n\t" \
+    add " q14, q12, " a3 "\n\t" \
+    "vmls.f32 q8, q13, d2[0]\n\t"
+        // The first voice adds to the mix before the second, as in the planar mixer.
+#define REVERIE_SAMPLE(enter, add, out) \
+    ".if %c[twoStages]\n\t" \
+    REVERIE_LOW_PASS (enter, add, "q2", "q4", "q3") \
+    "vmul.f32 q13, q10, q5\n\t" \
+    "vmls.f32 q9, q14, d2[0]\n\t" \
+    "vsub.f32 q14, q14, q11\n\t" \
+    "vmov q12, q11\n\t" \
+    "vmla.f32 q13, q14, q6\n\t" \
+    "vmla.f32 q12, q10, q6\n\t" \
+    "vmla.f32 q12, q14, q7\n\t" \
+    "vmls.f32 q10, q13, d2[0]\n\t" \
+    "vmls.f32 q11, q12, d2[0]\n\t" \
+    add " " out ", d24, d0[0]\n\t" \
+    add " " out ", d25, d0[1]\n\t" \
+    ".else\n\t" \
+    REVERIE_LOW_PASS (enter, add, "q5", "q6", "q7") \
+    "vmls.f32 q9, q14, d2[0]\n\t" \
+    add " " out ", d28, d0[0]\n\t" \
+    add " " out ", d29, d0[1]\n\t" \
+    ".endif\n\t" \
+    "vadd.f32 d0, d0, d1\n\t"
+        asm volatile ("subs %[n], %[n], #2\n\t"
+             "blt 2f\n\t"
+             "1:\n\t"
+             "vld1.32 {d30, d31}, [%[mix]]\n\t"
+             "subs %[n], %[n], #2\n\t"
+             REVERIE_SAMPLE ("vsub.f32", "vmla.f32", "d30")
+             REVERIE_SAMPLE ("vadd.f32", "vmls.f32", "d31")
+             "vst1.32 {d30, d31}, [%[mix]]!\n\t"
+             "bge 1b\n\t"
+             "2:\n\t"
+             "tst %[n], #1\n\t"
+             "beq 3f\n\t"
+             // An odd last sample leaves the states negated.
+             "vld1.32 {d30}, [%[mix]]\n\t"
+             REVERIE_SAMPLE ("vsub.f32", "vmla.f32", "d30")
+             "vst1.32 {d30}, [%[mix]]\n\t"
+             "vneg.f32 q8, q8\n\t"
+             "vneg.f32 q9, q9\n\t"
+             "vneg.f32 q10, q10\n\t"
+             "vneg.f32 q11, q11\n\t"
+             "3:"
+             : [lrA] "+r" (lrA), [lrB] "+r" (lrB), [mix] "+r" (mix), [n] "+r" (n), "+w" (gains), "+w" (s1), "+w" (s2), "+w" (t1), "+w" (t2)
+             : "w" (two), "w" (a1), "w" (a2), "w" (a3), "w" (b1), "w" (b2), "w" (b3), [twoStages] "i" (twoStages)
+             : "q12", "q13", "q14", "q15", "cc", "memory");
+#undef REVERIE_SAMPLE
+#undef REVERIE_LOW_PASS
+        a.filterState[0].s1 = vget_low_f32 (s1), a.filterState[0].s2 = vget_low_f32 (s2);
+        b.filterState[0].s1 = vget_high_f32 (s1), b.filterState[0].s2 = vget_high_f32 (s2);
+        if constexpr (twoStages)
+        {
+            a.filterState[1].s1 = vget_low_f32 (t1), a.filterState[1].s2 = vget_low_f32 (t2);
+            b.filterState[1].s1 = vget_high_f32 (t1), b.filterState[1].s2 = vget_high_f32 (t2);
+        }
+        // Match max(0, value), including +0 for a negative zero or unordered value.
+        const float32x2_t gain = vget_low_f32 (gains), zero = vdup_n_f32 (0.0f);
+        const float32x2_t left = vbsl_f32 (fast::greaterThan (gain, zero), gain, zero);
+        vst1_lane_f32 (&a.ampNow, left, 0);
+        vst1_lane_f32 (&b.ampNow, left, 1);
+    }
+
     template <int mode>
-    static void filterPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, uint32_t fpMode, int n)
+    static void filterPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, int n)
     {
         const auto pairDup = [] (const float& va, const float& vb)
         {
@@ -3041,26 +3149,10 @@ private:
             return pair;
         };
         const PairSvf::Coefficients resonant { pairDup (a.a1, b.a1), pairDup (a.a2, b.a2), pairDup (a.a3, b.a3) };
-        auto firstCoefficients = resonant;
-        constexpr bool twoStages = mode == Filter::lp24;
-        if constexpr (twoStages)
-        {
-            // This paired mixer is entered only with nearest rounding and FZ.
-            if (__builtin_expect (a.filterFpMode == fpMode && b.filterFpMode == fpMode, true))
-            {
-                const float32x4_t c1 = pairDup (a.firstA1, b.firstA1);
-                const float32x4_t g = pairDup (a.cutoffOrDamping, b.cutoffOrDamping);
-                const float32x4_t c2 = vmulq_f32 (c1, g);
-                firstCoefficients = { c1, c2, vmulq_f32 (c2, g) };
-            }
-            else firstCoefficients = PairSvf::join (firstStage (a, fpMode), firstStage (b, fpMode));
-        }
         PairSvf first (a.filterState[0], b.filterState[0]);
-        PairSvf second (a.filterState[1], b.filterState[1]);
         float32x4_t gain = pairDup (a.ampNow, b.ampNow);
         const float32x4_t step = pairDup (a.ampStep, b.ampStep);
-        [[maybe_unused]] float32x4_t k;
-        if constexpr (mode == Filter::bp || mode == Filter::hp) k = pairDup (a.cutoffOrDamping, b.cutoffOrDamping);
+        const float32x4_t k = pairDup (a.cutoffOrDamping, b.cutoffOrDamping);
         const float* pA = lrA;
         const float* pB = lrB;
         float* pair = mix;
@@ -3072,39 +3164,10 @@ private:
                  "vld1.32 {%f0}, [%2 :64]!"
                  : "=w" (x), "+r" (pA), "+r" (pB)
                  : "m" (*reinterpret_cast<const Buffer*> (lrA)), "m" (*reinterpret_cast<const Buffer*> (lrB)));
-            float32x4_t y;
-            if constexpr (mode == Filter::lp24)
-            {
-                // Both stages of PairSvf::step in place. Their states, coefficients and gain leave four registers, one
-                // more than this takes. The compiler's order spilled a coefficient.
-                float32x4_t v1, v2;
-#define REVERIE_LOW_PASS(in, out, s1, s2, a1, a2, a3) \
-    "vmul.f32 %q[v1], %q[" s1 "], %q[" a1 "]\n\t" \
-    "vsub.f32 %q[" in "], %q[" in "], %q[" s2 "]\n\t" \
-    "vmov %q[" out "], %q[" s2 "]\n\t" \
-    "vmla.f32 %q[v1], %q[" in "], %q[" a2 "]\n\t" \
-    "vmla.f32 %q[" out "], %q[" s1 "], %q[" a2 "]\n\t" \
-    "vadd.f32 %q[v1], %q[v1], %q[v1]\n\t" \
-    "vmla.f32 %q[" out "], %q[" in "], %q[" a3 "]\n\t" \
-    "vsub.f32 %q[" s1 "], %q[v1], %q[" s1 "]\n\t" \
-    "vadd.f32 %q[v1], %q[" out "], %q[" out "]\n\t" \
-    "vsub.f32 %q[" s2 "], %q[v1], %q[" s2 "]\n\t"
-                asm (REVERIE_LOW_PASS ("x", "v2", "s1", "s2", "a1", "a2", "a3") REVERIE_LOW_PASS ("v2", "x", "t1", "t2", "b1", "b2", "b3")
-                     : [x] "+&w" (x), [v1] "=&w" (v1), [v2] "=&w" (v2), [s1] "+&w" (first.s1), [s2] "+&w" (first.s2),
-                       [t1] "+&w" (second.s1), [t2] "+&w" (second.s2)
-                     : [a1] "w" (firstCoefficients.a1), [a2] "w" (firstCoefficients.a2), [a3] "w" (firstCoefficients.a3),
-                       [b1] "w" (resonant.a1), [b2] "w" (resonant.a2), [b3] "w" (resonant.a3));
-#undef REVERIE_LOW_PASS
-                y = x;
-            }
-            else if constexpr (mode == Filter::lp12) y = first.step (x, firstCoefficients);
-            else
-            {
-                float32x4_t v1;
-                const float32x4_t v2 = first.step (x, firstCoefficients, v1);
-                const float32x4_t band = vmulq_f32 (v1, k);
-                y = mode == Filter::bp ? band : vsubq_f32 (vsubq_f32 (x, band), v2);
-            }
+            float32x4_t v1;
+            const float32x4_t v2 = first.step (x, resonant, v1);
+            const float32x4_t band = vmulq_f32 (v1, k);
+            const float32x4_t y = mode == Filter::bp ? band : vsubq_f32 (vsubq_f32 (x, band), v2);
             // Add the first voice before the second, as in the planar mixer.
             const float32x2_t withA = vmla_f32 (vld1_f32 (pair), vget_low_f32 (y), vget_low_f32 (gain));
             vst1_f32 (pair, vmla_f32 (withA, vget_high_f32 (y), vget_high_f32 (gain)));
@@ -3112,7 +3175,6 @@ private:
             gain = vaddq_f32 (gain, step);
         }
         first.store (a.filterState[0], b.filterState[0]);
-        if constexpr (twoStages) second.store (a.filterState[1], b.filterState[1]);
         // Match max(0, value), including +0 for a negative zero or unordered value.
         const float32x4_t zero = vdupq_n_f32 (0.0f);
         gain = vbslq_f32 (fast::greaterThan (gain, zero), gain, zero);
@@ -3121,10 +3183,10 @@ private:
     }
 
     // Outside renderPairIntoMix, whose placed code the two low-pass loops fill.
-    __attribute__((noinline)) static void filterOtherPair (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, uint32_t fpMode, int n)
+    __attribute__((noinline)) static void filterOtherPair (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, int n)
     {
-        if (a.filterMode == Filter::bp) filterPairIntoMix<Filter::bp> (a, b, lrA, lrB, mix, fpMode, n);
-        else filterPairIntoMix<Filter::hp> (a, b, lrA, lrB, mix, fpMode, n);
+        if (a.filterMode == Filter::bp) filterPairIntoMix<Filter::bp> (a, b, lrA, lrB, mix, n);
+        else filterPairIntoMix<Filter::hp> (a, b, lrA, lrB, mix, n);
     }
 
     static void mixPairAir (VoiceRenderState& a, VoiceRenderState& b, float* air, int n)
@@ -3210,11 +3272,11 @@ private:
             }
         }
         if (a.filterMode == Filter::lp24)
-            filterPairIntoMix<Filter::lp24> (a, b, lrA, lrB, output, fpMode, n);
+            lowPassPairIntoMix<true> (a, b, lrA, lrB, output, fpMode, n);
         else if (a.filterMode == Filter::lp12)
-            filterPairIntoMix<Filter::lp12> (a, b, lrA, lrB, output, fpMode, n);
+            lowPassPairIntoMix<false> (a, b, lrA, lrB, output, fpMode, n);
         else
-            filterOtherPair (a, b, lrA, lrB, output, fpMode, n);
+            filterOtherPair (a, b, lrA, lrB, output, n);
         mixPairAir (a, b, air, n);
     }
 
