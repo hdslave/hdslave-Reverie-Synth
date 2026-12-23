@@ -761,4 +761,5 @@ image in the `colima-melodee` Docker context; start it with `colima start melode
 ## Licence
 
 The page uses Barlow SemiBold (SIL Open Font License, `licenses/OFL-barlow.txt`);
-the CLAP headers are MIT (`third_party/clap/LICENSE`); `src/melodee_screen.h` is MIT.
+the CLAP headers are MIT (`third_party/clap/LICENSE`); `src/melodee_screen.h` is MIT;
+the transpose extension header (`third_party/sp16plugins/sixteen/transpose.h`) is MIT (`licenses/MIT-sp16plugins.txt`).
