@@ -1924,6 +1924,78 @@ void testShortNotesAndLp24()
     }
 }
 
+// A new filter type or wave under a held chord crossfades (Engine::crossfadeVoices). Before, the output stepped from one
+// sample to the next, a click: up to nine times the sound's own largest step, for a type picked on the page as for a
+// sound loaded over the chord.
+void testSoundChanges()
+{
+    using namespace ParamId;
+    const auto largestStep = [] (const Stereo& s, size_t from, size_t to) {
+        double d = 0.0;
+        for (size_t i = from; i < to; ++i)
+            d = std::max (d, (double) std::max (std::fabs (s.l[i] - s.l[i - 1]), std::fabs (s.r[i] - s.r[i - 1])));
+        return d;
+    };
+    constexpr uint64_t at = 48000, end = at + 12000;
+    // The largest step from the change on, against the largest of the sound before it and of the sound after it.
+    const auto ratio = [&] (const Stereo& s, uint64_t settled = 1024) {
+        return largestStep (s, at, at + settled) / std::max (largestStep (s, at - 9600, at), largestStep (s, at + settled, end));
+    };
+    double worst = 0.0;
+    for (int from = 0; from < 4; ++from)
+        for (int to = 0; to < 4; ++to)
+        {
+            if (from == to) continue;
+            Instance a;
+            CHECK (a.preset ("undertow-wah"));
+            const double r = ratio (a.render (end, { P (0, filterType, from), On (64, 40), P (at, filterType, to) }));
+            worst = std::max (worst, r);
+            CHECK (r < 2.0);
+        }
+    std::printf ("  filter types under a held chord: the largest step %.1f times the sound's own\n", worst);
+    worst = 0.0;
+    for (const char* from : { "undertow-wah", "cinder-cello", "opal-rain", "lofi-dream", "satin-keys" })
+        for (const auto& to : presetTable)
+        {
+            if (std::strcmp (from, to.key) == 0) continue;
+            Instance a;
+            CHECK (a.preset (from));
+            Stereo s = a.render (at, { On (64, 40) });
+            CHECK (a.preset (to.key));
+            const Stereo rest = a.render (end - at);
+            s.l.insert (s.l.end(), rest.l.begin(), rest.l.end()), s.r.insert (s.r.end(), rest.r.begin(), rest.r.end());
+            const double r = ratio (s);
+            worst = std::max (worst, r);
+            CHECK (r < 2.0);
+        }
+    std::printf ("  sounds loaded under a held chord: the largest step %.1f times the sounds' own\n", worst);
+
+    // Types and waves that change faster than the fade: each waits for the one before, none steps, and the last one set
+    // is the one that stays. Chords struck meanwhile take voices that still fade. All the same at any block size.
+    const std::vector<Cue> held { P (0, strum, 0), P (0, humanize, 0), P (0, phaserMix, 0), P (0, ensMix, 0), P (0, dlyMix, 0),
+                                  P (0, revMix, 0), On (64, 40) };
+    std::vector<Cue> sweep = held;
+    for (int i = 0; i < 40; ++i) sweep.push_back (P (at + 16 * (uint64_t) i + (uint64_t) (i % 5), filterType, i % 4));
+    sweep.push_back (P (at + 640, filterType, Filter::lp24));
+    std::vector<Cue> struck = sweep;
+    for (int i = 0; i < 12; ++i)
+        struck.push_back (P (at + 40 + 50 * (uint64_t) i, i % 2 ? osc1Wave : osc2Wave, (i * 5) % waveCount)),
+            struck.push_back (On (at + 45 + 50 * (uint64_t) i, 36 + i));
+    const auto play = [] (const std::vector<Cue>& cues, uint32_t block) {
+        Instance a;
+        a.preset ("undertow-wah");
+        return a.render (end, cues, block);
+    };
+    const Stereo swept = play (sweep, 128), straight = play (held + std::vector<Cue> { P (at, filterType, Filter::lp24) }, 128);
+    CHECK (ratio (swept, 2048) < 2.0);
+    double apart = 0.0;
+    for (size_t i = end - 4800; i < end; ++i) apart = std::max (apart, (double) std::fabs (swept.l[i] - straight.l[i]));
+    CHECK (apart < 1e-3);
+    const Stereo reference = play (struck, 128);
+    CHECK (finite (reference) && peak (reference) <= 1.0);
+    for (uint32_t block : { 1u, 37u, 4096u }) CHECK (same (play (struck, block), reference));
+}
+
 void testScreen()
 {
     Instance inst;
@@ -2197,6 +2269,7 @@ int main (int argc, char** argv)
     testStoppedDelay();
     testResetFirstNote();
     testShortNotesAndLp24();
+    testSoundChanges();
     testScreen();
     testPageAndHost();
     testTail();

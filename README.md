@@ -474,7 +474,10 @@ DRIFT makes each oscillator wander in pitch, slowly, as analog ones do (up to 20
 **Filter.** LP 12, LP 24, BP or HP (a state-variable filter, stereo), CUTOFF, RESO, ENV (the filter envelope's
 depth, up to 6 octaves either way), KEYTRK and VEL (soft notes darker). LP 24 is two stages, the first without
 resonance; switched back to LP 24 while a chord sounds, its second stage starts clean, as on the first switch.
-(Before 0.6.4 it resumed from where it stopped, a burst: a peak of 0.976 against 0.794.) **Envelopes:** amplitude and filter, each
+(Before 0.6.4 it resumed from where it stopped, a burst: a peak of 0.976 against 0.794.) Since 0.6.13 a new filter
+type or oscillator wave, picked or brought by another sound, crossfades under the notes that sound, over 128 samples
+(2.7 ms at 48 kHz); before, the output stepped there, a click. Another change within that time waits for its end. Not
+yet run on the MPC. **Envelopes:** amplitude and filter, each
 ATTACK, DECAY, SUSTAIN, RELEASE (up to 20 s).
 
 **LFO.** One a note, each starting at its own phase (so a chord shimmers rather than wobbles together): SHAPE (Sine,
@@ -537,6 +540,8 @@ Undertow Wah layers a low Choir oscillator with Hollow Pulse. A 315 ms filter en
 - **Cloud Loom** swells from pitched breath into airy octave harmonics, with a high-pass filter and a long shimmer tail.
 
 ## Cost
+
+MPC 0.6.13 takes 120 to 123 more instructions per 128-frame block than 0.6.12 while it plays (`tools/bench.sh`, four seconds: worst 685,423, storm 711,994, pad 198,549, typical 251,291) and 2,464 when silent, up from 2,408. They go to the crossfade's checks for a new filter type or wave, the reported tail and the page's values under a host's.
 
 MPC 0.6.12 adds the strum release described under STRUM. In `tools/bench.sh`'s four-second Callgrind runs against 0.6.11, the worst, pad and typical modes each take 4 more instructions per 128-frame block (worst: 685,299 to 685,303), storm takes 48 more (711,822 to 711,870), and silent stays at 2,409. The release's two new functions run only while a strummed note let go early is waiting, and they stay out of line so the event handler and the control tick keep their code.
 
@@ -601,7 +606,9 @@ image in the `colima-melodee` Docker context; start it with `colima start melode
   (at a block's start, twelve at once, a chord never taking its own notes, five chords on one sample taking the
   earliest one's), state recall across the Original, Factory and Mood banks, the effects cleared sounding exactly as
   wiped ones (and All Sound Off on 16 channels costing what one does), LP 24 left and come back to while a chord
-  sounds (the same to the bit whatever its second stage did before), tuning at 44.1, 48 and 96 kHz, bounded output
+  sounds (the same to the bit whatever its second stage did before), every change of filter type and 120 changes of
+  sound under a held chord (no step from sample to sample larger than twice the sound's own, and the same at any block
+  size), tuning at 44.1, 48 and 96 kHz, bounded output
   at every extreme, sleeping, the reported tail (never shorter than Delay, Reverb and Shimmer measure, none when they
   are off, and the host told when it changes), a page edit and a host value for one control in one block or flush, and
   the page (it writes `build/screen-*.png`). It also checks the voicing table

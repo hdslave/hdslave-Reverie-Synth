@@ -43,7 +43,7 @@ glide cdb2fed6a1a64708
 ties-slides 77c187e7d0fed0e5
 retrig-sync 6f8a768fab026dfe
 keys-octaves 709a3a09b7afb216
-lp24-bp-hp daf816cd6c5807ef
+lp24-bp-hp 56fad2fa093eb73a
 rate-44100 9ba8d50d6f871f26
 rate-96000 4443dacc425cd921
 sound-off 787c1c86708b4652
@@ -66,7 +66,7 @@ poly-storm 87827db0450b0fdb
 poly-hit-dense c9871229b5b95f06
 poly-hit-boundary ec59ec90d11823be
 poly-burst d192e0c83db2843d
-poly-automation b35d73013d8d1f5f
+poly-automation 2d248eae6e43d3b8
 poly-unison-1 85a577e431551772
 poly-unison-2 85a577e431551772
 poly-unison-3 85a577e431551772
