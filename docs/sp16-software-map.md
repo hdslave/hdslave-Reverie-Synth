@@ -749,6 +749,35 @@ The `unit-streams` fingerprint plays all 16 pairs of stream counts at full polyp
 while Motion silences one oscillator or the other and events split the control ticks. Its hash comes from the build before this
 pass. The [README](../README.md#callback-performance-in-044-sp1631) has the counts for all 25 factory sounds.
 
+### Strikes between control ticks and the paired low-pass
+
+This pass changes no sound. A strike between two control ticks splits a tick into short spans for every voice, on top of the
+stolen voices' fades, so it sets the peak of the heaviest sounds.
+
+- **Groups of four for every span from four samples.** `renderStreams` rounds a span up to whole groups. It renders
+  the samples left over with one more group whose last samples nothing reads, and takes the ramp and the phases from
+  before it. Only spans of one to three samples use the short-span kernels. The first oscillator of a pair writes a fresh
+  buffer when both voices sound, so the buffer needs no clearing.
+- **Low-pass pairs.** `lowPassPairIntoMix` renders two samples a turn for LP12 and LP24. It works out a next state as
+  `s1 - 2 * v1`, one instruction, in place of `2 * v1 - s1`. The state comes out negated, and the second sample of the turn
+  takes it that way and turns it back. Only the sign of a zero can differ, and the mix drops it.
+- **Parameter events.** With one path for all spans from four samples, `pluginProcess` can hold every parameter event
+  inside a tick until the next note or tick. The gains keep the rounding mode of the tick's first span.
+
+Peak guest instructions in a 64-frame callback at 44.1 kHz, both builds from Ubuntu's GCC 13 and not the unit toolchain:
+
+| Scene | sp16.31 | This pass | Change |
+|---|---:|---:|---:|
+| Velvet Nebula | 353,233 | 307,499 | -12.9% |
+| Cloud Loom | 304,857 | 285,477 | -6.4% |
+| Cinder Cello | 277,670 | 261,178 | -5.9% |
+| Five chords replaced on one sample | 322,257 | 315,074 | -2.2% |
+| Second hit during the steal fades | 355,841 | 347,608 | -2.3% |
+| An event every 7 samples | 288,418 | 276,446 | -4.2% |
+
+The code order in fx.h was not searched again after `renderPairIntoMix` changed size. Cache misses and unit timing are
+unmeasured.
+
 ### Reproduce the comparison
 
 Run these commands inside the unit toolchain image after generating the artwork as described in the [build instructions](../README.md#build-and-check-the-sp-16-clap). `tests/fingerprint-sp16.txt` uses the original bundled binary with SHA-256 `18bf21a66f12e5f8d268a213ff180598735171fd0b467ec486bb4a2f41d40893` for its original 74 scenes, sp16.24 for the five added chord-hit scenes, and the preceding chord-hit build for the width/unison fade scene. The latch/steal scene was checked against the bundled sp16.24 binary, and the stream-count scene against the build at `88010e2`. The sp16.21 binary measured above has SHA-256 `94b90b2ee797bb89007ffa8755a27a87705ba7d69ff31a6f3a7b749bf0c76c8c`.
