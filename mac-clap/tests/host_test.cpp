@@ -73,6 +73,7 @@ struct StrictHostCtx
     int outParamValues = 0;
     double lastOutputValue = 0;
     bool rejectNextEnd = false;
+    int tailChanges = 0;
 };
 
 void checkHostPtr (const clap_host_t* h, const char* fn)
@@ -145,6 +146,13 @@ bool CLAP_ABI hGuiResize (const clap_host_t* h, uint32_t w, uint32_t height)
 }
 const clap_host_gui_t kHostGui { nullptr, hGuiResize, nullptr, nullptr, nullptr };
 
+void CLAP_ABI hTailChanged (const clap_host_t* h)
+{
+    checkHostPtr (h, "host_tail.changed");
+    ++static_cast<StrictHostCtx*> (h->host_data)->tailChanges;
+}
+const clap_host_tail_t kHostTail { hTailChanged };
+
 const void* CLAP_ABI hostGetExtension (const clap_host_t* h, const char* id)
 {
     checkHostPtr (h, "host.get_extension");
@@ -153,6 +161,7 @@ const void* CLAP_ABI hostGetExtension (const clap_host_t* h, const char* id)
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &kHostParams;
     if (std::strcmp (id, CLAP_EXT_PRESET_LOAD) == 0 || std::strcmp (id, CLAP_EXT_PRESET_LOAD_COMPAT) == 0) return &kHostPresetLoad;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &kHostState;
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0) return &kHostTail;
     return nullptr;
 }
 void CLAP_ABI hostRequestRestart (const clap_host_t* h) { checkHostPtr (h, "host.request_restart"); }
@@ -608,6 +617,258 @@ bool testQueuedPanelEdits (const clap_plugin_t* plug, const hdslave_desktop_debu
     return ok;
 }
 
+// A plug-in of its own in a strict host, one block or flush at a time.
+struct Alone
+{
+    union Any { clap_event_header_t header; clap_event_param_value_t param; clap_event_note_t note; clap_event_midi_t midi; };
+    StrictHostCtx ctx {};
+    clap_host_t host { CLAP_VERSION, &ctx, "hdslave-strict-host", "hdslave", "", "1.0.0",
+                       hostGetExtension, hostRequestRestart, hostRequestProcess, hostRequestCallback };
+    const clap_plugin_t* plug = nullptr;
+    const clap_plugin_params_t* params = nullptr;
+    const clap_plugin_state_t* state = nullptr;
+    const hdslave_desktop_debug_api_t* dbg = nullptr;
+    std::vector<Any> events; // the host's, for the next call
+    ToldHost told { &ctx, {} };
+    bool full = false; // the host takes nothing
+    double tempo = 120.0;
+    std::vector<float> l, r;
+    static constexpr double rate = 48000.0;
+
+    Alone (const clap_plugin_factory_t* factory, const char* id)
+    {
+        ctx.expectedHost = &host;
+        plug = factory->create_plugin (factory, &host, id);
+        if (!plug || !plug->init (plug)) return;
+        params = static_cast<const clap_plugin_params_t*> (plug->get_extension (plug, CLAP_EXT_PARAMS));
+        state = static_cast<const clap_plugin_state_t*> (plug->get_extension (plug, CLAP_EXT_STATE));
+        dbg = static_cast<const hdslave_desktop_debug_api_t*> (plug->get_extension (plug, "com.hdslave.desktop.debug/1"));
+        if (!plug->activate (plug, rate, 1, 512) || !plug->start_processing (plug)) params = nullptr;
+    }
+    ~Alone()
+    {
+        if (!plug) return;
+        plug->stop_processing (plug);
+        plug->deactivate (plug);
+        plug->destroy (plug);
+    }
+    bool ready() const { return params && state && dbg; }
+    Any& add (uint32_t time, uint16_t type, uint32_t size)
+    {
+        events.emplace_back();
+        std::memset (&events.back(), 0, sizeof (Any));
+        events.back().header = { size, time, CLAP_CORE_EVENT_SPACE_ID, type, 0 };
+        return events.back();
+    }
+    void set (uint32_t time, clap_id id, double v)
+    {
+        auto& e = add (time, CLAP_EVENT_PARAM_VALUE, sizeof (clap_event_param_value_t)).param;
+        e.param_id = id;
+        e.note_id = e.port_index = e.channel = e.key = -1;
+        e.value = v;
+    }
+    void note (uint32_t time, bool on, int16_t key)
+    {
+        auto& e = add (time, on ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF, sizeof (clap_event_note_t)).note;
+        e.note_id = -1;
+        e.key = key;
+        e.velocity = 1.0;
+    }
+    void controller (uint32_t time, uint8_t cc, uint8_t v)
+    {
+        auto& e = add (time, CLAP_EVENT_MIDI, sizeof (clap_event_midi_t)).midi;
+        e.data[0] = 0xb0, e.data[1] = cc, e.data[2] = v;
+    }
+    void run (bool flush, uint32_t frames = 256)
+    {
+        const clap_input_events_t in { &events,
+            [] (const clap_input_events_t* e) { return uint32_t (static_cast<const std::vector<Any>*> (e->ctx)->size()); },
+            [] (const clap_input_events_t* e, uint32_t i) { return &(*static_cast<const std::vector<Any>*> (e->ctx))[i].header; } };
+        const clap_output_events_t out { this, [] (const clap_output_events_t* o, const clap_event_header_t* h) {
+            auto* self = static_cast<Alone*> (o->ctx);
+            const clap_output_events_t on { &self->told, ToldHost::push };
+            return !self->full && ToldHost::push (&on, h); } };
+        ctx.lastOutTime = 0;
+        told.values.clear();
+        if (flush)
+            params->flush (plug, &in, &out);
+        else
+        {
+            l.assign (frames, 0.0f), r.assign (frames, 0.0f);
+            float* outs[2] { l.data(), r.data() };
+            clap_audio_buffer_t buffer { outs, nullptr, 2, 0, 0 };
+            clap_event_transport_t t {};
+            t.header = { sizeof (t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_TRANSPORT, 0 };
+            t.flags = CLAP_TRANSPORT_HAS_TEMPO;
+            t.tempo = tempo;
+            clap_process_t proc {};
+            proc.steady_time = -1;
+            proc.frames_count = frames;
+            proc.transport = &t;
+            proc.audio_outputs = &buffer;
+            proc.audio_outputs_count = 1;
+            proc.in_events = &in;
+            proc.out_events = &out;
+            plug->process (plug, &proc);
+        }
+        events.clear();
+    }
+    double value (clap_id id) const { double v = -1.0; params->get_value (plug, id, &v); return v; }
+};
+
+// The host's own value stands. A panel edit, or a learned controller, and a value the host sets later in the same block
+// for that parameter: the plug-in ends on the host's, so the host is not told the older one (its knob, readout and
+// recording would stay on it). An edit the host had no room for is older than whatever it sets afterwards. A value set
+// before the edit, or for another parameter, leaves the report as it was.
+bool testHostValueStands (const clap_plugin_factory_t* factory, const char* pluginId)
+{
+    Alone a (factory, pluginId);
+    if (!a.ready()) return false;
+    std::vector<clap_param_info_t> knobs;
+    for (uint32_t i = 0; i < a.params->count (a.plug); ++i)
+    {
+        clap_param_info_t info {};
+        if (a.params->get_info (a.plug, i, &info) && (info.flags & CLAP_PARAM_IS_STEPPED) == 0) knobs.push_back (info);
+    }
+    if (knobs.size() < 2) return false;
+    const auto x = knobs[0], y = knobs[1];
+    int failed = 0;
+    // What the host shows after the call: the last it was told, else what it set itself.
+    auto check = [&] (const char* what, const clap_param_info_t& p, double set, double expected, bool expectTold) {
+        const double close = 1.0e-6 * (p.max_value - p.min_value);
+        double shown = set;
+        bool told = false;
+        for (const auto& [id, v] : a.told.values)
+            if (id == p.id) shown = v, told = true;
+        const bool ok = std::fabs (a.value (p.id) - expected) <= close && std::fabs (shown - expected) <= close
+                     && told == expectTold && a.told.open.empty() && !a.told.unpaired;
+        if (!ok)
+            std::fprintf (stderr, "FAIL: %s: the plug-in has %g, the host shows %g, %g expected\n", what, a.value (p.id), shown, expected), ++failed;
+    };
+    auto at = [] (const clap_param_info_t& p, double k) { return p.min_value + k * (p.max_value - p.min_value); };
+    auto edit = [&] (double k) { a.dbg->panel_set (a.plug, x.id, at (x, k)); };
+
+    a.run (false);
+    edit (1.0), a.set (100, x.id, at (x, 0.4)), a.run (false);
+    check ("a panel edit, then the host's value in the block", x, at (x, 0.4), at (x, 0.4), false);
+    edit (1.0), a.set (0, x.id, at (x, 0.3)), a.run (false);
+    check ("the host's value on the first frame, then a panel edit", x, at (x, 0.3), at (x, 1.0), true);
+    edit (0.0), a.set (100, y.id, at (y, 0.4)), a.run (false);
+    check ("a panel edit, and the host's value of another parameter", x, at (x, 1.0), at (x, 0.0), true);
+    edit (1.0), a.set (0, x.id, at (x, 0.6)), a.run (true);
+    check ("the host's value in a flush, then a panel edit", x, at (x, 0.6), at (x, 1.0), true);
+    // More edits than the queue holds: the last ones wait beside it.
+    for (int i = 0; i < 3000; ++i) edit (i & 1 ? 1.0 : 0.0);
+    bool toldOlder = false;
+    for (int i = 0; i < 16; ++i)
+    {
+        a.set (100, x.id, at (x, 0.45)), a.run (false);
+        toldOlder |= !a.told.values.empty();
+    }
+    check (toldOlder ? "the host was told an edit of a burst, older than its own value" : "a burst of panel edits, then the host's value",
+           x, at (x, 0.45), toldOlder ? -1.0 : at (x, 0.45), false);
+
+    // No room at the host for the edit: held, then dropped for the host's own value.
+    a.full = true, edit (1.0), a.run (false), a.full = false;
+    a.set (0, x.id, at (x, 0.2)), a.run (false);
+    check ("a panel edit the host had no room for, then its own value", x, at (x, 0.2), at (x, 0.2), false);
+    a.full = true, edit (1.0), a.run (false), a.full = false;
+    a.set (0, y.id, at (y, 0.2)), a.run (false);
+    check ("a panel edit the host had no room for, then its value of another parameter", x, at (x, 0.2), at (x, 1.0), true);
+
+    // A controller learned for `x`, as a project holds it: the state's last 128 words.
+    constexpr uint8_t cc = 20;
+    MemStream saved;
+    clap_ostream_t os { &saved, MemStream::write };
+    if (!a.state->save (a.plug, &os) || saved.data.size() <= 512) return false;
+    const uint32_t target = x.id;
+    std::memcpy (saved.data.data() + saved.data.size() - 512 + 4 * cc, &target, 4);
+    clap_istream_t is { &saved, MemStream::read };
+    if (!a.state->load (a.plug, &is)) return false;
+    a.run (false);
+    a.controller (10, cc, 127), a.set (100, x.id, at (x, 0.4)), a.run (false);
+    check ("a controller, then the host's value in the block", x, at (x, 0.4), at (x, 0.4), false);
+    a.controller (10, cc, 127), a.set (10, x.id, at (x, 0.7)), a.run (false);
+    check ("a controller, then the host's value on the same sample", x, at (x, 0.7), at (x, 0.7), false);
+    a.set (10, x.id, at (x, 0.4)), a.controller (10, cc, 127), a.run (false);
+    check ("the host's value, then a controller on the same sample", x, at (x, 0.4), at (x, 1.0), true);
+    a.controller (10, cc, 0), a.set (100, y.id, at (y, 0.6)), a.run (false);
+    check ("a controller, and the host's value of another parameter", x, at (x, 1.0), at (x, 0.0), true);
+    if (failed) std::fprintf (stderr, "FAIL: %d of 11 checks that the host's own value stands\n", failed);
+    else std::printf ("ok    the host is not told an older panel or controller value over its own (11 checks)\n");
+    return failed == 0;
+}
+
+// clap.tail: at least as long as the delay and the reverb ring after a chord, down to 100 dB under it, 0 with both off,
+// and the host told, through the shell, when it changes.
+bool testTail (const clap_plugin_factory_t* factory, const char* pluginId)
+{
+    struct Set { const char* name; double value; };
+    struct Case { const char* name; std::vector<Set> sets; double tempo; };
+    const std::vector<Set> dry { { "Phaser Mix", 0 }, { "Ensemble", 0 }, { "Delay", 0 }, { "Reverb", 0 }, { "Release", 0 } };
+    const double two = std::log (2.0 / 0.4) / std::log (100.0); // Rev Decay at 2 s
+    int failed = 0, count = 0;
+    double floor = 0.0; // 100 dB under the dry chord
+    auto check = [&] (bool ok, const char* what) { ++count; if (!ok) std::fprintf (stderr, "FAIL: tail: %s\n", what), ++failed; };
+    for (const Case& c : std::vector<Case> {
+             { "off", { { "Delay Feedback", 1 }, { "Rev Decay", 1 } }, 120.0 },
+             { "delay", { { "Delay", 0.6 }, { "Delay Time", 8 } }, 120.0 },
+             { "slow delay", { { "Delay", 1 }, { "Delay Time", 11 }, { "Delay Feedback", 0.1 } }, 20.0 },
+             { "reverb", { { "Reverb", 1 }, { "Rev Decay", two }, { "Rev Tone", 1 }, { "Shimmer", 0 }, { "Pre-Delay", 1 } }, 120.0 },
+             { "shimmer", { { "Reverb", 1 }, { "Rev Decay", two }, { "Rev Tone", 1 }, { "Rev Size", 0 }, { "Shimmer", 0.6 } }, 120.0 },
+             { "delay into reverb", { { "Delay", 1 }, { "Delay Time", 8 }, { "Reverb", 1 }, { "Rev Decay", two } }, 120.0 } })
+    {
+        Alone a (factory, pluginId);
+        if (!a.ready()) return false;
+        a.tempo = c.tempo;
+        auto id = [&] (const char* name) {
+            for (uint32_t i = 0; i < a.params->count (a.plug); ++i)
+            {
+                clap_param_info_t info {};
+                if (a.params->get_info (a.plug, i, &info) && std::strcmp (info.name, name) == 0) return info.id;
+            }
+            std::fprintf (stderr, "FAIL: tail: no parameter called %s\n", name);
+            ++failed;
+            return clap_id (CLAP_INVALID_ID);
+        };
+        for (const auto* sets : { &dry, &c.sets })
+            for (const auto& s : *sets) a.set (0, id (s.name), s.value);
+        a.note (0, true, 36);
+        const uint32_t block = 480, blocks = uint32_t (20.0 * Alone::rate) / block, off = 10;
+        double peak = 0.0;
+        size_t last = 0;
+        for (uint32_t b = 0; b < blocks; ++b)
+        {
+            if (b == off) a.note (0, false, 36);
+            a.run (false, block);
+            for (uint32_t i = 0; i < block; ++i)
+            {
+                const double level = std::max (std::fabs (a.l[i]), std::fabs (a.r[i]));
+                if (b < off) peak = std::max (peak, level);
+                else if (level > floor) last = size_t (b - off) * block + i;
+            }
+        }
+        const auto* tail = static_cast<const clap_plugin_tail_t*> (a.plug->get_extension (a.plug, CLAP_EXT_TAIL));
+        const double told = tail ? tail->get (a.plug) / Alone::rate : 0.0, ring = double (last) / Alone::rate;
+        const bool none = std::strcmp (c.name, "off") == 0;
+        if (none) floor = 1.0e-5 * peak;
+        const bool ok = none ? told == 0.0 : ring > 0.5 && told + 0.02 >= ring && told <= 3.0 * ring;
+        check (ok, c.name);
+        if (!ok) std::fprintf (stderr, "      it rings %.2f s, the plug-in says %.2f s\n", ring, told);
+        if (!none) continue;
+        auto changes = [&] { const int before = a.ctx.tailChanges; a.run (false); a.run (false); return a.ctx.tailChanges - before; };
+        check (changes() == 0, "told though nothing moved");
+        a.set (0, id ("Delay"), 0.5);
+        check (changes() == 1, "not told once that Delay was turned up");
+        a.tempo = 97.0;
+        check (changes() == 1, "not told once that the tempo changed");
+        a.set (0, id ("Volume"), 0.5);
+        check (changes() == 0, "told for a value the tail does not hang on");
+    }
+    if (failed == 0) std::printf ("ok    the reported tail covers the delay and the reverb, and the host is told when it moves (%d checks)\n", count);
+    return failed == 0;
+}
+
 bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, bool checkFocus)
 {
     std::string baseName;
@@ -650,6 +911,8 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, boo
         std::fprintf (stderr, "FAIL: %s: the state-load checks above failed\n", desc->id);
         return false;
     }
+    const bool stands = testHostValueStands (factory, desc->id), tails = testTail (factory, desc->id);
+    if (!stands || !tails) return false;
     StrictHostCtx ctx {};
     clap_host_t host { CLAP_VERSION, &ctx, "hdslave-strict-host", "hdslave", "", "1.0.0",
                        hostGetExtension, hostRequestRestart, hostRequestProcess, hostRequestCallback };

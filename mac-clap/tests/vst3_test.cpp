@@ -1460,6 +1460,19 @@ int main (int argc, char** argv)
             CHECK (vst.handler.restarts == restarts && vst.handler.dirty == dirty);
         }
         std::printf ("ok  a project the host opens: its values in the host's copy at once, then no restart and no dirty project\n");
+        // The tail for a bounce follows Delay and Reverb, and turning them is no restart, which could cut the sound.
+        VstSynth vst;
+        const ParamID delay = vst.byName.at ("Delay").id, reverb = vst.byName.at ("Reverb").id;
+        const auto tail = [&] (double d, double r) {
+            for (int i = 0; i < 4; ++i) processVst (vst, 512, { { delay, 0, d }, { reverb, 0, r } }, {}, nullptr), pumpMainThread (0.03);
+            return vst.processor->getTailSamples();
+        };
+        const uint32 none = tail (0.0, 0.0);
+        const int restarts = vst.handler.restarts;
+        const uint32 some = tail (0.5, 0.0), both = tail (0.5, 0.5);
+        CHECK (none == kNoTail && some > uint32 (rate / 4) && both > some && both < kInfiniteTail);
+        CHECK (tail (0.0, 0.0) == kNoTail && vst.handler.restarts == restarts);
+        std::printf ("ok  the tail: %u samples with Delay, %u with Reverb too, none without them, and no restart\n", some, both);
     }
 
     // 4. The factory presets as a host's program list; a pick loads; a project's state is kept over the selector the

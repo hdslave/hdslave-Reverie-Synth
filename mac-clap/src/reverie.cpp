@@ -88,6 +88,13 @@ struct Plugin
     Screen screen { values, telemetry };
     RowBits outgoing;
     bool valuesMoved = false;
+    // The tail (tailGet): the rate, the song's tempo as the engine has it, and what the host was last told. tailMoved:
+    // something it is worked out from may have moved.
+    const clap_host_tail* hostTail = nullptr;
+    double rate = 48000.0;
+    std::atomic<double> tempo { 120.0 };
+    std::atomic<uint32_t> toldTail { 0 };
+    bool tailMoved = true;
     uint32_t shownStrikes = 0, shownSounding = 0, shownHeld = 0;
 };
 
@@ -481,6 +488,34 @@ bool noteGet (const clap_plugin*, uint32_t index, bool input, clap_note_port_inf
 }
 const clap_plugin_note_ports noteExtension { noteCount, noteGet };
 
+// Tail: how long the delay and the reverb ring after the last note, 0 with both off. A host that renders until the sound
+// is over (a bounce, a freeze) waits this long in silence, where the next repeat may still come.
+uint32_t tailGet (const clap_plugin* plugin)
+{
+    auto& p = of (plugin);
+    const auto value = [&p] (uint32_t row) { return p.values[row].load (std::memory_order_relaxed); };
+    double seconds = 0.0;
+    if (value (ParamId::dlyMix) > 0.0f)
+        seconds += PingPong::tailSeconds (delayBeats[(int) value (ParamId::dlyTime)] * 60.0 / p.tempo.load (std::memory_order_relaxed),
+                                          value (ParamId::dlyFeedback));
+    if (value (ParamId::revMix) > 0.0f) // the repeats run into it
+        seconds += Reverb::tailSeconds (decaySeconds (value (ParamId::revDecay)), predelayMs (value (ParamId::revPredelay)),
+                                        value (ParamId::shimmer));
+    const auto samples = (uint32_t) std::min (seconds * p.rate, (double) INT32_MAX - 1.0);
+    p.toldTail.store (samples, std::memory_order_relaxed);
+    return samples;
+}
+const clap_plugin_tail tailExtension { tailGet };
+
+// [audio thread] The host reads the tail again when it is another than it last read.
+void tellTail (Plugin& p)
+{
+    p.tailMoved = false;
+    const uint32_t before = p.toldTail.load (std::memory_order_relaxed);
+    if (tailGet (&p.clap) != before && p.hostTail != nullptr && p.hostTail->changed != nullptr)
+        p.hostTail->changed (p.host);
+}
+
 // The plug-in -------------------------------------------------------------------------------------------------
 
 bool pluginInit (const clap_plugin* plugin)
@@ -495,6 +530,7 @@ bool pluginInit (const clap_plugin* plugin)
     (void) padsJson();
     p.hostParams = static_cast<const clap_host_params*> (p.host->get_extension (p.host, CLAP_EXT_PARAMS));
     p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
+    p.hostTail = static_cast<const clap_host_tail*> (p.host->get_extension (p.host, CLAP_EXT_TAIL));
     return true;
 }
 
@@ -518,6 +554,8 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
     p.mainChanged.store (false, std::memory_order_relaxed);
     p.spare.assign (std::max<uint32_t> (maxFrames, 1) + 16, 0.0f);
     p.engine.prepare (rate);
+    p.rate = rate;
+    p.tailMoved = true;
     p.active = true;
     return true;
 }
@@ -567,8 +605,10 @@ clap_process_status processEvents (const clap_plugin* plugin, const clap_process
         const bool playing = (t->flags & CLAP_TRANSPORT_IS_PLAYING) != 0;
         const bool placed = (t->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) != 0;
         const bool tempo = (t->flags & CLAP_TRANSPORT_HAS_TEMPO) && std::isfinite (t->tempo) && t->tempo > 0.0;
-        p.engine.transport (playing && placed, placed ? (double) t->song_pos_beats / (double) CLAP_BEATTIME_FACTOR : 0.0,
-                            tempo ? std::min (std::max (t->tempo, 20.0), 999.0) : 120.0);
+        const double bpm = tempo ? std::min (std::max (t->tempo, 20.0), 999.0) : 120.0;
+        p.engine.transport (playing && placed, placed ? (double) t->song_pos_beats / (double) CLAP_BEATTIME_FACTOR : 0.0, bpm);
+        if (bpm != p.tempo.load (std::memory_order_relaxed))
+            p.tempo.store (bpm, std::memory_order_relaxed), p.tailMoved = true;
     }
     if (p.mainChanged.exchange (false, std::memory_order_acquire))
         for (int i = 0; i < paramCount; ++i)
@@ -608,6 +648,8 @@ clap_process_status processEvents (const clap_plugin* plugin, const clap_process
         p.shownStrikes = strikes, p.shownSounding = sounding, p.shownHeld = held;
         requestPaint (p);
     }
+    if (p.valuesMoved || p.tailMoved)
+        tellTail (p);
     p.valuesMoved = false;
     return p.engine.quiet() && count == 0 ? CLAP_PROCESS_SLEEP : CLAP_PROCESS_CONTINUE;
 }
@@ -742,6 +784,7 @@ const void* pluginExtension (const clap_plugin*, const char* id)
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;
     if (std::strcmp (id, CLAP_EXT_AUDIO_PORTS) == 0) return &audioExtension;
     if (std::strcmp (id, CLAP_EXT_NOTE_PORTS) == 0) return &noteExtension;
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0) return &tailExtension;
     if (std::strcmp (id, CLAP_EXT_PRESET_LOAD) == 0 || std::strcmp (id, CLAP_EXT_PRESET_LOAD_COMPAT) == 0) return &presetExtension;
     return nullptr;
 }

@@ -10,6 +10,8 @@ Version **0.3.15** opens at its smallest size, **960 × 648**, and keeps the pan
 
 Drag or scroll a value to edit it. Shift-drag or right-drag for fine adjustments. Click a choice to advance it, double-click to restore its default, or right-click for its menu. The wheel and the arrow keys leave a control alone while you drag it. From 0.3.16 a drag or wheel turn held while a state or sound loads stops there, so it cannot write the value it began on over the loaded one. Click MIDI Learn, select a parameter and move a MIDI controller to bind it. Selecting it leaves its value as it was, even by a double-click; a later double-click still restores the default while Learn waits for the controller. MIDI Learn accepts CC 0–119. Existing assignments in the Channel Mode range are preserved when loading a project. Actual MIDI mode messages bypass parameter mappings. A learned controller sets its parameter alone: a learned CC 1, for example, no longer also moves Motion Y. Learning the sustain pedal while it is down lets go of the notes it holds.
 
+From 0.3.17, the CLAP reports a panel edit or a learned controller to the host only if the host sets no newer value of its own for that parameter in the same block, so the host no longer shows and records the older one. Reverie also tells the host how long its Delay and Reverb can ring after the last note (nothing with both off), for a bounce or freeze that waits for the tail. The figure is an upper bound.
+
 The **Phaser** row in Effects & output has Mix, Rate, Feedback (FB) and Filter Envelope (F.Env). Set Rate to 0 Hz to let the filter envelope drive the sweep with each chord. Turn F.Env negative to reverse it. **Undertow Wah** uses this routing to sweep a low Choir oscillator layered with Hollow Pulse. Try it on pad A08 of Velvet Night in C with Neo Soul voicing and a 30 ms strum.
 
 The last four entries in the 25-sound preset menu are Opal Rain, Lantern Ferry, Cinder Cello and Cloud Loom.
@@ -106,6 +108,7 @@ Run `host_test` with the CLAP bundle or file path to check parameters, state imp
 - the program list, and a project's program kept for its first two seconds of audio at any block size and sample rate;
 - notes and controllers in zero-sample calls, which come ahead of the next block's own and end with processing, and notes in blocks with no output bus;
 - the output flags;
+- the tail, which follows Delay and Reverb without restarting the plug-in;
 - the editor's attach, resize and removal;
 - the editor driven by mouse events as a VST3 host's window delivers them: edits while the host keeps Reverie inactive, edits that go out with the next block while the host processes, an overfull edit queue, a host whose idle tick falls so far behind that the queue to the controller fills (mid-drag, across a deactivation, and while a learned controller moves the dragged parameter), a host that hands user edits back late, and panel presets, which hold while a host still sends its earlier programs;
 - the sustain pedal learned while it is down.

@@ -366,12 +366,20 @@ public:
     {
         clean = false;
         wet = mix;
-        fb = std::min (feedback, 0.95f) * 0.92f;
+        fb = loopGain (feedback);
         const float target = std::clamp (seconds * rate, 16.0f, longest * rate);
         if (! primed) time = target, primed = true;
         // Glide to a new time (a tape-like bend), within about 60 ms.
         const float next = time + (target - time) * std::min (1.0f, (float) tickSize / (0.06f * rate));
         step = (next - time) / (float) tickSize;
+    }
+    static float loopGain (float feedback) { return std::min (feedback, 0.95f) * 0.92f; }
+    // How long it repeats a sound that has ended, down to -100 dB: a repeat every `seconds`, each the loop's gain
+    // under the last (its filters only darken them).
+    static double tailSeconds (double seconds, float feedback)
+    {
+        const double fb = loopGain (feedback);
+        return std::min (seconds, (double) longest) * (1.0 + (fb > 1e-5 ? std::ceil (-5.0 / std::log10 (fb)) : 0.0));
     }
     bool active() const { return wet > 0.0f; }
     void process (float* l, float* r, int n)
@@ -482,6 +490,13 @@ public:
         shiftPhase = 0.0f;
     }
 
+    // How long it rings after a full-scale sound, down to -100 dB: 5/3 of the decay time, and up to a fifth more with
+    // Shimmer, which feeds it back through the pre-delay, an octave up each time until its low-pass takes it; the constant
+    // is the lines and diffusers filling.
+    static double tailSeconds (double decay, double predelayMs, double shimmer)
+    {
+        return 0.4 + 2.0 * decay + predelayMs * 0.001 * (1.0 + 5.0 * shimmer);
+    }
     // Once a tick. size 0..1, decay in seconds (to -60 dB), dampHz the lines' low-pass, predelay in ms.
     void control (float mix, float size, float decay, float dampHz, float predelayMs, float shimmer)
     {

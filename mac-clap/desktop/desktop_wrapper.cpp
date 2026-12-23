@@ -279,6 +279,13 @@ bool CLAP_ABI tIsAudioThread (const clap_host_t* h)
 }
 const clap_host_thread_check_t kProxyHostThreadCheck { tIsMainThread, tIsAudioThread };
 
+void CLAP_ABI tTailChanged (const clap_host_t* h)
+{
+    auto* dp = fromHost (h);
+    if (dp && dp->hostTail && dp->hostTail->changed) dp->hostTail->changed (dp->realHost);
+}
+const clap_host_tail_t kProxyHostTail { tTailChanged };
+
 const void* CLAP_ABI proxyGetExtension (const clap_host_t* host, const char* extensionId)
 {
     auto* dp = fromHost (host);
@@ -291,6 +298,9 @@ const void* CLAP_ABI proxyGetExtension (const clap_host_t* host, const char* ext
     if (std::strcmp (extensionId, CLAP_EXT_STATE) == 0) return dp->hostState ? &kProxyHostState : nullptr;
     if (std::strcmp (extensionId, CLAP_EXT_LOG) == 0) return dp->hostLog ? &kProxyHostLog : nullptr;
     if (std::strcmp (extensionId, CLAP_EXT_THREAD_CHECK) == 0) return dp->hostThreadCheck ? &kProxyHostThreadCheck : nullptr;
+    // The VST3 adapter answers a changed tail with a latency restart, which can interrupt the sound at every turn of a
+    // delay or reverb knob. Its host reads the tail itself when it needs it.
+    if (std::strcmp (extensionId, CLAP_EXT_TAIL) == 0) return dp->hostTail && !kVst3 ? &kProxyHostTail : nullptr;
     return nullptr; // anything else: not offered (never the real host's vtable)
 }
 
@@ -398,6 +408,39 @@ struct SafeOutputEvents
     const clap_output_events_t* hostOut = nullptr;
     uint32_t maxTime = 0;
     uint32_t lastTime = 0;
+    const clap_input_events_t* hostIn = nullptr; // the host's own events of this call
+
+    // Whether the host sets `id` itself later in this call: after its event `from`, or, without one, after the first
+    // frame, where the panel's edits go in. The plug-in ends on that value, so an older one is not told: the host would
+    // show it, and record it, over its own. VST3: a panel edit wins until the host has handed it back (isStaleEcho).
+    bool hostSetsLater (clap_id id, const clap_event_header_t* from = nullptr) const
+    {
+        const uint32_t time = from ? from->time : 0;
+        for (uint32_t i = !kVst3 && hostIn && hostIn->size ? hostIn->size (hostIn) : 0; i-- > 0;)
+        {
+            const auto* h = hostIn->get (hostIn, i);
+            if (!h) continue;
+            if (h == from || h->time < time || (!from && h->time == time)) return false;
+            if (h->space_id == CLAP_CORE_EVENT_SPACE_ID && h->type == CLAP_EVENT_PARAM_VALUE
+                && reinterpret_cast<const clap_event_param_value_t*> (h)->param_id == id)
+                return true;
+        }
+        return false;
+    }
+
+    // A value still held from an earlier call is older than one the host sets now: it is dropped, and only the release
+    // behind it goes out.
+    void dropHeldForHost()
+    {
+        if (!dp->heldEditsWaiting || kVst3) return;
+        for (uint32_t i = 0, count = hostIn && hostIn->size ? hostIn->size (hostIn) : 0; i < count; ++i)
+        {
+            const auto* h = hostIn->get (hostIn, i);
+            if (!h || h->space_id != CLAP_CORE_EVENT_SPACE_ID || h->type != CLAP_EVENT_PARAM_VALUE) continue;
+            const int idx = dp->findParamIndex (reinterpret_cast<const clap_event_param_value_t*> (h)->param_id);
+            if (idx >= 0) dp->valueHeld[size_t (idx)] = 0;
+        }
+    }
 
     bool pushRaw (const clap_event_header_t* h)
     {
@@ -705,6 +748,7 @@ void drainUiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_inp
                            bool processingAudio)
 {
     out.retryEnds();
+    out.dropHeldForHost();
     out.retryHeldEdits();
     merged.reset (in);
 
@@ -738,7 +782,7 @@ void drainUiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_inp
         else if (reverie::currentPanelEdit (dp.inner, uev.sequence))
         {
             merged.addInjected (uev, dp.inner);
-            out.panelValue (uev.paramId, uev.value, uev.sequence);
+            if (!out.hostSetsLater (uev.paramId)) out.panelValue (uev.paramId, uev.value, uev.sequence);
         }
     }
 
@@ -769,7 +813,7 @@ void drainUiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_inp
                 if (reverie::currentPanelEdit (dp.inner, value.sequence))
                 {
                     merged.addInjected (value, dp.inner);
-                    out.panelValue (id, value.value, value.sequence);
+                    if (!out.hostSetsLater (id)) out.panelValue (id, value.value, value.sequence);
                 }
             }
             if (flags & 4) out.panelEnd (id);
@@ -832,7 +876,7 @@ bool mapMidiCc (void* context, const clap_event_midi_t& midi, clap_event_param_v
     event.param_id = id;
     event.note_id = event.port_index = event.channel = event.key = -1;
     event.value = v;
-    out.pushReported (midi.header.time, id, v);
+    if (!out.hostSetsLater (id, &midi.header)) out.pushReported (midi.header.time, id, v);
     return true;
 }
 
@@ -922,7 +966,7 @@ void CLAP_ABI wrapParamsFlush (const clap_plugin_t* p, const clap_input_events_t
     // Never race a main-thread flush against an in-flight audio-thread process() call.
     if (dp.inAudioCall.exchange (true, std::memory_order_acq_rel))
         return;
-    SafeOutputEvents safeOut { &dp, out, 0, 0 };
+    SafeOutputEvents safeOut { &dp, out, 0, 0, in };
     drainUiEvents (dp, *dp.mergedFlush, in, safeOut, false);
     clap_input_events_t inList = dp.mergedFlush->asClapList();
     clap_output_events_t outList = safeOut.asClapList();
@@ -1056,6 +1100,13 @@ bool CLAP_ABI wrapPresetLoadFromLocation (const clap_plugin_t* p, uint32_t locat
 }
 
 const clap_plugin_preset_load_t kWrapPresetLoadExt { wrapPresetLoadFromLocation };
+
+uint32_t CLAP_ABI wrapTailGet (const clap_plugin_t* p)
+{
+    auto& dp = of (p);
+    return dp.innerTail ? dp.innerTail->get (dp.inner) : 0;
+}
+const clap_plugin_tail_t kWrapTailExt { wrapTailGet };
 
 // 4. Audio Ports / Note Ports / Note Name forwarding
 uint32_t CLAP_ABI wrapAudioPortsCount (const clap_plugin_t* p, bool isInput)
@@ -1227,6 +1278,7 @@ bool CLAP_ABI wrapInit (const clap_plugin_t* p)
     dp.innerPresetLoad = static_cast<const clap_plugin_preset_load_t*> (dp.inner->get_extension (dp.inner, CLAP_EXT_PRESET_LOAD));
     if (!dp.innerPresetLoad)
         dp.innerPresetLoad = static_cast<const clap_plugin_preset_load_t*> (dp.inner->get_extension (dp.inner, CLAP_EXT_PRESET_LOAD_COMPAT));
+    dp.innerTail = static_cast<const clap_plugin_tail_t*> (dp.inner->get_extension (dp.inner, CLAP_EXT_TAIL));
     dp.innerScreen = static_cast<const melodee_screen_t*> (dp.inner->get_extension (dp.inner, MELODEE_SCREEN_CLAP));
     dp.surface = static_cast<const clap_plugin_hdslave_surface_t*> (dp.inner->get_extension (dp.inner, CLAP_EXT_HDSLAVE_SURFACE));
     dp.innerTiles = static_cast<const clap_plugin_hdslave_tiles_t*> (dp.inner->get_extension (dp.inner, CLAP_EXT_HDSLAVE_TILES));
@@ -1390,7 +1442,7 @@ clap_process_status CLAP_ABI wrapProcess (const clap_plugin_t* p, const clap_pro
         dp.transportPlaying.store ((proc->transport->flags & CLAP_TRANSPORT_IS_PLAYING) != 0, std::memory_order_relaxed);
 
     const uint32_t maxTime = proc->frames_count > 0 ? proc->frames_count - 1 : 0;
-    SafeOutputEvents safeOut { &dp, proc->out_events, maxTime, 0 };
+    SafeOutputEvents safeOut { &dp, proc->out_events, maxTime, 0, proc->in_events };
     drainUiEvents (dp, *dp.mergedProcess, proc->in_events, safeOut, true);
 
     clap_process_t wrapped = *proc;
@@ -1478,6 +1530,7 @@ const void* CLAP_ABI wrapGetExtension (const clap_plugin_t* p, const char* id)
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &kWrapParamsExt;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &kWrapStateExt;
     if (std::strcmp (id, CLAP_EXT_AUDIO_PORTS) == 0) return &kWrapAudioPortsExt;
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0) return dp.innerTail ? &kWrapTailExt : nullptr;
     if (std::strcmp (id, CLAP_EXT_NOTE_PORTS) == 0)
     {
         if (dp.inner && dp.inner->get_extension (dp.inner, CLAP_EXT_NOTE_PORTS))
@@ -1686,6 +1739,7 @@ void DesktopPlugin::resolveHostExtensions()
     hostState = static_cast<const clap_host_state_t*> (realHost->get_extension (realHost, CLAP_EXT_STATE));
     hostLog = static_cast<const clap_host_log_t*> (realHost->get_extension (realHost, CLAP_EXT_LOG));
     hostThreadCheck = static_cast<const clap_host_thread_check_t*> (realHost->get_extension (realHost, CLAP_EXT_THREAD_CHECK));
+    hostTail = static_cast<const clap_host_tail_t*> (realHost->get_extension (realHost, CLAP_EXT_TAIL));
 }
 
 int DesktopPlugin::findParamIndex (clap_id id) const

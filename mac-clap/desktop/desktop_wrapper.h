@@ -139,6 +139,7 @@ struct DesktopPlugin
     const clap_plugin_params_t* innerParams = nullptr;
     const clap_plugin_state_t* innerState = nullptr;
     const clap_plugin_preset_load_t* innerPresetLoad = nullptr;
+    const clap_plugin_tail_t* innerTail = nullptr;
     const melodee_screen_t* innerScreen = nullptr;
     const clap_plugin_hdslave_surface_t* surface = nullptr;
     const clap_plugin_hdslave_tiles_t* innerTiles = nullptr;
@@ -150,6 +151,7 @@ struct DesktopPlugin
     const clap_host_state_t* hostState = nullptr;
     const clap_host_log_t* hostLog = nullptr;
     const clap_host_thread_check_t* hostThreadCheck = nullptr;
+    const clap_host_tail_t* hostTail = nullptr;
     bool hostExtsResolved = false;
     void resolveHostExtensions();
 
