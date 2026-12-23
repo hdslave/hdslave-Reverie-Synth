@@ -2,6 +2,7 @@
 #include "png.h"
 #include <sixteen/screen.h>
 #include <sixteen/screen-v1.h>
+#include <sixteen/transpose.h>
 #include "presets.h"
 #include "engine.h"
 #include "mood_notes.h"
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -779,6 +781,155 @@ static void checkKeyMode (const clap_plugin_factory_t& factory, const char* out)
     f.stop();
 }
 
+// org.sixteen.transpose/1 (SPEC 4.10). In Pad Mode a key picks the same chord whatever the track transpose, and the
+// chord's notes move. In Key Mode the key's own note moves.
+static void checkTranspose (const clap_plugin_factory_t& factory)
+{
+    using reverie::Engine;
+    // Every chord at every transpose a host sends: the same notes moved, by octaves back into the playing range.
+    for (int slot = 0; slot < 16; ++slot)
+    {
+        auto chord = [slot] (int semitones, int oct) {
+            reverie::Telemetry shown;
+            const auto engine = std::make_unique<Engine> (&shown);
+            engine->prepare (48000.0);
+            engine->set (strum, 0);
+            engine->set (octave, (float) oct);
+            engine->setTranspose (semitones);
+            engine->noteOn (36 + slot, 0.8f);
+            float l[64], r[64];
+            engine->render (l, r, 64);
+            std::vector<int> notes;
+            for (const auto& note : shown.notes)
+                if (const int n = note.load(); n >= 0) notes.push_back (n);
+            assert (shown.lastSlot.load() == slot && shown.padsHeld.load() == 1u << slot);
+            return notes;
+        };
+        const auto plain = chord (0, 0);
+        assert (plain.size() > 2);
+        for (int semitones : { -1000, -24, -7, 3, 12, 24, 1000 })
+            for (int oct : { -2, 0, 2 })
+            {
+                auto expected = plain;
+                for (int& n : expected)
+                {
+                    n += semitones + 12 * oct;
+                    while (n > 115) n -= 12;
+                    while (n < 12) n += 12;
+                }
+                assert (chord (semitones, oct) == expected);
+            }
+    }
+
+    // The same through the plug-in's entry, compared sample by sample with a second instance.
+    auto offered = [] (Fixture& f) {
+        const auto* e = static_cast<const sixteen_plugin_transpose_t*> (f.plugin->get_extension (f.plugin, SIXTEEN_EXT_TRANSPOSE));
+        assert (e && e->struct_size >= sizeof (sixteen_plugin_transpose_t) && e->version == SIXTEEN_TRANSPOSE_VERSION && e->set_transpose);
+        return e;
+    };
+    auto state = [] (Fixture& f) {
+        std::vector<uint8_t> bytes;
+        const auto* e = static_cast<const clap_plugin_state*> (f.plugin->get_extension (f.plugin, CLAP_EXT_STATE));
+        const clap_ostream stream { &bytes, [] (const clap_ostream* o, const void* data, uint64_t size) -> int64_t {
+            const auto* from = static_cast<const uint8_t*> (data);
+            auto& to = *static_cast<std::vector<uint8_t>*> (o->ctx);
+            to.insert (to.end(), from, from + size);
+            return (int64_t) size;
+        } };
+        assert (e && e->save (f.plugin, &stream));
+        return bytes;
+    };
+    // Plays one note for a while in both and lets it go. True when every sample is the same.
+    auto same = [] (Fixture& a, int keyA, Fixture& b, int keyB, auto held) {
+        bool equal = true;
+        float peak = 0.0f;
+        for (int i = 0; i < 48; ++i)
+        {
+            const int event = i == 0 ? CLAP_EVENT_NOTE_ON : i == 24 ? CLAP_EVENT_NOTE_OFF : -1;
+            if (i == 12) held();
+            peak = std::max (peak, a.block (event, keyA));
+            b.block (event, keyB);
+            equal &= std::equal (std::begin (a.left), std::end (a.left), b.left)
+                && std::equal (std::begin (a.right), std::end (a.right), b.right);
+        }
+        assert (peak > 0.001f);
+        return equal;
+    };
+    const auto nothing = [] {};
+    for (int mode : { 0, 1 }) // Pad, Key
+    {
+        Fixture moved, plain;
+        moved.attach (factory);
+        plain.attach (factory);
+        const auto* transpose = offered (moved);
+        for (auto* f : { &moved, &plain })
+        {
+            f->setValue (publicId (inputMode), mode);
+            f->setValue (ampRelease, 0);
+            f->setValue (revMix, 0);
+        }
+
+        // 0 is what a plug-in that was never told plays, and a second host value of 0 takes a transpose back.
+        transpose->set_transpose (moved.plugin, 0);
+        assert (same (moved, 40, plain, 40, nothing));
+        const auto saved = state (moved);
+        transpose->set_transpose (moved.plugin, 5);
+        assert (state (moved) == saved); // the host's value, not the plug-in's
+        transpose->set_transpose (moved.plugin, 0);
+        assert (same (moved, 40, plain, 40, nothing));
+
+        // A note that sounds keeps its pitch, and its off names the key it was struck with.
+        assert (same (moved, 40, plain, 40, [&] { transpose->set_transpose (moved.plugin, 12); }));
+        // The next one has it. In Pad Mode an octave is what the Oct knob does, in Key Mode it is another key.
+        if (mode == 0) plain.setValue (octave, 1);
+        assert (same (moved, 40, plain, mode == 0 ? 40 : 52, nothing));
+        if (mode == 0)
+        {
+            // Once the chord has ended, the panel's keyboard shows it dimmed where it sounded.
+            for (int i = 0; i < 96; ++i) moved.block(), plain.block();
+            auto keyboards = [&] {
+                bool equal = true;
+                for (int y = 256; y < 278; ++y)
+                    equal &= std::equal (moved.pixels.begin() + y * stride + 8, moved.pixels.begin() + y * stride + 381,
+                                         plain.pixels.begin() + y * stride + 8);
+                return equal;
+            };
+            assert (moved.frame (true) && plain.frame (true) && keyboards());
+            plain.setValue (octave, 0);
+            assert (plain.frame (true) && ! keyboards());
+        }
+        if (mode == 1)
+        {
+            transpose->set_transpose (moved.plugin, -3);
+            assert (same (moved, 40, plain, 37, nothing));
+            transpose->set_transpose (moved.plugin, 13);
+            assert (same (moved, 120, plain, 121, nothing)); // 133 is past the range
+            transpose->set_transpose (moved.plugin, -2);
+            assert (same (moved, 0, plain, 10, nothing));
+        }
+        transpose->set_transpose (moved.plugin, 7);
+        assert (! same (moved, 40, plain, 40, nothing));
+        plain.stop();
+        moved.stop();
+    }
+    // Called while inactive, on the main thread.
+    Fixture early, plain;
+    early.attach (factory);
+    plain.attach (factory);
+    for (auto* f : { &early, &plain })
+    {
+        f->plugin->stop_processing (f->plugin);
+        f->plugin->deactivate (f->plugin);
+    }
+    offered (early)->set_transpose (early.plugin, 12);
+    plain.setValue (octave, 1);
+    for (auto* f : { &early, &plain })
+        assert (f->plugin->activate (f->plugin, 48000.0, 1, 256) && f->plugin->start_processing (f->plugin));
+    assert (same (early, 40, plain, 40, nothing));
+    plain.stop();
+    early.stop();
+}
+
 int main (int argc, char** argv)
 {
     assert (argc >= 2);
@@ -791,6 +942,7 @@ int main (int argc, char** argv)
     checkFactoryList (entry);
     checkPerformAnimation (*factory);
     checkKeyMode (*factory, argc > 2 ? argv[2] : nullptr);
+    checkTranspose (*factory);
     checkUndertowAudio (*factory);
     const bool saveMarks = checkSaveMarks (*factory);
     std::printf ("Page edits marked for saving: %s\n", saveMarks ? "PASS" : "FAIL");

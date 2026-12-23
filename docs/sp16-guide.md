@@ -35,6 +35,12 @@ The next sixteen notes play the pads an octave higher, and the notes below 36 pl
 
 Tap **Pad Mode** on Perform to change to **Key Mode**. Every incoming note then plays at its own pitch, so you can play melodies and your own chords with the same sound. The chord pads and their encoders wait until you switch back.
 
+## Track transpose
+
+In Pad Mode a note chooses a chord, so moving the note would pick another pad. Reverie takes the track's transpose from the host separately: the same pad plays the same chord, moved by that many semitones. In Key Mode the transpose moves each key. Notes that already sound keep their pitch. The value belongs to the track. Reverie does not store it in its sound or project state.
+
+This needs a host with `org.sixteen.transpose/1`. Other hosts keep doing what they did, and the **Key**, **Octave** and **Mood Transpose** controls work everywhere.
+
 ## Demanding sounds
 
 Reverie plays up to 24 voices, one for each note of a chord. Long releases keep earlier chords sounding, so a quick progression soon uses them all. If playback becomes crowded, shorten **Release**, or lower **Osc1 Unison** and **Osc2 Unison** on the Synth tab.

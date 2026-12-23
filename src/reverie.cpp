@@ -10,6 +10,7 @@
 #include "screen.h"
 #ifdef REVERIE_SP16
 #include "screen_sp16.h"
+#include <sixteen/transpose.h>
 #endif
 
 #include <clap/clap.h>
@@ -1402,6 +1403,14 @@ bool sp16Knobs (const void* plugin, uint32_t ids[6], char label[SIXTEEN_SCREEN_V
 }
 
 const sixteen_plugin_screen_v1_t sp16Extension { nullptr, sp16Close, sp16Render, sp16Touch, sp16Turn, sp16Push, sp16Knobs };
+
+// org.sixteen.transpose/1 (SPEC 4.10): a pad's key picks its chord, so the host passes the track transpose here.
+void setTranspose (const clap_plugin* plugin, int32_t semitones)
+{
+    if (plugin != nullptr)
+        of (plugin).engine.setTranspose (semitones);
+}
+const sixteen_plugin_transpose_t transposeExtension { sizeof (sixteen_plugin_transpose_t), SIXTEEN_TRANSPOSE_VERSION, setTranspose };
 #endif
 
 const void* pluginExtension (const clap_plugin*, const char* id)
@@ -1410,6 +1419,7 @@ const void* pluginExtension (const clap_plugin*, const char* id)
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &sp16V2Extension;
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &sp16Extension;
     if (std::strcmp (id, CLAP_EXT_TIMER_SUPPORT) == 0) return &timerExtension;
+    if (std::strcmp (id, SIXTEEN_EXT_TRANSPOSE) == 0) return &transposeExtension;
 #else
     if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
 #endif

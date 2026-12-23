@@ -46,6 +46,9 @@ struct Telemetry
     std::atomic<float> cutoff { 1000 };      // and its cutoff (Hz)
     std::atomic<float> ampEnv { 0 }, fltEnv { 0 };
     std::atomic<float> peak { 0 }; // the loudest sample since the tick before (post-limiter; the meter and tail lamp)
+#ifdef REVERIE_SP16
+    std::atomic<int> lastTranspose { 0 };    // the track transpose of the chord played last
+#endif
     Telemetry()
     {
         for (int i = 0; i < maxVoices; ++i)
@@ -253,6 +256,17 @@ public:
 
     void deactivate() { running = false; }
 
+#ifdef REVERIE_SP16
+    // The host's track transpose in semitones, for the notes that start from now on. A reset leaves it as it is.
+    // Any value is allowed: past twenty octaves it stands for the same note name twenty octaves away.
+    void setTranspose (int semitones)
+    {
+        if (semitones > 240) semitones = 229 + (semitones - 229) % 12;
+        else if (semitones < -240) semitones = -229 - (-229 - semitones) % 12;
+        trackTranspose = semitones;
+    }
+#endif
+
     // The host's transport, at the start of a block: where the song is at this sample.
     void transport (bool playing, double beats, double bpm)
     {
@@ -319,7 +333,11 @@ public:
 
         int8_t notes[maxChordNotes];
         int count = 0;
+#ifdef REVERIE_SP16
+        const int shift = 12 * (int) chordSet[ParamId::octave] + pad.shift + trackTranspose;
+#else
         const int shift = 12 * (int) chordSet[ParamId::octave] + pad.shift;
+#endif
         for (int i = 0; i < chord.count; ++i)
         {
             if (i == 0 && chord.hasBass && chordSet[ParamId::bass] <= 0.001f) continue; // no bass wanted: not played
@@ -419,10 +437,24 @@ public:
         if (noteId < 0) input.struck.set (key);
         fxChannels |= 1u << channel;
         tel->lastSlot.store (pad.slot, std::memory_order_relaxed);
+#ifdef REVERIE_SP16
+        tel->lastTranspose.store (trackTranspose, std::memory_order_relaxed);
+#endif
         tel->strikes.fetch_add (1, std::memory_order_relaxed);
         if (! fxAwake && activeCount == 0) wokeAt = now;
         fxAwake = true;
         silentTicks = 0;
+    }
+
+    // The note a key plays in Key Mode: its own, moved by the track transpose and kept in the MIDI range by octaves.
+    int keyNote (int key) const
+    {
+#ifdef REVERIE_SP16
+        key += trackTranspose;
+        while (key > 127) key -= 12;
+        while (key < 0) key += 12;
+#endif
+        return key;
     }
 
     // Key Mode starts one voice with the incoming pitch and uses the ordinary release and render paths.
@@ -458,7 +490,7 @@ public:
                         {
                             const Rng next = rng;
                             rng.s = voice.birthSeed;
-                            start (voice, key, voice.group, key, velocity, voice.gain, 0, 1, false, 0, false);
+                            start (voice, key, voice.group, keyNote (key), velocity, voice.gain, 0, 1, false, 0, false);
                             rng = next;
                         }
                     }
@@ -474,7 +506,7 @@ public:
         }
         const uint32_t group = ++groups;
         Voice& voice = allocate (group);
-        start (voice, key, group, key, velocity, velocity * outputGain, 0, 1, false, 0, false);
+        start (voice, key, group, keyNote (key), velocity, velocity * outputGain, 0, 1, false, 0, false);
         voice.jitter = 1.0f;
         voice.level = outputGain;
         voice.pressed = true;
@@ -891,6 +923,9 @@ private:
     bool mayHaveLatchedVoices = false;
     // Only a strummed note let go before its turn leaves voices for followChords().
     bool mayHaveFollowers = false;
+#ifdef REVERIE_SP16
+    int trackTranspose = 0; // semitones, setTranspose()
+#endif
     uint64_t wokeAt = ~0ull; // the sample a note woke the engine on
     uint32_t silentTicks = 0;
     float tickPeak = 0.0f;

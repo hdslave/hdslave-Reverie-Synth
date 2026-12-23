@@ -438,6 +438,11 @@ the selector steps through banks. Pressing it advances to the next section.
 
 On **Perform → Chord pads → Progression**, encoder 1 selects a progression and encoder 6 selects **Prog Bank**. New tracks use **Original**, beginning with Velvet Night, Moonlit Two-Five and Sunday Sanctuary. Older SP-16 projects reopen on **Factory**. Latch is on the **Feel** bank. An active Mood overrides either bank with its sixteen chords and transposition. Set **Mood** to **Off** to return to the selected Prog.
 
+**Pad Mode** plays a chord from each pad. Tap it to change to **Key Mode**, where every incoming note plays at its own
+pitch and the chord pads wait. The host's track transpose moves the chord's notes in Pad Mode, so the same pad keeps the
+same chord, and the key itself in Key Mode, by octaves back into the MIDI range past either end. Notes that already sound
+keep their pitch. A project or a sound does not store the value.
+
 Touch and hold a chord or lift to audition it. The pad goes amber and the
 keyboard highlights the sounding notes. Drag the globe on Motion to set X/Y.
 Tap the patch name in the upper right to browse all 25 factory sounds. Its

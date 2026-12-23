@@ -431,7 +431,11 @@ void Screen::keyboard (const Raster& r, int x0, int y0, int w, int h, uint32_t s
             // the chord the pad plays, read from the same table as the engine (never searched for)
             const ChordNotes c = performanceChord (selectedProgression (values), choice (ParamId::voicing), choice (ParamId::key), slot,
                                                    choice (ParamId::mood), choice (ParamId::moodShift));
+#ifdef REVERIE_SP16
+            const int shift = 12 * choice (ParamId::octave) + tel.lastTranspose.load (std::memory_order_relaxed);
+#else
             const int shift = 12 * choice (ParamId::octave);
+#endif
             for (int i = 0; i < c.count; ++i)
             {
                 const int n = c.note[i] + shift;
