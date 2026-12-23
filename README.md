@@ -417,7 +417,7 @@ The page draws nothing while nothing changes; while notes sound it moves at 25 f
 
 The [SP-16 software map](docs/sp16-software-map.md) traces a pad strike through the host, voices, effects and panel, and gives the ARM audio comparison commands.
 
-The SP-16 source build, version **0.4.4-sp16.30**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. The 780 × 285 Reverie panel sits between the
+The SP-16 source build, version **0.4.4-sp16.31**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. It also has `org.sixteen.transpose/1` for the host's track transpose. The page and the pad map for the MPC edition's host are left out of this build. The 780 × 285 Reverie panel sits between the
 host's track header and its six-encoder strip on the 800 × 480 display.
 
 In the track menu, choose **TRACK TYPE → PLUGIN → SELECT PLUGIN → hdslave
@@ -495,7 +495,7 @@ To create a stick ZIP after building, use a local [sp16plugins checkout](https:/
 The ZIP contains `Plugins/Reverie.clap` and `PluginDocs/hdslave Reverie-docs/`, which holds the [SP-16 guide](docs/sp16-guide.md), the illustrated controls and the licenses.
 
 ```sh
-tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.30-SP-16.zip
+tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.31-SP-16.zip
 ```
 
 ## Sounds
@@ -507,6 +507,63 @@ Deep Ocean, Starfield, Lo-Fi Dream, Gospel Glow, Breath of Angels, Velour Swell,
 Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
+
+### Callback performance in 0.4.4-sp16.31
+
+Every factory sound costs less, and every sample stays the same.
+
+- Oscillators with one, two or three unison streams render four samples at a time with the stereo mix and the wave morph in registers. Each stream used to load and store the mix, and the morph went through a buffer.
+- Band-pass and high-pass voices are filtered in pairs, as the low-pass ones already were.
+- The paired LP24 filter keeps all its coefficients in registers.
+- The audio functions have a new order in memory. Twelve candidates from a search over recorded instruction and data traces were built and measured.
+
+Oscillators with four streams keep their kernel.
+
+The table is the output of `tools/bench-sp16.sh --presets`. Each sound fills its 24 voices with five chords, then takes nine more five-chord strikes, every other one off the control grid. The bench counts the 642 callbacks after the warm-up and fails when the two builds differ in one sample. It ran at 44.1 kHz with 64-frame blocks under Cortex-A9 QEMU. The builds are the released 0.4.4-sp16.29 (`c709565ba14be4410090e5bd5b84f3392781994c750b457cb2a66b4f11cf37f2`), the last .30 source at `88010e2` (`37051f5e1e39141b1b7e7c65f1dc78fdf6282a3dd03feba7e1afc926aba1845e`) and this version (`5dbb293fffa1e91f268ce7e0a0ab03947a04b7f48c997086d21a5ca9cd72a84e`). The columns give guest instructions per callback.
+
+| Sound | Peak, .29 | Peak, .30 | Peak, .31 | Mean, .30 | Mean, .31 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Velvet Nebula | 448,265 | 362,525 | 347,100 | 241,472 | 227,764 |
+| Polar Lights | 426,598 | 349,419 | 337,728 | 235,561 | 224,266 |
+| Silk Strings | 419,014 | 342,703 | 331,012 | 230,364 | 219,069 |
+| Velour Swell | 418,972 | 342,674 | 330,983 | 230,304 | 219,056 |
+| Sunrise Bloom | 417,969 | 340,614 | 328,495 | 230,456 | 217,820 |
+| Aurora Drift | 411,513 | 328,596 | 313,499 | 218,855 | 205,058 |
+| Dark Matter | 399,961 | 324,178 | 312,147 | 219,590 | 207,049 |
+| Lantern Ferry | 363,805 | 309,281 | 304,628 | 209,570 | 203,620 |
+| Ethereal Vox | 374,127 | 310,295 | 301,285 | 209,703 | 201,053 |
+| Deep Ocean | 376,850 | 309,733 | 299,967 | 213,304 | 203,119 |
+| Cloud Loom | 389,321 | 333,158 | 299,544 | 231,559 | 204,509 |
+| Breath of Angels | 384,440 | 309,547 | 297,428 | 209,025 | 196,389 |
+| Reverie | 384,337 | 309,446 | 297,327 | 208,918 | 196,282 |
+| Choir of Moons | 382,083 | 308,373 | 296,758 | 207,619 | 195,553 |
+| Starfield | 369,357 | 303,035 | 294,663 | 208,774 | 198,805 |
+| Undertow Wah | 351,039 | 297,163 | 292,674 | 204,651 | 198,791 |
+| Gospel Glow | 378,067 | 303,646 | 291,531 | 203,627 | 190,991 |
+| Glass Cathedral | 355,016 | 289,676 | 281,291 | 197,896 | 187,674 |
+| Mystic Reed | 353,177 | 289,271 | 280,884 | 197,898 | 187,675 |
+| Satin Keys | 348,524 | 283,489 | 275,082 | 191,758 | 181,534 |
+| Opal Rain | 330,880 | 279,310 | 274,821 | 199,083 | 193,224 |
+| Cinder Cello | 352,571 | 306,555 | 270,859 | 212,965 | 182,630 |
+| Crystal Harp | 327,243 | 273,381 | 267,480 | 188,377 | 180,702 |
+| Celestial Keys | 324,543 | 270,557 | 264,656 | 186,423 | 178,749 |
+| Lo-Fi Dream | 318,792 | 266,403 | 260,529 | 181,203 | 173,528 |
+
+Against .30 the means fall by 2.8% to 14.2% and the peaks by 1.5% to 11.6%. Against .29 the peaks fall by 16% to 24%. Cinder Cello and Cloud Loom gain the most because they use the band-pass and high-pass filters. Mean and peak also fall in all 17 workloads, by 0.2% to 6.3%, and the peak of the separate 192-chord passage falls from 390,710 to 389,789.
+
+At callback 128 the cache model of `--cache` reports:
+
+| Chord | Guest instructions | Data misses, short stack | Data misses, long stack | Instruction misses |
+| --- | ---: | ---: | ---: | ---: |
+| Burst | 321,025 → 320,146 | 5,035 → 5,014 | 5,047 → 5,030 | 335 → 261 |
+| Dense second strike | 353,304 → 352,115 | 6,150 → 6,124 | 6,129 → 6,110 | 404 → 314 |
+| Offset strike | 324,662 → 323,619 | 5,630 → 5,616 | 5,633 → 5,610 | 382 → 329 |
+
+These are instruction counts and a cache model, not time. No build of .31 has run on an SP-16. Callback duration and the crackle reported with some sounds still need testing there.
+
+The 81 earlier fingerprints kept their hashes, and the new `unit-streams` scene took its hash from the .30 build. The static panel pictures are the same too.
+
+Version .30 was not released. Three builds carry that number, `f4e6a85dd808333549abf0097c9c1f07faac1e64805d625d7da63e78ac51110e`, `68f8e68e1f18bcf3c3e8eb45c9ca3101ce3ef38e74dde97de655ca9a0f903144` and `37051f5e1e39141b1b7e7c65f1dc78fdf6282a3dd03feba7e1afc926aba1845e`, so check a file by its digest.
 
 ### Callback performance in 0.4.4-sp16.30
 
