@@ -220,6 +220,7 @@ public:
         sh.flt = {};
         for (auto& f : fading) f.ticks = 0;
         fadingSlots = 0;
+        changedVoices = 0;
         wokeAt = ~0ull;
         dirty = true, smoothing = false;
         derive();
@@ -676,6 +677,13 @@ private:
     Fading fading[maxVoices];
     uint32_t fadingSlots = 0; // a bit a slot fading
     static_assert (maxVoices <= 32, "a bit a slot");
+    // A new filter type or wave under sounding notes (crossfadeVoices()): a bit for each voice whose old sound still
+    // fades (`changed`, by voice), the ticks left, the sample it began on and the unison of the old sounds.
+    static constexpr int changeTicks = 8; // 128 samples: 2.7 ms at 48 kHz
+    uint32_t changedVoices = 0;
+    int changeTicksLeft = 0, changedUnison[2] {};
+    uint64_t changedAt = 0;
+    Voice changed[maxVoices]; // read only while changedVoices has a bit
     uint32_t noise = 0x1234567u;
     float airLp[2] {}, airHp[2] {};
 
@@ -936,6 +944,7 @@ private:
             const int slot = __builtin_ctz (m);
             if (--fading[slot].ticks == 0) fadingSlots &= ~(1u << slot);
         }
+        if (changedVoices != 0 && --changeTicksLeft == 0) changedVoices = 0;
         // Asleep (nothing sounds, the tails are gone): the knobs go straight to their values and the clocks run on.
         if (! fxAwake && activeCount == 0)
         {
@@ -965,6 +974,9 @@ private:
                 else if (smooth[i] != previous) moving = true;
             }
             dirty = false, smoothing = moving;
+            if ((int) smooth[ParamId::filterType] != sh.filter || (int) smooth[ParamId::osc1Wave] != sh.wave[0]
+                || (int) smooth[ParamId::osc2Wave] != sh.wave[1])
+                crossfadeVoices();
             derive();
             stale = false;
         }
@@ -1013,6 +1025,7 @@ private:
             if (v.active) ++active;
         }
         activeCount = active;
+        if (changedVoices != 0) fadeInChanged();
 
         // Effects
         const float vol = sh.volume;
@@ -1062,6 +1075,55 @@ private:
         }
         if (motionPhase > 1e6) motionPhase -= std::floor (motionPhase);
         motionPointsReady = 0;
+    }
+
+    // Before derive(): a new filter type or wave would step the output under a sounding note. Every voice heard keeps
+    // its old sound (wave, unison, filter) in a copy that fades out while the voice, from the same phases, fades in
+    // over the same samples. One change at a time: another that comes meanwhile waits for the end of the fade. (This and
+    // the two below run only for such a change.)
+    void crossfadeVoices()
+    {
+        if (changedVoices != 0)
+        {
+            smooth[ParamId::filterType] = (float) sh.filter;
+            smooth[ParamId::osc1Wave] = (float) sh.wave[0], smooth[ParamId::osc2Wave] = (float) sh.wave[1];
+            dirty = true;
+            return;
+        }
+        for (int i = 0; i < maxVoices; ++i)
+        {
+            Voice& v = voices[i];
+            if (! v.active || v.waitTicks > 0 || v.ampNow <= 1e-6f) continue;
+            Voice& old = changed[i];
+            old = v;
+            old.ampStep = -v.ampNow / (float) (changeTicks * tickSize);
+            old.morphStep[0] = old.morphStep[1] = 0.0f;
+            old.airNow = old.airStep = 0.0f; // the breath has no filter or wave: it goes on in the voice
+            v.ampNow = 0.0f;
+            changedVoices |= 1u << i;
+        }
+        changeTicksLeft = changeTicks;
+        changedAt = now;
+        changedUnison[0] = sh.unison[0], changedUnison[1] = sh.unison[1];
+    }
+    // After the voices' controls: each goes only as far towards its level as the fade has come. (Not a note struck
+    // since then on a voice that was let go or stolen: it has its own attack.)
+    void fadeInChanged()
+    {
+        const float part = (float) (changeTicks - changeTicksLeft + 1) / (float) changeTicks;
+        for (uint32_t m = changedVoices; m != 0; m &= m - 1)
+        {
+            Voice& v = voices[__builtin_ctz (m)];
+            if (! v.active || v.born >= changedAt) continue;
+            const float goal = v.ampNow + v.ampStep * (float) tickSize;
+            v.ampStep = (goal * part - v.ampNow) / (float) tickSize;
+        }
+    }
+    void renderChanged (float* left, float* right, float* air, int n)
+    {
+        std::swap (sh.unison, changedUnison); // renderVoice() reads it there
+        for (uint32_t m = changedVoices; m != 0; m &= m - 1) renderVoice (changed[__builtin_ctz (m)], left, right, air, n);
+        std::swap (sh.unison, changedUnison);
     }
 
     void derive()
@@ -1378,6 +1440,7 @@ private:
             breathing |= f.voice.airNow > 0.0f;
             renderVoice (f.voice, left, right, air, n);
         }
+        if (changedVoices != 0) renderChanged (left, right, air, n);
         // Air: one stereo noise in its band, under the sum of the voices' air envelopes (the same sound as a noise
         // a voice, for a twentieth of the work).
         if (breathing)

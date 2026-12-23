@@ -2,6 +2,7 @@
 #include "state_rescan.h"
 #include "panel_scaling.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -869,6 +870,73 @@ bool testTail (const clap_plugin_factory_t* factory, const char* pluginId)
     return failed == 0;
 }
 
+// A new filter type or oscillator wave under a held chord, picked or brought by another sound, crossfades: no step from one
+// sample to the next larger than twice the sound's own (it stepped by up to nine times that, a click), and the same sound at
+// any block size.
+bool testSoundChanges (const clap_plugin_factory_t* factory, const char* pluginId)
+{
+    struct Cue { uint32_t time; clap_id id; double value; }; // the filter type or a wave; a key is struck with `strike`
+    constexpr clap_id strike = CLAP_INVALID_ID, filterType = 30, osc1Wave = 10, osc2Wave = 18;
+    constexpr uint32_t at = 48000, end = at + 12000;
+    int failed = 0, count = 0;
+    auto check = [&] (bool ok, const std::string& what) { ++count; if (!ok) std::fprintf (stderr, "FAIL: a sound changed under a chord: %s\n", what.c_str()), ++failed; };
+    auto play = [&] (const char* from, const char* to, const std::vector<Cue>& cues, uint32_t size) {
+        std::vector<float> out[2];
+        Alone a (factory, pluginId);
+        if (!a.ready()) return std::pair (out[0], out[1]);
+        const auto* presets = static_cast<const clap_plugin_preset_load_t*> (a.plug->get_extension (a.plug, CLAP_EXT_PRESET_LOAD));
+        auto load = [&] (const char* key) { check (presets && presets->from_location (a.plug, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, key), key); };
+        load (from);
+        for (uint32_t start = 0; start < end;)
+        {
+            if (to && start == at) load (to);
+            const uint32_t frames = std::min (size, (start < at ? at : end) - start);
+            for (const auto& c : cues)
+                if (c.time >= start && c.time < start + frames)
+                {
+                    if (c.id == strike) a.note (c.time - start, true, int16_t (c.value));
+                    else a.set (c.time - start, c.id, c.value);
+                }
+            a.run (false, frames);
+            out[0].insert (out[0].end(), a.l.begin(), a.l.end()), out[1].insert (out[1].end(), a.r.begin(), a.r.end());
+            start += frames;
+        }
+        return std::pair (out[0], out[1]);
+    };
+    // The largest step from the change on, against the largest of the sound before it and of the sound after it.
+    auto smooth = [&] (const char* from, const char* to, const std::vector<Cue>& cues, const std::string& name, uint32_t settled = 1024) {
+        const auto s = play (from, to, cues, 512);
+        auto step = [&s] (uint32_t b, uint32_t e) {
+            double d = 0.0;
+            for (const auto* x : { &s.first, &s.second })
+                for (uint32_t i = b; i < e && i < x->size(); ++i) d = std::max (d, double (std::fabs ((*x)[i] - (*x)[i - 1])));
+            return d;
+        };
+        const double own = std::max (step (at - 9600, at), step (at + settled, end)), change = step (at, at + settled);
+        check (own > 0.0 && change < 2.0 * own, name + ", a step of " + std::to_string (change / std::max (own, 1.0e-9)) + " times the sound's own");
+    };
+    for (int from = 0; from < 4; ++from)
+        for (int to = 0; to < 4; ++to)
+            if (from != to)
+                smooth ("undertow-wah", nullptr, { { 0, filterType, double (from) }, { 64, strike, 40 }, { at, filterType, double (to) } },
+                        "filter type " + std::to_string (from) + " to " + std::to_string (to));
+    const std::vector<const char*> sounds { "undertow-wah", "cinder-cello", "opal-rain", "lofi-dream", "satin-keys" };
+    for (const char* from : sounds)
+        for (const char* to : sounds)
+            if (from != to) smooth (from, to, { { 64, strike, 40 } }, std::string (from) + " to " + to);
+    // Types and waves that change faster than the fade, with chords struck meanwhile.
+    std::vector<Cue> sweep { { 64, strike, 40 } };
+    for (uint32_t i = 0; i < 40; ++i) sweep.push_back ({ at + 16 * i + i % 5, filterType, double (i % 4) });
+    smooth ("undertow-wah", nullptr, sweep, "a sweep over the types", 2048);
+    for (uint32_t i = 0; i < 12; ++i)
+        sweep.push_back ({ at + 40 + 50 * i, i % 2 ? osc1Wave : osc2Wave, double (i % 5) }), sweep.push_back ({ at + 45 + 50 * i, strike, 36.0 + i });
+    std::stable_sort (sweep.begin(), sweep.end(), [] (const Cue& a, const Cue& b) { return a.time < b.time; });
+    const auto whole = play ("undertow-wah", nullptr, sweep, 512);
+    for (uint32_t size : { 1u, 37u }) check (whole.first.size() == end && play ("undertow-wah", nullptr, sweep, size) == whole, "another sound at another block size");
+    if (failed == 0) std::printf ("ok    filter types, waves and sounds change under a chord without a click (%d checks)\n", count);
+    return failed == 0;
+}
+
 bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, bool checkFocus)
 {
     std::string baseName;
@@ -912,7 +980,8 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir, boo
         return false;
     }
     const bool stands = testHostValueStands (factory, desc->id), tails = testTail (factory, desc->id);
-    if (!stands || !tails) return false;
+    const bool changesClean = testSoundChanges (factory, desc->id);
+    if (!stands || !tails || !changesClean) return false;
     StrictHostCtx ctx {};
     clap_host_t host { CLAP_VERSION, &ctx, "hdslave-strict-host", "hdslave", "", "1.0.0",
                        hostGetExtension, hostRequestRestart, hostRequestProcess, hostRequestCallback };

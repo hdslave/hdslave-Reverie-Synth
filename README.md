@@ -476,8 +476,8 @@ depth, up to 6 octaves either way), KEYTRK and VEL (soft notes darker). LP 24 is
 resonance; switched back to LP 24 while a chord sounds, its second stage starts clean, as on the first switch.
 (Before 0.6.4 it resumed from where it stopped, a burst: a peak of 0.976 against 0.794.) Since 0.6.13 a new filter
 type or oscillator wave, picked or brought by another sound, crossfades under the notes that sound, over 128 samples
-(2.7 ms at 48 kHz); before, the output stepped there, a click. Another change within that time waits for its end. Not
-yet run on the MPC. **Envelopes:** amplitude and filter, each
+(2.7 ms at 48 kHz); before, the output stepped there, a click. Another change within that time waits for its end. A new
+UNISON, OCT or Motion destination takes effect at once on held notes. Not yet run on the MPC. **Envelopes:** amplitude and filter, each
 ATTACK, DECAY, SUSTAIN, RELEASE (up to 20 s).
 
 **LFO.** One a note, each starting at its own phase (so a chord shimmers rather than wobbles together): SHAPE (Sine,
