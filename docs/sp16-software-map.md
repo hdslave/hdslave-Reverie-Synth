@@ -753,6 +753,15 @@ QEMU_PLUGIN_INCLUDE=/path/to/qemu/include/qemu \
     tools/bench-sp16.sh --cache /path/to/prior/Reverie.clap build/Reverie-sp16.clap
 ```
 
+`--presets` takes the same two files and measures every factory sound with its 24 voices sounding and nine more
+five-chord strikes. It prints the mean and peak instructions of each sound, and fails when the audio of the two files
+differs or a run is incomplete. `BENCH_JOBS` sets how many sounds run at once.
+
+```sh
+QEMU_PLUGIN_INCLUDE=/path/to/qemu/include/qemu \
+    tools/bench-sp16.sh --presets /path/to/prior/Reverie.clap build/Reverie-sp16.clap
+```
+
 To reproduce the mean and maximum counts, supply a directory containing the matching QEMU 7.x `qemu-plugin.h` and the baseline CLAP as the first file (sp16.24, the chord-hit test build, or the cache-tuned test build). The script checks for 297 measured calls per original load scene, 145 per chord-hit scene and 56 per event-spacing scene. The counter runs on the build machine and brackets the guest callback. Audio hashing, event-list construction and painting are outside the counted region. [Benchmark driver](../tools/bench-sp16.sh) · [Instruction counter](../tools/qemu-callback-count.c)
 
 ```sh

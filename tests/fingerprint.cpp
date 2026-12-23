@@ -258,6 +258,23 @@ std::vector<Scenario> scenarios()
         list.push_back ({ "extended-chords", "", events, 44100.0, 5.1, 64 });
     }
 #endif
+#ifdef REVERIE_BENCH_PRESETS
+    // Every factory sound as a player can load it, at the unit's period. Five lifts on one sample fill the 24 voices.
+    // Nine more strikes of five chords each then steal voices while the tails ring, every other one off the tick grid.
+    for (const auto& p : presetTable)
+    {
+        const int keys[2][5] = { { 44, 45, 46, 47, 48 }, { 36, 37, 49, 50, 51 } };
+        std::vector<Event> events { P (0, strum, 0.0) };
+        for (int key : keys[0]) events.push_back (On (0, key));
+        for (int hit = 0; hit < 9; ++hit)
+        {
+            const uint64_t at = 8192 + (uint64_t) hit * 4096 + (hit & 1) * 7;
+            for (int key : keys[hit & 1]) events.push_back (Off (at, key));
+            for (int key : keys[1 - (hit & 1)]) events.push_back (On (at, key));
+        }
+        list.push_back ({ std::string ("preset-") + p.key, p.key, events, 44100.0, 1.0, 64 });
+    }
+#endif
     // Same-sample chord hits at the default and heavy settings, with a
     // cold engine, held voices, sub-tick timing and occupied fade slots.
     for (const std::string mode : { "default", "cold", "held", "offset", "dense" })

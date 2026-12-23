@@ -6,6 +6,7 @@ usage () {
     echo "usage: QEMU_PLUGIN_INCLUDE=dir tools/bench-sp16.sh PLUGIN.clap [PLUGIN.clap ...]" >&2
     echo "       QEMU_PLUGIN_INCLUDE=dir tools/bench-sp16.sh --cache BASELINE.clap CANDIDATE.clap" >&2
     echo "       QEMU_PLUGIN_INCLUDE=dir tools/bench-sp16.sh --passage BASELINE.clap CANDIDATE.clap" >&2
+    echo "       QEMU_PLUGIN_INCLUDE=dir tools/bench-sp16.sh --presets BASELINE.clap CANDIDATE.clap" >&2
     exit 2
 }
 build_fixture () {
@@ -22,6 +23,48 @@ find_markers () {
 
 [ "$#" -gt 0 ] || usage
 mkdir -p build
+if [ "$1" = "--presets" ]; then
+    # Every factory sound with its 24 voices sounding and struck: the mean and the peak of each, and the same audio.
+    [ "$#" -eq 3 ] || usage
+    work=$(mktemp -d build/sp16-presets.XXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    cc -O2 -Wall -Wextra -Werror -fPIC -shared -I"${QEMU_PLUGIN_INCLUDE:-build}" tools/qemu-callback-count.c -o "$work/count.so"
+    build_fixture "$work/bench" -DREVERIE_BENCH_PRESETS
+    markers=$(find_markers "$work/bench")
+    mkdir "$work/base" "$work/cand"
+    cp -- "$2" "$work/base/Reverie.clap"
+    cp -- "$3" "$work/cand/Reverie.clap"
+    (cd "$work" && sha256sum base/Reverie.clap cand/Reverie.clap)
+    sed -n 's/^ *REVERIE_PRESET ("\([a-z0-9-]*\)",.*/\1/p' src/presets.h > "$work/keys"
+    qemu=$(command -v qemu-arm)
+    # shellcheck disable=SC2016
+    (cd "$work" && awk '{ print "base/" $1; print "cand/" $1 }' keys | xargs -P "${BENCH_JOBS:-4}" -I{} sh -c '
+        env -i FINGERPRINT_ONLY="preset-${1#*/}" "$2" -cpu cortex-a9 -L /opt/sp16/sysroot -plugin "./count.so,$3" \
+            ./bench "./${1%/*}/Reverie.clap" > "$1.txt" 2>&1 || echo "FAIL $1" >> "$1.txt"' sh {} "$qemu" "$markers")
+    failed=0
+    printf '%-18s %10s %10s %8s %10s %10s %8s\n' preset 'mean' 'cand' '%' 'peak' 'cand' '%'
+    while read -r key; do
+        # Both runs need the scene's audio hash and all 642 callbacks after the warm-up. The hashes must be equal.
+        awk -v key="$key" '
+            FNR == 1 { side = NR == 1 ? "b" : "c" }
+            $1 == "preset-" key && $2 ~ /^[[:xdigit:]]+$/ && length($2) == 16 { hash[side] = $2 }
+            /^Guest instructions per process call: average [0-9.]+, max [0-9]+ \(642 blocks\)$/ {
+                mean[side] = $7 + 0; peak[side] = $9 + 0
+            }
+            /^FAIL/ { bad = 1 }
+            END {
+                if (bad || !hash["b"] || !hash["c"] || !mean["b"] || !mean["c"]) { print key ": incomplete measurement"; exit 1 }
+                printf "%-18s %10.0f %10.0f %+7.2f%% %10d %10d %+7.2f%%%s\n", key, mean["b"], mean["c"],
+                    100 * (mean["c"] / mean["b"] - 1), peak["b"], peak["c"], 100 * (peak["c"] / peak["b"] - 1),
+                    hash["b"] == hash["c"] ? "" : "  AUDIO DIFFERS " hash["b"] " " hash["c"]
+                exit hash["b"] != hash["c"]
+            }' "$work/base/$key.txt" "$work/cand/$key.txt" || failed=$((failed + 1))
+    done < "$work/keys"
+    count=$(wc -l < "$work/keys")
+    [ "$failed" -eq 0 ] || { echo "$failed of $((count)) presets failed" >&2; exit 1; }
+    echo "$((count)) presets, equal audio"
+    exit 0
+fi
 if [ "$1" = "--cache" ] || [ "$1" = "--passage" ]; then
     [ "$#" -eq 3 ] || usage
     comparison=$1
