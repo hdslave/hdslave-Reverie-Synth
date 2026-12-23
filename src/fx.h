@@ -40,7 +40,6 @@
 #define REVERIE_PLACE_playAudition 18
 #define REVERIE_PLACE_routeMotion 19
 #define REVERIE_PLACE_renderStereoMix 20
-#define REVERIE_PLACE_groupedShortPan 21
 #define REVERIE_PLACE_renderIntoMix 22
 #define REVERIE_PLACE_fillVoicePan 23
 #define REVERIE_PLACE_voiceModulation 24

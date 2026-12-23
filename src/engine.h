@@ -599,18 +599,9 @@ public:
 
     // --- Rendering -------------------------------------------------------------------------------------------------
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-    // Shorter spans use cached pan products, and so do the last one to three samples of a longer
-    // one unless both oscillators have four streams. The rest of a longer span recomputes the
-    // gains, which may have been cached under a different host rounding mode.
-    static constexpr int longSpanFrames = 8;
-
-    // A short render since the start of this tick has already established the
-    // pan gains for every sounding voice in the current rounding mode. A fade
-    // may still have gains from a previous tick, and a note can add a fresh voice.
-    bool canReusePan (uint32_t sinceNote) const
-    {
-        return tickPos < longSpanFrames && (uint32_t) tickPos <= sinceNote && fadingSlots == 0;
-    }
+    // Spans of at least this many samples render the oscillators in groups of four samples. Shorter ones, and those of a
+    // tick with another rounding mode, use cached pan products.
+    static constexpr int groupFrames = 4;
 
     // Once a tick has started, its render coefficients and ramps are fixed. set() only
     // changes inputs for the next tick or note. Keep every publish() that would update
@@ -739,7 +730,8 @@ private:
         float width = -1.0f, home = 0.0f;
     };
     static constexpr uint8_t noPan = 0xff;
-    enum class ShortPan : uint8_t { empty, deferredNearest, ready };
+    // A tick's stream gains keep the rounding mode of its first span, also after the host changes it.
+    enum class ShortPan : uint8_t { empty, deferredNearest, nearest, otherMode };
     static_assert (2 * maxVoices <= 64);
 #endif
     // Steal fades keep the last render state without carrying the old
@@ -2378,6 +2370,7 @@ private:
                                             vmulq_lane_f32 (vld1q_f32 (raw.right + first), gain, 0) };
                 vst2q_f32 (panStorage + 2 * first, pan);
             }
+            v.shortPan = ShortPan::nearest;
         }
         else
         {
@@ -2387,8 +2380,8 @@ private:
                 panStorage[2 * i] = raw.left[i] * gain;
                 panStorage[2 * i + 1] = raw.right[i] * gain;
             }
+            v.shortPan = ShortPan::otherMode;
         }
-        v.shortPan = ShortPan::ready;
     }
 
     struct Interpolation { float32x4_t value, difference; };
@@ -2424,10 +2417,9 @@ private:
 
     // One lane per unison stream. The phase and morph advance once per sample,
     // and the four stereo contributions are still added in stream order.
-    // When pan is null the caller has checked that NEON matches the host FP mode.
-    // Short spans and the scalar fallback supply their own scaled stereo gains.
+    // Without a prepared pan the caller has checked that NEON matches the host FP mode.
     template <bool panIsPrepared = false, bool overwrite = false>
-    __attribute__((noinline)) static void renderFourStreams (VoiceRenderState& v, int oscillator, float* lr, int n, const float* pan)
+    __attribute__((noinline)) static void renderFourStreams (VoiceRenderState& v, int oscillator, float* lr, int n, [[maybe_unused]] const float* pan = nullptr)
     {
         // Only oscillator zero starts a fresh buffer in the paired mixer.
         const int o = overwrite ? 0 : oscillator;
@@ -2439,7 +2431,7 @@ private:
         float morph = v.morphNow[o];
         const float morphStep = v.morphStep[o];
         float32x4_t firstGains, lastGains;
-        if (! panIsPrepared && ! pan)
+        if constexpr (! panIsPrepared)
         {
             const float32x2_t gain = vld1_dup_f32 (v.oscGain + o);
             firstGains = vmulq_lane_f32 (vld1q_f32 (v.pan->left + first), gain, 0);
@@ -2610,41 +2602,81 @@ private:
     }
 
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-    // Keep scalar rounding and its temporary products outside the NEON kernel.
-    __attribute__((noinline, cold)) static void renderScalarPan (VoiceRenderState& v, int o, float* lr, int n)
+    // The samples a grouped oscillator writes for a span of n: whole groups of four.
+    static constexpr int groupedFrames (int n) { return (n + 3) & ~3; }
+
+    // A silent oscillator keeps its phases: only its ramp moves.
+    static void moveSilentRamp (VoiceRenderState& v, int o, int n)
     {
-        float pan[2 * maxUnison];
-        for (int j = 0; j < maxUnison; ++j)
-        {
-            pan[2 * j] = v.pan->left[o * maxUnison + j] * v.oscGain[o];
-            pan[2 * j + 1] = v.pan->right[o * maxUnison + j] * v.oscGain[o];
-        }
-        renderFourStreams<true> (v, o, lr, n, pan);
+        for (int j = 0; j < n; ++j) v.morphNow[o] += v.morphStep[o];
     }
 
-    // One, two or three unison streams of an oscillator over the whole groups of four samples in a span of n: for voice
-    // `a`, then 2 * n floats on for voice `b`. The same voice twice renders it once. The stereo mix and the morph ramp stay
-    // in registers while the streams add to them, in stream order for every sample. The gains and the ramp are scalar
-    // products and ordered scalar sums, so the host's floating-point mode rounds them as it does everywhere else. The
-    // registers are assigned by hand, because three streams take all sixteen and the compiler spilled them:
+    // The grouped kernels round the gains to nearest. Later spans of the tick then do too.
+    static bool takesNearestGains (VoiceRenderState& v)
+    {
+        if (v.shortPan == ShortPan::empty) v.shortPan = ShortPan::deferredNearest;
+        return v.shortPan != ShortPan::otherMode;
+    }
+
+    static float laneAt (float32x4_t values, int lane)
+    {
+        alignas (16) float lanes[4];
+        vst1q_f32 (lanes, values);
+        return lanes[lane];
+    }
+
+    // The unison streams of an oscillator over groups of four samples, in the unit's rounding mode. The stereo mix and the
+    // morph ramp stay in registers while the streams add to them, in stream order for every sample. The ramp is an ordered
+    // scalar sum. The registers are assigned by hand, because three streams take all sixteen and the compiler spilled them:
     //   q0 (s0-s3)   four values of the ramp         q6, q7   the shifts to the table index and to the fraction
-    //   s4-s6        left gains                      q8-q12   the four taps and the fraction
-    //   s7           the ramp's step                 q13      the table's address
-    //   s8-s10       right gains                     q14, q15 the mix
-    //   q3, q4, q5   each stream's four phases, or one stream's and its stride (q5)
-    template <int streams>
+    //   q1, q2       left and right gains            q8-q12   the four taps and the fraction
+    //   q3, q4, q5   streams' four phases            q13      the table's address
+    //                                                q14, q15 the mix
+    // Four samples' addresses, then the samples in q8. The next stream's addresses are worked out while the samples before
+    // them settle.
+#define REVERIE_ADDRESSES(phase) \
+    "vshl.u32 q9, " phase ", q6\n\t" \
+    "vshl.u32 q12, " phase ", q7\n\t" \
+    "vshl.i32 q9, q9, #3\n\t" \
+    "vadd.i32 q9, q9, q13\n\t" \
+    "vcvt.f32.u32 q12, q12, #32\n\t" \
+    "vmov %[tap0], %[tap1], d18\n\t" \
+    "vmov %[tap2], %[tap3], d19\n\t"
+#define REVERIE_SAMPLES \
+    "vld4.32 {d16[0], d18[0], d20[0], d22[0]}, [%[tap0]]\n\t" \
+    "vld4.32 {d16[1], d18[1], d20[1], d22[1]}, [%[tap1]]\n\t" \
+    "vld4.32 {d17[0], d19[0], d21[0], d23[0]}, [%[tap2]]\n\t" \
+    "vld4.32 {d17[1], d19[1], d21[1], d23[1]}, [%[tap3]]\n\t" \
+    "vsub.f32 q10, q10, q8\n\t" \
+    "vsub.f32 q11, q11, q9\n\t" \
+    "vmla.f32 q8, q10, q12\n\t" \
+    "vmla.f32 q9, q11, q12\n\t" \
+    "vmla.f32 q8, q0, q9\n\t"
+#define REVERIE_ADD(left, right) "vmla.f32 q14, q8, " left "\n\tvmla.f32 q15, q8, " right "\n\t"
+    // The first stream starts a fresh buffer or adds to the first oscillator.
+#define REVERIE_ADD_FIRST \
+    ".if %c[fresh]\n\t" \
+    "vmul.f32 q14, q8, d2[0]\n\t" \
+    "vmul.f32 q15, q8, d4[0]\n\t" \
+    ".else\n\t" \
+    REVERIE_ADD ("d2[0]", "d4[0]") \
+    ".endif\n\t"
+
+    // One to three streams, for voice `a`, then groupedFrames (n) on for voice `b`. The same voice twice renders it once.
+    //   s7   the ramp's step     q5   the third stream's phases, or a single stream's stride
+    template <int streams, bool fresh>
     __attribute__((noinline, noclone)) static void renderStreams (VoiceRenderState& a, VoiceRenderState& b, int o, float* lr, int n)
     {
         static_assert (streams >= 1 && streams <= 3 && streams <= maxUnison);
         using V = VoiceRenderState;
         const int first = o * maxUnison;
-        for (V* v = &a;; v = &b, lr += 2 * (n & 3))
+        for (V* v = &a;; v = &b)
         {
             float* const gain = v->oscGain + o; // the ramp and its step are read at their distance from it
             if (__builtin_expect (*gain <= 0.0f, false))
             {
-                for (int j = 0; j < (n & ~3); ++j) v->morphNow[o] += v->morphStep[o];
-                lr += 2 * (n & ~3);
+                moveSilentRamp (*v, o, n);
+                lr += 2 * groupedFrames (n);
             }
             else
             {
@@ -2715,110 +2747,123 @@ private:
                      : [gain] "r" (gain), [pan] "r" (v->pan->left + first), [streams] "i" (streams),
                        [morph] "i" (offsetof (V, morphNow) - offsetof (V, oscGain)), [step] "i" (offsetof (V, morphStep) - offsetof (V, oscGain)),
                        [right] "i" (offsetof (PanGains, right) - offsetof (PanGains, left)), "m" (*v), "m" (*v->pan));
-                int count = n >> 2;
                 uint32_t tap0, tap1, tap2, tap3;
-                // fourTaps and the ramp for one stream's four samples: their addresses, then the samples in q8. The second
-                // and third streams' addresses are worked out while the samples before them settle.
-#define REVERIE_ADDRESSES(phase) \
-    "vshl.u32 q9, " phase ", q6\n\t" \
-    "vshl.u32 q12, " phase ", q7\n\t" \
-    "vshl.i32 q9, q9, #3\n\t" \
-    "vadd.i32 q9, q9, q13\n\t" \
-    "vcvt.f32.u32 q12, q12, #32\n\t" \
-    "vmov %[tap0], %[tap1], d18\n\t" \
-    "vmov %[tap2], %[tap3], d19\n\t"
-#define REVERIE_SAMPLES \
-    "vld4.32 {d16[0], d18[0], d20[0], d22[0]}, [%[tap0]]\n\t" \
-    "vld4.32 {d16[1], d18[1], d20[1], d22[1]}, [%[tap1]]\n\t" \
-    "vld4.32 {d17[0], d19[0], d21[0], d23[0]}, [%[tap2]]\n\t" \
-    "vld4.32 {d17[1], d19[1], d21[1], d23[1]}, [%[tap3]]\n\t" \
-    "vsub.f32 q10, q10, q8\n\t" \
-    "vsub.f32 q11, q11, q9\n\t" \
-    "vmla.f32 q8, q10, q12\n\t" \
-    "vmla.f32 q9, q11, q12\n\t" \
-    "vmla.f32 q8, q0, q9\n\t"
-#define REVERIE_ADD(left, right) "vmla.f32 q14, q8, " left "\n\tvmla.f32 q15, q8, " right "\n\t"
-                asm volatile ("1:\n\t"
-                     "vld2.32 {d28-d31}, [%[lr]]\n\t"
-                     REVERIE_ADDRESSES ("q3") REVERIE_SAMPLES
-                     ".if %c[streams] > 1\n\t"
-                     REVERIE_ADDRESSES ("q4") REVERIE_ADD ("d2[0]", "d4[0]") REVERIE_SAMPLES
-                     ".endif\n\t"
-                     ".if %c[streams] > 2\n\t"
-                     REVERIE_ADDRESSES ("q5") REVERIE_ADD ("d2[1]", "d4[1]") REVERIE_SAMPLES
-                     ".endif\n\t"
-                     // The ramp and the phases move on while the last stream's samples settle.
-                     "vadd.f32 s0, s3, s7\n\t"
-                     ".if %c[streams] > 1\n\t"
-                     "vldmia %[strides], {d18-d23}\n\t"
-                     ".endif\n\t"
-                     "vadd.f32 s1, s0, s7\n\t"
-                     ".if %c[streams] == 1\n\t"
-                     "vadd.i32 q3, q3, q5\n\t"
-                     ".else\n\t"
-                     "vadd.i32 q3, q3, q9\n\t"
-                     "vadd.i32 q4, q4, q10\n\t"
-                     ".endif\n\t"
-                     "vadd.f32 s2, s1, s7\n\t"
-                     ".if %c[streams] > 2\n\t"
-                     "vadd.i32 q5, q5, q11\n\t"
-                     ".endif\n\t"
-                     "vadd.f32 s3, s2, s7\n\t"
-                     ".if %c[streams] == 1\n\t"
-                     REVERIE_ADD ("d2[0]", "d4[0]")
-                     ".elseif %c[streams] == 2\n\t"
-                     REVERIE_ADD ("d2[1]", "d4[1]")
-                     ".else\n\t"
-                     REVERIE_ADD ("d3[0]", "d5[0]")
-                     ".endif\n\t"
-                     "subs %[count], %[count], #1\n\t"
-                     "vst2.32 {d28-d31}, [%[lr]]!\n\t"
-                     "bne 1b"
-                     : [lr] "+r" (lr), [count] "+r" (count), "+t" (ramp), "+w" (phase0), "+w" (phase1), "+w" (phase2),
-                       [tap0] "=&r" (tap0), [tap1] "=&r" (tap1), [tap2] "=&r" (tap2), [tap3] "=&r" (tap3)
-                     : "t" (leftAndStep), "t" (right), "w" (index), "w" (fraction), "w" (seg), [strides] "r" (strides), [streams] "i" (streams)
-                     : "q8", "q9", "q10", "q11", "q12", "q14", "q15", "cc", "memory");
-#undef REVERIE_ADDRESSES
-#undef REVERIE_SAMPLES
-#undef REVERIE_ADD
-                // Lane zero is the next span's first sample.
-                uint32_t* next = phases;
-                asm ("vst1.32 {d6[0]}, [%[next]]!\n\t"
-                     ".if %c[streams] > 1\n\t"
-                     "vst1.32 {d8[0]}, [%[next]]!\n\t"
-                     ".endif\n\t"
-                     ".if %c[streams] > 2\n\t"
-                     "vst1.32 {d10[0]}, [%[next]]!\n\t"
-                     ".endif\n\t"
-                     "vstr s0, [%[gain], #%c[morph]]"
-                     : [next] "+r" (next), "+m" (*v)
-                     : "w" (phase0), "w" (phase1), "w" (phase2), "t" (ramp), [gain] "r" (gain), [streams] "i" (streams),
-                       [morph] "i" (offsetof (V, morphNow) - offsetof (V, oscGain)));
+                const int rest = n & 3;
+                // The whole groups, then one more for the samples left over: nothing reads its last ones.
+                for (bool tail = false;; tail = true)
+                {
+                    int count = tail ? 1 : n >> 2;
+                    const float32x4_t values = ramp;
+                    asm volatile ("1:\n\t"
+                         ".if ! %c[fresh]\n\t"
+                         "vld2.32 {d28-d31}, [%[lr]]\n\t"
+                         ".endif\n\t"
+                         REVERIE_ADDRESSES ("q3") REVERIE_SAMPLES
+                         ".if %c[streams] > 1\n\t"
+                         REVERIE_ADDRESSES ("q4") REVERIE_ADD_FIRST REVERIE_SAMPLES
+                         ".endif\n\t"
+                         ".if %c[streams] > 2\n\t"
+                         REVERIE_ADDRESSES ("q5") REVERIE_ADD ("d2[1]", "d4[1]") REVERIE_SAMPLES
+                         ".endif\n\t"
+                         // The ramp and the phases move on while the last stream's samples settle.
+                         "vadd.f32 s0, s3, s7\n\t"
+                         ".if %c[streams] > 1\n\t"
+                         "vldmia %[strides], {d18-d23}\n\t"
+                         ".endif\n\t"
+                         "vadd.f32 s1, s0, s7\n\t"
+                         ".if %c[streams] == 1\n\t"
+                         "vadd.i32 q3, q3, q5\n\t"
+                         ".else\n\t"
+                         "vadd.i32 q3, q3, q9\n\t"
+                         "vadd.i32 q4, q4, q10\n\t"
+                         ".endif\n\t"
+                         "vadd.f32 s2, s1, s7\n\t"
+                         ".if %c[streams] > 2\n\t"
+                         "vadd.i32 q5, q5, q11\n\t"
+                         ".endif\n\t"
+                         "vadd.f32 s3, s2, s7\n\t"
+                         ".if %c[streams] == 1\n\t"
+                         REVERIE_ADD_FIRST
+                         ".elseif %c[streams] == 2\n\t"
+                         REVERIE_ADD ("d2[1]", "d4[1]")
+                         ".else\n\t"
+                         REVERIE_ADD ("d3[0]", "d5[0]")
+                         ".endif\n\t"
+                         "subs %[count], %[count], #1\n\t"
+                         "vst2.32 {d28-d31}, [%[lr]]!\n\t"
+                         "bne 1b"
+                         : [lr] "+r" (lr), [count] "+r" (count), "+t" (ramp), "+w" (phase0), "+w" (phase1), "+w" (phase2),
+                           [tap0] "=&r" (tap0), [tap1] "=&r" (tap1), [tap2] "=&r" (tap2), [tap3] "=&r" (tap3)
+                         : "t" (leftAndStep), "t" (right), "w" (index), "w" (fraction), "w" (seg), [strides] "r" (strides), [streams] "i" (streams), [fresh] "i" (fresh)
+                         : "q8", "q9", "q10", "q11", "q12", "q14", "q15", "cc", "memory");
+                    if (tail)
+                    {
+                        v->morphNow[o] = laneAt (values, rest);
+                        for (int s = 0; s < streams; ++s) phases[s] += v->inc[first + s] * (uint32_t) rest;
+                        break;
+                    }
+                    // Lane zero is the next span's first sample.
+                    uint32_t* next = phases;
+                    asm ("vst1.32 {d6[0]}, [%[next]]!\n\t"
+                         ".if %c[streams] > 1\n\t"
+                         "vst1.32 {d8[0]}, [%[next]]!\n\t"
+                         ".endif\n\t"
+                         ".if %c[streams] > 2\n\t"
+                         "vst1.32 {d10[0]}, [%[next]]!\n\t"
+                         ".endif\n\t"
+                         "vstr s0, [%[gain], #%c[morph]]"
+                         : [next] "+r" (next), "+m" (*v)
+                         : "w" (phase0), "w" (phase1), "w" (phase2), "t" (ramp), [gain] "r" (gain), [streams] "i" (streams),
+                           [morph] "i" (offsetof (V, morphNow) - offsetof (V, oscGain)));
+                    if (rest == 0) break;
+                }
             }
             if (v == &b) return;
         }
     }
+#undef REVERIE_ADDRESSES
+#undef REVERIE_SAMPLES
+#undef REVERIE_ADD
+#undef REVERIE_ADD_FIRST
 
-    // Four streams have a kernel of their own, one sample at a time. Its products need nearest rounding.
-    static void renderFourLong (VoiceRenderState& v, int o, float* lr, int n)
-    {
-        if (v.oscGain[o] > 0.0f) renderFourStreams (v, o, lr, n & ~3, nullptr);
-        else renderStreams<1> (v, v, o, lr, n); // silent: only its ramp moves
-    }
-
-    // One oscillator over the whole groups of four samples in a span of longSpanFrames or more, for a voice pair or for the
-    // same voice twice. The samples left over go through the kernels for short spans.
-    void renderLongOscillator (VoiceRenderState& a, VoiceRenderState& b, int o, float* lr, int n)
+    // One oscillator over a span of groupFrames or more, for a voice pair or for the same voice twice. The second voice's
+    // samples begin after the first one's last group. A fresh buffer needs no clearing, and both voices have to sound.
+    template <bool fresh = false>
+    void renderOscillatorPair (VoiceRenderState& a, VoiceRenderState& b, int o, float* lr, int n)
     {
         switch (sh.unison[o])
         {
-            case 1: return renderStreams<1> (a, b, o, lr, n);
-            case 2: return renderStreams<2> (a, b, o, lr, n);
-            case 3: return renderStreams<3> (a, b, o, lr, n);
+            case 1: return renderStreams<1, fresh> (a, b, o, lr, n);
+            case 2: return renderStreams<2, fresh> (a, b, o, lr, n);
+            case 3: return renderStreams<3, fresh> (a, b, o, lr, n);
             default: break;
         }
-        renderFourLong (a, o, lr, n);
-        if (&a != &b) renderFourLong (b, o, lr + 2 * n, n);
+        for (VoiceRenderState* v = &a;; v = &b, lr += 2 * groupedFrames (n))
+        {
+            if (fresh || v->oscGain[o] > 0.0f) renderFourStreams<false, fresh> (*v, o, lr, n);
+            else moveSilentRamp (*v, o, n);
+            if (v == &b) return;
+        }
+    }
+
+    // Both oscillators of one voice over any span, into a cleared buffer.
+    template <int fixedFrames>
+    void renderVoiceOscillators (VoiceRenderState& v, float* lr, int n, uint32_t fpMode)
+    {
+        if (n >= groupFrames && fast::neonMatchesScalar (fpMode) && takesNearestGains (v))
+            for (int o = 0; o < 2; ++o) renderOscillatorPair (v, v, o, lr, n);
+        else
+        {
+            float* const shortPan = shortPanStorage[v.shortPanSlot];
+            if (v.shortPan <= ShortPan::deferredNearest) prepareShortPan (v, shortPan, fpMode);
+            for (int o = 0; o < 2; ++o)
+            {
+                if (sh.unison[o] == maxUnison && v.oscGain[o] > 0.0f)
+                    renderFourStreams<true> (v, o, lr, n, shortPan + 2 * o * maxUnison);
+                else
+                    renderOscillator<fixedFrames> (v, o, lr, n, shortPan);
+            }
+        }
     }
 #endif
 
@@ -2834,27 +2879,7 @@ private:
         alignas (16) float lr[2 * (fixedFrames != 0 ? fixedFrames : tickSize)] {};
 #endif
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        const int grouped = n >= longSpanFrames ? n & ~3 : 0;
-        if (grouped != 0)
-            for (int o = 0; o < 2; ++o)
-            {
-                if (sh.unison[o] == maxUnison && v.oscGain[o] > 0.0f && ! fast::neonMatchesScalar (mix.fpMode))
-                    renderScalarPan (v, o, lr, grouped);
-                else
-                    renderLongOscillator (v, v, o, lr, n);
-            }
-        if (const int rest = n - grouped; rest != 0)
-        {
-            float* const shortPan = shortPanStorage[v.shortPanSlot];
-            if (v.shortPan != ShortPan::ready) prepareShortPan (v, shortPan, mix.fpMode);
-            for (int o = 0; o < 2; ++o)
-            {
-                if (sh.unison[o] == maxUnison && v.oscGain[o] > 0.0f)
-                    renderFourStreams<true> (v, o, lr + 2 * grouped, rest, shortPan + 2 * o * maxUnison);
-                else
-                    renderOscillator<fixedFrames> (v, o, lr + 2 * grouped, rest, shortPan);
-            }
-        }
+        renderVoiceOscillators<fixedFrames> (v, lr, n, mix.fpMode);
 #else
         for (int o = 0; o < 2; ++o) renderOscillator<fixedFrames> (v, o, lr, n);
 #endif
@@ -2936,48 +2961,12 @@ private:
         voice.ampNow = std::max (0.0f, vget_lane_f32 (gain, 0));
     }
 
-    REVERIE_AUDIO_CODE (groupedShortPan) __attribute__((noinline)) const float* groupedShortPan (VoiceRenderState& voice, uint32_t fpMode)
-    {
-        if (voice.shortPan != ShortPan::ready && sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
-            && voice.oscGain[0] > 0.0f && voice.oscGain[1] > 0.0f)
-        {
-            // This mixer already runs in nearest, flush-to-zero mode. A later short span
-            // can materialize these products even if the host changes its rounding mode.
-            voice.shortPan = ShortPan::deferredNearest;
-            return nullptr;
-        }
-        float* pan = shortPanStorage[voice.shortPanSlot];
-        if (voice.shortPan != ShortPan::ready) prepareShortPan (voice, pan, fpMode);
-        return pan;
-    }
-
-    void renderGroupedOscillators (VoiceRenderState& voice, float* lr, int n, uint32_t fpMode)
-    {
-        if (sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
-            && voice.oscGain[0] > 0.0f && voice.oscGain[1] > 0.0f)
-        {
-            const float* pan = n < longSpanFrames ? groupedShortPan (voice, fpMode) : nullptr;
-            renderFourStreams (voice, 0, lr, n, pan);
-            renderFourStreams (voice, 1, lr, n, pan ? pan + 2 * maxUnison : nullptr);
-            return;
-        }
-        if (n >= longSpanFrames)
-        {
-            for (int o = 0; o < 2; ++o) renderLongOscillator (voice, voice, o, lr, n);
-            lr += 2 * (n & ~3), n &= 3;
-            if (n == 0) return;
-        }
-        const float* pan = groupedShortPan (voice, fpMode);
-        for (int o = 0; o < 2; ++o)
-            renderOscillator<0> (voice, o, lr, n, pan);
-    }
-
     // Never cloned: a copy specialized for renderByVoice's whole ticks would share this placed section, which GCC refuses.
     REVERIE_AUDIO_CODE (renderIntoMix) __attribute__((noinline, noclone)) void renderIntoMix (VoiceRenderState& voice, float* output, float* air, uint32_t fpMode, int n)
     {
         alignas (16) float lr[2 * tickSize];
         fast::clear (lr, 2 * tickSize);
-        renderGroupedOscillators (voice, lr, n, fpMode);
+        renderVoiceOscillators<0> (voice, lr, n, fpMode);
         switch (voice.filterMode)
         {
             case Filter::lp24: filterIntoMix<Filter::lp24> (voice, lr, output, fpMode, n); break;
@@ -3002,21 +2991,6 @@ private:
             b = { vget_high_f32 (s1), vget_high_f32 (s2) };
         }
 
-        static Coefficients join (const StereoSvf::Coefficients& a, const StereoSvf::Coefficients& b)
-        {
-            return { vcombine_f32 (a.a1, b.a1), vcombine_f32 (a.a2, b.a2), vcombine_f32 (a.a3, b.a3) };
-        }
-
-        float32x4_t step (float32x4_t x, const Coefficients& c)
-        {
-            const float32x4_t v3 = vsubq_f32 (x, s2);
-            const float32x4_t v1 = vmlaq_f32 (vmulq_f32 (s1, c.a1), v3, c.a2);
-            const float32x4_t v2 = vmlaq_f32 (vmlaq_f32 (s2, s1, c.a2), v3, c.a3);
-            s1 = vsubq_f32 (vaddq_f32 (v1, v1), s1);
-            s2 = vsubq_f32 (vaddq_f32 (v2, v2), s2);
-            return v2;
-        }
-
         // The band output in v1, with the low-pass one returned.
         float32x4_t step (float32x4_t x, const Coefficients& c, float32x4_t& v1)
         {
@@ -3029,8 +3003,131 @@ private:
         }
     };
 
+    // LP 12, or both stages of LP 24, over two voices into the mix: PairSvf::step, two samples a turn. A next state is
+    // 2 * v1 - s1, a doubling and a subtraction, but s1 - 2 * v1 is one instruction and gives it negated. So the first
+    // sample of a turn leaves every state negated. The second one adds s2 to its input in place of subtracting it, and its
+    // v1 and output come out negated, which turns the states back. The second stage takes the negated input with its own
+    // negated states as it stands. Rounding to nearest is symmetric, so only the sign of a zero can differ, and the mix
+    // drops it: it starts at +0 and stays there when a zero of either sign is added.
+    // The registers are assigned by hand, because two stages take all sixteen and the compiler spilled them:
+    //   d0, d1       the two gains and their steps          q8, q9    the first stage's states
+    //   d2           two                                    q10, q11  the second stage's
+    //   q2, q4, q3   LP 24's first stage: a1, a2, a3        q12-q14   the input, v1 and v2
+    //   q5-q7        the resonant stage                     q15       two samples of the mix
+    template <bool twoStages>
+    __attribute__((always_inline)) static inline void lowPassPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, uint32_t fpMode, int n)
+    {
+        using V = VoiceRenderState;
+        if constexpr (twoStages)
+        {
+            // The host changed its rounding or flush mode after control() or during the steal fade.
+            for (V* v : { &a, &b })
+                if (__builtin_expect (v->filterFpMode != fpMode, false))
+                    v->firstA1 = vget_lane_f32 (firstStageForMode (v->cutoffOrDamping).a1, 0), v->filterFpMode = (uint8_t) fpMode;
+        }
+        // Each load takes neighbouring members of one voice into its half of their registers.
+        static_assert (offsetof (V, ampStep) == offsetof (V, ampNow) + 4 && offsetof (V, cutoffOrDamping) == offsetof (V, firstA1) + 4
+                       && offsetof (V, a2) == offsetof (V, a1) + 4 && offsetof (V, a3) == offsetof (V, a1) + 8);
+        register float32x4_t gains asm ("q0");
+        register float32x4_t a1 asm ("q2");
+        register float32x4_t a2 asm ("q4");
+        register float32x4_t a3 asm ("q3");
+        register float32x4_t b1 asm ("q5");
+        register float32x4_t b2 asm ("q6");
+        register float32x4_t b3 asm ("q7");
+        asm ("vld2.32 {d0[0], d1[0]}, [%[ampA]]\n\t"
+             "vld2.32 {d0[1], d1[1]}, [%[ampB]]\n\t"
+             "vld3.32 {d10[], d12[], d14[]}, [%[resonantA]]\n\t"
+             "vld3.32 {d11[], d13[], d15[]}, [%[resonantB]]\n\t"
+             ".if %c[twoStages]\n\t"
+             "vld2.32 {d4[], d6[]}, [%[firstA]]\n\t"
+             "vld2.32 {d5[], d7[]}, [%[firstB]]\n\t"
+             "vmul.f32 q4, q2, q3\n\t"
+             "vmul.f32 q3, q4, q3\n\t"
+             ".endif"
+             : "=&w" (gains), "=&w" (a1), "=&w" (a2), "=&w" (a3), "=&w" (b1), "=&w" (b2), "=&w" (b3)
+             : [ampA] "r" (&a.ampNow), [ampB] "r" (&b.ampNow), [resonantA] "r" (&a.a1), [resonantB] "r" (&b.a1),
+               [firstA] "r" (&a.firstA1), [firstB] "r" (&b.firstA1), [twoStages] "i" (twoStages), "m" (a), "m" (b));
+        register float32x4_t s1 asm ("q8") = vcombine_f32 (a.filterState[0].s1, b.filterState[0].s1);
+        register float32x4_t s2 asm ("q9") = vcombine_f32 (a.filterState[0].s2, b.filterState[0].s2);
+        register float32x4_t t1 asm ("q10") = vcombine_f32 (a.filterState[1].s1, b.filterState[1].s1);
+        register float32x4_t t2 asm ("q11") = vcombine_f32 (a.filterState[1].s2, b.filterState[1].s2);
+        register float32x2_t two asm ("d2") = vdup_n_f32 (2.0f);
+        // One sample into `out`. `enter` and `add` carry the sign of the first stage's states.
+#define REVERIE_LOW_PASS(enter, add, a1, a2, a3) \
+    "vld1.32 {d24}, [%[lrA] :64]!\n\t" \
+    "vld1.32 {d25}, [%[lrB] :64]!\n\t" \
+    "vmul.f32 q13, q8, " a1 "\n\t" \
+    enter " q12, q12, q9\n\t" \
+    "vmov q14, q9\n\t" \
+    add " q13, q12, " a2 "\n\t" \
+    "vmla.f32 q14, q8, " a2 "\n\t" \
+    add " q14, q12, " a3 "\n\t" \
+    "vmls.f32 q8, q13, d2[0]\n\t"
+        // The first voice adds to the mix before the second, as in the planar mixer.
+#define REVERIE_SAMPLE(enter, add, out) \
+    ".if %c[twoStages]\n\t" \
+    REVERIE_LOW_PASS (enter, add, "q2", "q4", "q3") \
+    "vmul.f32 q13, q10, q5\n\t" \
+    "vmls.f32 q9, q14, d2[0]\n\t" \
+    "vsub.f32 q14, q14, q11\n\t" \
+    "vmov q12, q11\n\t" \
+    "vmla.f32 q13, q14, q6\n\t" \
+    "vmla.f32 q12, q10, q6\n\t" \
+    "vmla.f32 q12, q14, q7\n\t" \
+    "vmls.f32 q10, q13, d2[0]\n\t" \
+    "vmls.f32 q11, q12, d2[0]\n\t" \
+    add " " out ", d24, d0[0]\n\t" \
+    add " " out ", d25, d0[1]\n\t" \
+    ".else\n\t" \
+    REVERIE_LOW_PASS (enter, add, "q5", "q6", "q7") \
+    "vmls.f32 q9, q14, d2[0]\n\t" \
+    add " " out ", d28, d0[0]\n\t" \
+    add " " out ", d29, d0[1]\n\t" \
+    ".endif\n\t" \
+    "vadd.f32 d0, d0, d1\n\t"
+        asm volatile ("subs %[n], %[n], #2\n\t"
+             "blt 2f\n\t"
+             "1:\n\t"
+             "vld1.32 {d30, d31}, [%[mix]]\n\t"
+             "subs %[n], %[n], #2\n\t"
+             REVERIE_SAMPLE ("vsub.f32", "vmla.f32", "d30")
+             REVERIE_SAMPLE ("vadd.f32", "vmls.f32", "d31")
+             "vst1.32 {d30, d31}, [%[mix]]!\n\t"
+             "bge 1b\n\t"
+             "2:\n\t"
+             "tst %[n], #1\n\t"
+             "beq 3f\n\t"
+             // An odd last sample leaves the states negated.
+             "vld1.32 {d30}, [%[mix]]\n\t"
+             REVERIE_SAMPLE ("vsub.f32", "vmla.f32", "d30")
+             "vst1.32 {d30}, [%[mix]]\n\t"
+             "vneg.f32 q8, q8\n\t"
+             "vneg.f32 q9, q9\n\t"
+             "vneg.f32 q10, q10\n\t"
+             "vneg.f32 q11, q11\n\t"
+             "3:"
+             : [lrA] "+r" (lrA), [lrB] "+r" (lrB), [mix] "+r" (mix), [n] "+r" (n), "+w" (gains), "+w" (s1), "+w" (s2), "+w" (t1), "+w" (t2)
+             : "w" (two), "w" (a1), "w" (a2), "w" (a3), "w" (b1), "w" (b2), "w" (b3), [twoStages] "i" (twoStages)
+             : "q12", "q13", "q14", "q15", "cc", "memory");
+#undef REVERIE_SAMPLE
+#undef REVERIE_LOW_PASS
+        a.filterState[0].s1 = vget_low_f32 (s1), a.filterState[0].s2 = vget_low_f32 (s2);
+        b.filterState[0].s1 = vget_high_f32 (s1), b.filterState[0].s2 = vget_high_f32 (s2);
+        if constexpr (twoStages)
+        {
+            a.filterState[1].s1 = vget_low_f32 (t1), a.filterState[1].s2 = vget_low_f32 (t2);
+            b.filterState[1].s1 = vget_high_f32 (t1), b.filterState[1].s2 = vget_high_f32 (t2);
+        }
+        // Match max(0, value), including +0 for a negative zero or unordered value.
+        const float32x2_t gain = vget_low_f32 (gains), zero = vdup_n_f32 (0.0f);
+        const float32x2_t left = vbsl_f32 (fast::greaterThan (gain, zero), gain, zero);
+        vst1_lane_f32 (&a.ampNow, left, 0);
+        vst1_lane_f32 (&b.ampNow, left, 1);
+    }
+
     template <int mode>
-    static void filterPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, uint32_t fpMode, int n)
+    static void filterPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, int n)
     {
         const auto pairDup = [] (const float& va, const float& vb)
         {
@@ -3041,26 +3138,10 @@ private:
             return pair;
         };
         const PairSvf::Coefficients resonant { pairDup (a.a1, b.a1), pairDup (a.a2, b.a2), pairDup (a.a3, b.a3) };
-        auto firstCoefficients = resonant;
-        constexpr bool twoStages = mode == Filter::lp24;
-        if constexpr (twoStages)
-        {
-            // This paired mixer is entered only with nearest rounding and FZ.
-            if (__builtin_expect (a.filterFpMode == fpMode && b.filterFpMode == fpMode, true))
-            {
-                const float32x4_t c1 = pairDup (a.firstA1, b.firstA1);
-                const float32x4_t g = pairDup (a.cutoffOrDamping, b.cutoffOrDamping);
-                const float32x4_t c2 = vmulq_f32 (c1, g);
-                firstCoefficients = { c1, c2, vmulq_f32 (c2, g) };
-            }
-            else firstCoefficients = PairSvf::join (firstStage (a, fpMode), firstStage (b, fpMode));
-        }
         PairSvf first (a.filterState[0], b.filterState[0]);
-        PairSvf second (a.filterState[1], b.filterState[1]);
         float32x4_t gain = pairDup (a.ampNow, b.ampNow);
         const float32x4_t step = pairDup (a.ampStep, b.ampStep);
-        [[maybe_unused]] float32x4_t k;
-        if constexpr (mode == Filter::bp || mode == Filter::hp) k = pairDup (a.cutoffOrDamping, b.cutoffOrDamping);
+        const float32x4_t k = pairDup (a.cutoffOrDamping, b.cutoffOrDamping);
         const float* pA = lrA;
         const float* pB = lrB;
         float* pair = mix;
@@ -3072,39 +3153,10 @@ private:
                  "vld1.32 {%f0}, [%2 :64]!"
                  : "=w" (x), "+r" (pA), "+r" (pB)
                  : "m" (*reinterpret_cast<const Buffer*> (lrA)), "m" (*reinterpret_cast<const Buffer*> (lrB)));
-            float32x4_t y;
-            if constexpr (mode == Filter::lp24)
-            {
-                // Both stages of PairSvf::step in place. Their states, coefficients and gain leave four registers, one
-                // more than this takes. The compiler's order spilled a coefficient.
-                float32x4_t v1, v2;
-#define REVERIE_LOW_PASS(in, out, s1, s2, a1, a2, a3) \
-    "vmul.f32 %q[v1], %q[" s1 "], %q[" a1 "]\n\t" \
-    "vsub.f32 %q[" in "], %q[" in "], %q[" s2 "]\n\t" \
-    "vmov %q[" out "], %q[" s2 "]\n\t" \
-    "vmla.f32 %q[v1], %q[" in "], %q[" a2 "]\n\t" \
-    "vmla.f32 %q[" out "], %q[" s1 "], %q[" a2 "]\n\t" \
-    "vadd.f32 %q[v1], %q[v1], %q[v1]\n\t" \
-    "vmla.f32 %q[" out "], %q[" in "], %q[" a3 "]\n\t" \
-    "vsub.f32 %q[" s1 "], %q[v1], %q[" s1 "]\n\t" \
-    "vadd.f32 %q[v1], %q[" out "], %q[" out "]\n\t" \
-    "vsub.f32 %q[" s2 "], %q[v1], %q[" s2 "]\n\t"
-                asm (REVERIE_LOW_PASS ("x", "v2", "s1", "s2", "a1", "a2", "a3") REVERIE_LOW_PASS ("v2", "x", "t1", "t2", "b1", "b2", "b3")
-                     : [x] "+&w" (x), [v1] "=&w" (v1), [v2] "=&w" (v2), [s1] "+&w" (first.s1), [s2] "+&w" (first.s2),
-                       [t1] "+&w" (second.s1), [t2] "+&w" (second.s2)
-                     : [a1] "w" (firstCoefficients.a1), [a2] "w" (firstCoefficients.a2), [a3] "w" (firstCoefficients.a3),
-                       [b1] "w" (resonant.a1), [b2] "w" (resonant.a2), [b3] "w" (resonant.a3));
-#undef REVERIE_LOW_PASS
-                y = x;
-            }
-            else if constexpr (mode == Filter::lp12) y = first.step (x, firstCoefficients);
-            else
-            {
-                float32x4_t v1;
-                const float32x4_t v2 = first.step (x, firstCoefficients, v1);
-                const float32x4_t band = vmulq_f32 (v1, k);
-                y = mode == Filter::bp ? band : vsubq_f32 (vsubq_f32 (x, band), v2);
-            }
+            float32x4_t v1;
+            const float32x4_t v2 = first.step (x, resonant, v1);
+            const float32x4_t band = vmulq_f32 (v1, k);
+            const float32x4_t y = mode == Filter::bp ? band : vsubq_f32 (vsubq_f32 (x, band), v2);
             // Add the first voice before the second, as in the planar mixer.
             const float32x2_t withA = vmla_f32 (vld1_f32 (pair), vget_low_f32 (y), vget_low_f32 (gain));
             vst1_f32 (pair, vmla_f32 (withA, vget_high_f32 (y), vget_high_f32 (gain)));
@@ -3112,7 +3164,6 @@ private:
             gain = vaddq_f32 (gain, step);
         }
         first.store (a.filterState[0], b.filterState[0]);
-        if constexpr (twoStages) second.store (a.filterState[1], b.filterState[1]);
         // Match max(0, value), including +0 for a negative zero or unordered value.
         const float32x4_t zero = vdupq_n_f32 (0.0f);
         gain = vbslq_f32 (fast::greaterThan (gain, zero), gain, zero);
@@ -3121,10 +3172,10 @@ private:
     }
 
     // Outside renderPairIntoMix, whose placed code the two low-pass loops fill.
-    __attribute__((noinline)) static void filterOtherPair (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, uint32_t fpMode, int n)
+    __attribute__((noinline)) static void filterOtherPair (VoiceRenderState& a, VoiceRenderState& b, const float* lrA, const float* lrB, float* mix, int n)
     {
-        if (a.filterMode == Filter::bp) filterPairIntoMix<Filter::bp> (a, b, lrA, lrB, mix, fpMode, n);
-        else filterPairIntoMix<Filter::hp> (a, b, lrA, lrB, mix, fpMode, n);
+        if (a.filterMode == Filter::bp) filterPairIntoMix<Filter::bp> (a, b, lrA, lrB, mix, n);
+        else filterPairIntoMix<Filter::hp> (a, b, lrA, lrB, mix, n);
     }
 
     static void mixPairAir (VoiceRenderState& a, VoiceRenderState& b, float* air, int n)
@@ -3173,48 +3224,24 @@ private:
     REVERIE_AUDIO_CODE (renderPairIntoMix) __attribute__((noinline, noclone)) void renderPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, float* output, float* air, uint32_t fpMode, int n)
     {
         alignas (32) float lrA[4 * tickSize];
-        // A chord or automation event can split a tick after any sample.
-        float* const lrB = lrA + 2 * n;
+        // A chord or automation event can split a tick after any sample. The second voice begins after the first one's
+        // last group of four.
+        float* const lrB = lrA + 2 * groupedFrames (n);
         // Render each oscillator for both voices while its wavetable data is still warm.
-        if (sh.unison[0] == maxUnison && sh.unison[1] == maxUnison
-            && a.oscGain[0] > 0.0f && a.oscGain[1] > 0.0f && b.oscGain[0] > 0.0f && b.oscGain[1] > 0.0f)
-        {
-            const float* panA = n < longSpanFrames ? groupedShortPan (a, fpMode) : nullptr;
-            const float* panB = n < longSpanFrames ? groupedShortPan (b, fpMode) : nullptr;
-            renderFourStreams<false, true> (a, 0, lrA, n, panA);
-            renderFourStreams<false, true> (b, 0, lrB, n, panB);
-            renderFourStreams<false, false> (a, 1, lrA, n, panA ? panA + 2 * maxUnison : nullptr);
-            renderFourStreams<false, false> (b, 1, lrB, n, panB ? panB + 2 * maxUnison : nullptr);
-        }
+        if (a.oscGain[0] > 0.0f && b.oscGain[0] > 0.0f)
+            renderOscillatorPair<true> (a, b, 0, lrA, n);
         else
         {
-            // Each frame uses four floats across the two voices. Clear eight frames at a time
-            // with four cache-line stores. A partial group stays inside this private scratch
-            // buffer. The second voice still begins immediately after the first.
-            static_assert (tickSize % 8 == 0);
-            float32x4_t zero = vdupq_n_f32 (0.0f);
-            asm ("" : "+w" (zero)); // Keep one zero vector for both halves of each store.
-            const float32x4x2_t pair = { zero, zero };
-            float* out = lrA;
-            using Eight = float[8];
-            for (int j = 0; j < n; j += 8)
-                for (int i = 0; i < 4; ++i)
-                    asm ("vst1.32 %h2, [%0]!" : "+r" (out), "=m" (*reinterpret_cast<Eight*> (out)) : "w" (pair));
-            const int grouped = n >= longSpanFrames ? n & ~3 : 0;
-            if (grouped != 0)
-                for (int o = 0; o < 2; ++o) renderLongOscillator (a, b, o, lrA, n);
-            if (grouped != n)
-            {
-                renderGroupedOscillators (a, lrA + 2 * grouped, n - grouped, fpMode);
-                renderGroupedOscillators (b, lrB + 2 * grouped, n - grouped, fpMode);
-            }
+            fast::clear (lrA, 4 * groupedFrames (n));
+            renderOscillatorPair (a, b, 0, lrA, n);
         }
+        renderOscillatorPair (a, b, 1, lrA, n);
         if (a.filterMode == Filter::lp24)
-            filterPairIntoMix<Filter::lp24> (a, b, lrA, lrB, output, fpMode, n);
+            lowPassPairIntoMix<true> (a, b, lrA, lrB, output, fpMode, n);
         else if (a.filterMode == Filter::lp12)
-            filterPairIntoMix<Filter::lp12> (a, b, lrA, lrB, output, fpMode, n);
+            lowPassPairIntoMix<false> (a, b, lrA, lrB, output, fpMode, n);
         else
-            filterOtherPair (a, b, lrA, lrB, output, fpMode, n);
+            filterOtherPair (a, b, lrA, lrB, output, n);
         mixPairAir (a, b, air, n);
     }
 
@@ -3230,7 +3257,7 @@ private:
         {
             if (pending != nullptr)
             {
-                if (pending->filterMode == voice.filterMode)
+                if (pending->filterMode == voice.filterMode && takesNearestGains (*pending) && takesNearestGains (voice))
                 {
                     renderPairIntoMix (*pending, voice, output, air, fpMode, n);
                     pending = nullptr;

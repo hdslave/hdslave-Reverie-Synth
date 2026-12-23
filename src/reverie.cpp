@@ -955,9 +955,6 @@ REVERIE_AUDIO_CODE (pluginProcess) clap_process_status pluginProcess (const clap
     const auto* in = process->in_events;
     const uint32_t count = in != nullptr ? in->size (in) : 0;
     uint32_t at = 0;
-#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-    uint32_t lastBoundary = 0;
-#endif
     for (uint32_t i = 0; i < count; ++i)
     {
         const auto* e = in->get (in, i);
@@ -969,19 +966,8 @@ REVERIE_AUDIO_CODE (pluginProcess) clap_process_status pluginProcess (const clap
             if (at != 0 && e->space_id == CLAP_CORE_EVENT_SPACE_ID && e->type == CLAP_EVENT_PARAM_VALUE
                 && p.engine.canBatchParameter (time - at))
             {
-                // Reuse an established pan for the rest of the tick. Otherwise
-                // only combine spans that stay on the short-pan path.
-                bool reuse = p.engine.canReusePan (at - lastBoundary);
-                if (! reuse && time - at < 4)
-                {
-                    const uint32_t next = i + 1 < count ? std::min (in->get (in, i + 1)->time, frames) : frames;
-                    reuse = next - at < Engine::longSpanFrames;
-                }
-                if (reuse)
-                {
-                    handle (p, e);
-                    continue;
-                }
+                handle (p, e);
+                continue;
             }
 #endif
 #ifdef REVERIE_SP16
@@ -990,10 +976,6 @@ REVERIE_AUDIO_CODE (pluginProcess) clap_process_status pluginProcess (const clap
             p.engine.render (left + at, right + at, time - at);
             at = time;
         }
-#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        if (e->space_id != CLAP_CORE_EVENT_SPACE_ID || e->type != CLAP_EVENT_PARAM_VALUE)
-            lastBoundary = at;
-#endif
         handle (p, e);
     }
     if (at < frames)
