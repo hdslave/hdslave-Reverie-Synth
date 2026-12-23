@@ -24,7 +24,7 @@ sed -e 's@\[Back to the project README\](\.\./\.\./\.\./README\.md)@[Back to the
 
 cp "$2" "$stage/Reverie.clap"
 # licenses/MIT-melodee-screen.txt covers a header that the SP-16 build does not compile.
-for license in GCC-runtime-exception GPL-3.0 MIT-freesp16-sdk OFL-barlow; do
+for license in GCC-runtime-exception GPL-3.0 MIT-freesp16-sdk MIT-sp16plugins OFL-barlow; do
     cp "$repo/licenses/$license.txt" "$stage/docs/licenses/"
 done
 cp "$repo/LICENSE.txt" "$stage/docs/licenses/LICENSE-hdslave-plugin.txt"
