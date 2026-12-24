@@ -27,7 +27,17 @@
 
 namespace reverie
 {
+#ifdef REVERIE_SP16
+// Every voice costs the unit's audio thread the same, heard or not, and the long releases kept 24 of them busy.
+constexpr int maxVoices = 16;
+// A stolen voice fades over this many control ticks (5.8 ms at 44.1 kHz): with fewer voices, tails are taken while they
+// are louder. A fade costs as much as a voice, so past `longFades` at once the next ones take the short fade.
+constexpr int stealTicks = 16, longFades = 8;
+#else
 constexpr int maxVoices = 24;
+constexpr int stealTicks = 2, longFades = maxVoices;
+#endif
+constexpr int shortStealTicks = 2;
 constexpr int maxUnison = 4;
 constexpr int maxStreams = 2 * maxUnison;
 constexpr float outputGain = 2.15f; // a note's level before the chord's 1 / sqrt (notes): a full chord near -19 dBFS RMS
@@ -241,7 +251,7 @@ public:
         std::fill_n (panRefs, 2 * maxVoices, uint8_t (0));
         freePans = ~uint64_t (0) >> (64 - 2 * maxVoices);
 #endif
-        fadingSlots = fadesNextTick = fadesFollowingTick = 0;
+        fadingSlots = 0;
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         aheadLeft = 0, byVoiceAfter = 0;
 #endif
@@ -933,8 +943,8 @@ private:
     alignas (16) float shortPanStorage[2 * maxVoices][2 * maxStreams] {};
 #endif
     uint32_t fadingSlots = 0;
-    // A steal on a tick boundary survives two tick updates. A mid-tick steal survives one.
-    uint32_t fadesNextTick = 0, fadesFollowingTick = 0;
+    // The control ticks each busy slot has yet to start. Its fade ends with the last of them.
+    uint8_t fadeTicksLeft[maxVoices] {};
     static_assert (maxVoices <= 32, "a bit a slot");
     uint32_t noise = 0x1234567u;
     float airLp[2] {}, airHp[2] {};
@@ -1348,9 +1358,9 @@ private:
     }
 #endif
 
-    // A stolen voice's sound, ramped to silence by the end of the next tick, in a free slot (a busy one is never
-    // taken: with all of them fading, the voice stops at once). On a tick's first sample that tick has yet to run and
-    // count down: the ramp is 32 samples, over it and the next.
+    // A stolen voice's sound, ramped to silence in a free slot (a busy one is never taken: with all of them fading, the
+    // voice stops at once). The ramp ends with a control tick: this one counts as the first, also on its first sample,
+    // where it has yet to run and count down.
     void fadeOut (Voice& v)
     {
         constexpr uint32_t all = maxVoices == 32 ? ~0u : (1u << maxVoices) - 1u;
@@ -1369,14 +1379,14 @@ private:
 #else
         f = v;
 #endif
-        const float samples = (float) (2 * tickSize - tickPos);
+        const int ticks = __builtin_popcount (fadingSlots) < longFades ? stealTicks : shortStealTicks;
+        const float samples = (float) (ticks * tickSize - tickPos);
         f.ampStep = -v.ampNow / samples;
         f.airStep = -v.airNow / samples;
         f.morphStep[0] = f.morphStep[1] = 0.0f;
         const uint32_t bit = 1u << slot;
         fadingSlots |= bit;
-        fadesNextTick |= bit;
-        if (tickPos == 0) fadesFollowingTick |= bit;
+        fadeTicksLeft[slot] = (uint8_t) (tickPos == 0 ? ticks : ticks - 1);
     }
 
     void start (Voice& v, int key, uint32_t group, int note, float vel, float gain, int index, int size, bool isBass, int wait, bool latching,
@@ -1486,9 +1496,12 @@ private:
             if (ticks < 0) byVoiceAfter = now + frames; // a voice may end: tick by tick for the rest of this span
         }
 #endif
-        fadingSlots = fadesNextTick;
-        fadesNextTick = fadesFollowingTick;
-        fadesFollowingTick = 0;
+        for (uint32_t m = fadingSlots; m != 0; m &= m - 1)
+        {
+            uint8_t& ticksLeft = fadeTicksLeft[__builtin_ctz (m)];
+            if (ticksLeft == 0) fadingSlots &= ~(m & -m);
+            else --ticksLeft;
+        }
         // Asleep (nothing sounds, the tails are gone): the knobs go straight to their values and the clocks run on.
         if (! fxAwake && activeCount == 0)
         {
@@ -3396,13 +3409,16 @@ private:
         if (count < byVoiceMinimum) return -1;
 
         // Each tick's clocks, steal fades and newest voice, as tick() works them out.
-        // Fades survive at most two ticks (fadesNextTick, then fadesFollowingTick).
         double clocks[byVoiceTicks];
-        const uint32_t fades0 = fadesNextTick;
-        const uint32_t fades1 = ticks > 1 ? fadesFollowingTick : 0;
-        fadingSlots = ticks > 2 ? 0 : (ticks == 2 ? fadesFollowingTick : fadesNextTick);
-        fadesNextTick = ticks == 1 ? fadesFollowingTick : 0;
-        fadesFollowingTick = 0;
+        uint32_t fades[byVoiceTicks] {};
+        for (uint32_t m = fadingSlots; m != 0; m &= m - 1)
+        {
+            uint8_t& ticksLeft = fadeTicksLeft[__builtin_ctz (m)];
+            const int sounds = std::min<int> (ticksLeft, ticks);
+            for (int t = 0; t < sounds; ++t) fades[t] |= m & -m;
+            ticksLeft = (uint8_t) (ticksLeft - sounds);
+        }
+        fadingSlots = fades[ticks - 1];
         const Voice* newest[byVoiceTicks];
         alignas (32) MotionCache later[byVoiceTicks - 1];
         const bool staticMotion = sh.depth == 0.0f;
@@ -3551,12 +3567,11 @@ private:
                 }
             }
         }
-        const uint32_t anyFade = fades0 | fades1;
-        if (anyFade != 0)
+        if (fades[0] != 0) // a slot that sounds in a later tick sounds in the first
         {
-            const uint32_t fades[2] = { fades0, fades1 };
-            const int fadeTicks = fades1 != 0 ? 2 : 1;
-            for (uint32_t m = anyFade; m != 0;)
+            int fadeTicks = 1;
+            while (fadeTicks < ticks && fades[fadeTicks] != 0) ++fadeTicks;
+            for (uint32_t m = fades[0]; m != 0;)
             {
                 const uint32_t bitA = m & -m;
                 m &= m - 1;

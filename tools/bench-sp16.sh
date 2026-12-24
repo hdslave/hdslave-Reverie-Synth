@@ -24,7 +24,7 @@ find_markers () {
 [ "$#" -gt 0 ] || usage
 mkdir -p build
 if [ "$1" = "--presets" ]; then
-    # Every factory sound with its 24 voices sounding and struck: the mean and the peak of each, and the same audio.
+    # Every factory sound with all its voices sounding and struck: the mean and the peak of each, and the same audio.
     [ "$#" -eq 3 ] || usage
     work=$(mktemp -d build/sp16-presets.XXXXXX)
     trap 'rm -rf "$work"' EXIT
@@ -77,7 +77,7 @@ if [ "$1" = "--cache" ] || [ "$1" = "--passage" ]; then
         cc -O2 -Wall -Wextra -Werror -fPIC -shared -DREVERIE_BENCH_PASSAGE -I"${QEMU_PLUGIN_INCLUDE:-build}" \
             tools/qemu-callback-count.c -o "$work/count.so"
         build_fixture "$work/bench" -DREVERIE_BENCH_PASSAGE
-        echo 'extended-chords fc2f083db7ad5d9c' > "$work/expected.txt"
+        echo 'extended-chords f69dc8f07d5fc4ea' > "$work/expected.txt"
     else
         cc -O2 -Wall -Wextra -Werror -fPIC -shared -I"${QEMU_PLUGIN_INCLUDE:-build}" tools/qemu-callback-cache.c -o "$work/cache.so"
         build_fixture "$work/bench"
@@ -96,7 +96,7 @@ if [ "$1" = "--cache" ] || [ "$1" = "--passage" ]; then
                 }
             cat "$work/report"
             awk '
-                $0 == "extended-chords fc2f083db7ad5d9c" { hashes++ }
+                $0 == "extended-chords f69dc8f07d5fc4ea" { hashes++ }
                 /^Guest instructions per process call: average [0-9]+[.][0-9], max [1-9][0-9]* \(3467 blocks\)$/ { totals++ }
                 /^Follow-up callbacks: 64, p95 [1-9][0-9]*, max [1-9][0-9]*$/ { hits++ }
                 END { exit !(hashes == 1 && totals == 1 && hits == 1) }
@@ -138,10 +138,11 @@ markers=$(find_markers build/sp16-callback-bench)
 report=$(mktemp)
 trap 'rm -f "$report"' EXIT
 for plugin do
-    for mode in pad layered worst storm burst automation hit-default hit-cold hit-held hit-offset hit-dense split-1f split-2f split-3f split-4f split-7f split-15f; do
+    for mode in pad layered worst storm burst automation hit-default hit-cold hit-held hit-offset hit-dense tails-64 split-1f split-2f split-3f split-4f split-7f split-15f; do
         case "$mode" in
             hit-*) expected=145 ;;
             split-*) expected=56 ;;
+            tails-*) expected=779 ;;
             *) expected=297 ;;
         esac
         echo "$plugin $mode"

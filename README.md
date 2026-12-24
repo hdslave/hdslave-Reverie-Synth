@@ -417,7 +417,7 @@ The page draws nothing while nothing changes; while notes sound it moves at 25 f
 
 The [SP-16 software map](docs/sp16-software-map.md) traces a pad strike through the host, voices, effects and panel, and gives the ARM audio comparison commands.
 
-The SP-16 source build, version **0.4.4-sp16.31**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. It also has `org.sixteen.transpose/1` for the host's track transpose. The page and the pad map for the MPC edition's host are left out of this build. The 780 × 285 Reverie panel sits between the
+The SP-16 source build, version **0.4.4-sp16.32**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. It also has `org.sixteen.transpose/1` for the host's track transpose. The page and the pad map for the MPC edition's host are left out of this build. The 780 × 285 Reverie panel sits between the
 host's track header and its six-encoder strip on the 800 × 480 display.
 
 In the track menu, choose **TRACK TYPE → PLUGIN → SELECT PLUGIN → hdslave
@@ -496,7 +496,7 @@ To create a stick ZIP after building, use a local [sp16plugins checkout](https:/
 The ZIP contains `Plugins/Reverie.clap` and `PluginDocs/hdslave Reverie-docs/`, which holds the [SP-16 guide](docs/sp16-guide.md), the illustrated controls and the licenses.
 
 ```sh
-tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.31-SP-16.zip
+tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.32-SP-16.zip
 ```
 
 ## Sounds
@@ -508,6 +508,25 @@ Deep Ocean, Starfield, Lo-Fi Dream, Gospel Glow, Breath of Angels, Velour Swell,
 Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
+
+### Sixteen voices in 0.4.4-sp16.32
+
+The SP-16 edition plays 16 voices in all, three to four chords. It had 24. The sounds release for seconds, so after about five chords all 24 were busy, most of them with tails, and every voice costs the same whether it is loud or nearly silent. The MPC edition keeps 24.
+
+- **What stays the same.** Anything that needs no more than 16 voices gives the same samples as before, among them all 25 factory sounds in the fingerprint test. Notes are still taken in the same order: the quietest one dying away first, then the oldest one held.
+- **What sounds different.** From the 17th voice on, a tail or a held note ends sooner than it did. 32 of the 82 earlier fingerprints play more than 16 voices and changed for that reason. No render differs before its 17th voice.
+- **Notes leave without a click.** A note that is taken over fades out in 5.8 ms instead of 0.7 ms, because it is now louder when it goes.
+- **The reverb comes to rest.** After Rev Size moved, also by picking another sound, the length of the reverb's lines stopped just short of its target. The feedback gains were then worked out again 2,756 times a second until the plug-in slept. The AArch64 edition had this too.
+
+| Scene | Mean at `7e8af20` | Mean, .32 | Peak at `7e8af20` | Peak, .32 |
+| --- | ---: | ---: | ---: | ---: |
+| Chords over long releases (`tails-64`) | 178,652 | 138,046 | 226,973 | 190,101 |
+| Five chords held, everything up (`worst`) | 223,695 | 161,797 | 226,395 | 163,458 |
+| Dense second strike (`hit-dense`) | 224,868 | 163,592 | 343,096 | 279,886 |
+| One held pad (`pad`) | 72,088 | 70,584 | 72,695 | 71,202 |
+| 192 strikes of five chords (`--passage`) | 238,750 | 182,661 | 383,652 | 307,538 |
+
+These are guest instructions for each 64-frame callback at 44.1 kHz under Cortex-A9 QEMU. In the last release, 0.4.4-sp16.29, `tails-64` takes 241,594 and peaks at 317,508. All 18 workloads and all 25 factory sounds under full load (`--presets`) use fewer instructions in the mean and at the peak. For the factory sounds the means fall by 24% to 29% and the peaks by 18% to 21%. The counts are not time, and this build has not run on an SP-16.
 
 ### Callback performance in 0.4.4-sp16.31
 

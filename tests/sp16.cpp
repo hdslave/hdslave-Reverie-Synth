@@ -1453,11 +1453,11 @@ int main (int argc, char** argv)
 #if defined(__arm__)
     checkDenseSpans (*factory);
     checkParameterSpans (*factory);
-    // Both channels of the packaged 0.4.4-sp16.29 instrument, before the oscillator changes.
-    assert (repeatedPadHash (*factory) == 0x0b2dcb3453d22151ull);
-    // Stereo reference from the preceding SP-16 build, including a mode change mid-fade.
-    assert (stealRoundingHash (*factory, false) == 0x33f8aa4304c040bfull);
-    assert (stealRoundingHash (*factory, true) == 0x97e189986dc3c295ull);
+    // Both channels. The samples are those of the packaged 0.4.4-sp16.29 until the fourth strike, the first past 16 voices.
+    assert (repeatedPadHash (*factory) == 0x124adbe53a882f73ull);
+    // Stereo reference with the 16 voices and the steal fades of 0.4.4-sp16.32, including a mode change mid-fade.
+    assert (stealRoundingHash (*factory, false) == 0x5ea7d68fa588360dull);
+    assert (stealRoundingHash (*factory, true) == 0xd0117d0a05c7c7d0ull);
 #endif
     entry->deinit();
     dlclose (dylib);

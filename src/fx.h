@@ -1005,6 +1005,8 @@ public:
         primed = true;
     }
 
+    bool settled() const { return settledSize >= 0.0f; } // no length moves any more (for the tests)
+
     // The lines' lengths and modulation, one at a time: while Size glides, on the first tick, and wherever the
     // vector path does not run. True when a length moved.
     REVERIE_RARE_PATH bool controlLines (float size, float s, float scale, float tickSeconds)
@@ -1016,8 +1018,11 @@ public:
             if (! primed) length[i] = target;
             if (length[i] != target)
             {
+                const float before = length[i];
                 length[i] += (target - length[i]) * std::min (1.0f, tickSeconds / 0.25f); // Size glides (a quarter second)
-                if (std::fabs (length[i] - target) < 0.01f) length[i] = target;
+                // Near the target a step is less than half of the float's last place and no longer moves the length.
+                // It arrives then too: short of the target it never settled, and every tick worked out the gains again.
+                if (std::fabs (length[i] - target) < 0.01f || length[i] == before) length[i] = target;
                 lengths = true;
             }
             phase[i] += 6.2831853f * modHz[i] * tickSeconds;

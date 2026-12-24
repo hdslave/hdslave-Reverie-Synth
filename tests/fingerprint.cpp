@@ -189,7 +189,7 @@ std::vector<Scenario> scenarios()
     list.push_back ({ "reverb-off-on", "", { On (64, 36), P (60000, revMix, 0), P (90000, revMix, 0.6), Off (150000, 36), P (200000, revMix, 0), P (200016, revMix, 0.5) } });
     list.push_back ({ "sleep-wake", "", { P (0, revDecay, 0), P (0, dlyMix, 0.3), P (0, dlyFeedback, 0), P (0, ampRelease, envKnob (300.0f)), On (64, 36),
                                           Off (24000, 36), On (432000, 40), Off (460000, 40) }, 48000.0, 12.0 });
-    // Voices stolen: five lifted Open chords struck on one sample (26 notes for 24 voices), then chords struck at a
+    // Voices stolen: five lifted Open chords struck on one sample (26 notes, more than the voices), then chords struck at a
     // block's start and in a tick's middle while every voice rings.
     {
         std::vector<Event> e = { P (0, voicing, Voicing::open), P (0, ampRelease, 0.9), P (0, strum, 0) };
@@ -259,7 +259,7 @@ std::vector<Scenario> scenarios()
     }
 #endif
 #ifdef REVERIE_BENCH_PRESETS
-    // Every factory sound as a player can load it, at the unit's period. Five lifts on one sample fill the 24 voices.
+    // Every factory sound as a player can load it, at the unit's period. Five lifts on one sample fill all voices.
     // Nine more strikes of five chords each then steal voices while the tails ring, every other one off the tick grid.
     for (const auto& p : presetTable)
     {
@@ -307,6 +307,19 @@ std::vector<Scenario> scenarios()
     }
     for (uint32_t block : { 1u, 2u, 3u, 7u, 64u })
         list.push_back ({ "unit-unison-" + std::to_string (block), "", transitions, 44100.0, 0.14, block });
+
+    // Chords over long tails: once all voices sound, each strike takes ringing ones, whose fades run across the callbacks
+    // and the ticks mixed ahead. Every other one falls inside a tick, and every fourth is followed by another at once.
+    std::vector<Event> tails { P (0, strum, 0.0), P (0, ampAttack, envKnob (5.0f)), P (0, ampRelease, envKnob (5000.0f)), P (0, air, 0.3) };
+    for (int i = 0; i < 12; ++i)
+    {
+        const uint64_t frame = 4096 * (uint64_t) i + (i & 1) * 7;
+        tails.push_back (On (frame, 36 + i % 8));
+        tails.push_back (Off (frame + 3000, 36 + i % 8));
+        if (i % 4 == 3) tails.push_back (On (frame + 90, 44 + i % 8)), tails.push_back (Off (frame + 2000, 44 + i % 8));
+    }
+    for (uint32_t block : { 3u, 64u, 256u })
+        list.push_back ({ "unit-tails-" + std::to_string (block), "", tails, 44100.0, 1.2, block });
 
     // Every pair of stream counts at full polyphony, each with one of the four filters, while Motion silences one
     // oscillator or the other of each voice in turn. Events split the control ticks after every number of samples.
@@ -393,7 +406,7 @@ int main (int argc, char** argv)
     int selected = 0;
     std::string blocks128;
 #ifdef REVERIE_SP16
-    std::string unisonHash;
+    std::string unisonHash, tailsHash;
 #endif
     const char* only = std::getenv ("FINGERPRINT_ONLY"); // a part of the names to render (debugging)
     for (const auto& s : scenarios())
@@ -409,6 +422,15 @@ int main (int argc, char** argv)
             else if (unisonHash != hash)
             {
                 std::fprintf (stderr, "FAIL %s hashes %s, other unison block sizes %s\n", s.name.c_str(), hash, unisonHash.c_str());
+                ++failures;
+            }
+        }
+        if (s.name.rfind ("unit-tails-", 0) == 0)
+        {
+            if (tailsHash.empty()) tailsHash = hash;
+            else if (tailsHash != hash)
+            {
+                std::fprintf (stderr, "FAIL %s hashes %s, other tail block sizes %s\n", s.name.c_str(), hash, tailsHash.c_str());
                 ++failures;
             }
         }

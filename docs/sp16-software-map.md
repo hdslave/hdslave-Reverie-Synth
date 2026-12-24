@@ -46,7 +46,7 @@ flowchart LR
 | Which chord? | `padOf` maps SP-16 chromatic notes 60–75 and legacy notes 36–51 onto the same 16 slots. The internal touch keys 128–143 have independent ownership. Other MIDI banks select octave shifts. `performanceChord` selects a Mood or the progression, voicing, key and slot. There are 46 Original progressions, 208 Factory progressions, six voicings and 18 Mood sets. [Pad mapping](../src/chords.h) · [Progressions](../src/progressions.h) · [Voicing lookup](../src/voicings.h) · [Mood lookup](../src/mood.h) |
 | Where do the pitches come from? | The factory voice-leading search runs at build time. Playback reads a packed chord from the generated Factory table or the historical Original table. Mood data supplies the original bass and upper intervals. Bass level, transposition, velocity, humanize and strum determine which notes start, how loudly and on which tick. [Generator](../tools/voicings.cpp) · [Original table](../mac-clap/src/voicings.inc) · [Mood data](../src/mood_data.h) · [Engine::noteOn](../src/engine.h) |
 | Who owns a note? | A voice carries channel, key, CLAP note ID, strike group, birth time and chord position. Repeats on the same key and channel at the same sample keep the louder strike and its original jitter. An intervening release permits a fresh strike. Glide can reuse held notes in pitch order. Release, choke, latch, sustain, CC 84 ties, and notes released before their strum turn have distinct paths. Channel silence clears shared effect returns once all their contributing channels are silenced. [Note and controller handling](../src/engine.h) |
-| What happens at capacity? | There are 24 active voice slots. Allocation prefers free slots, then releasing voices, then the oldest held voices, with protection for the incoming chord. An audible stolen voice can occupy one of 24 separate fade slots for up to 32 samples. A simultaneous chord replacement can temporarily render **48 voice states**. Each has up to two oscillators with four unison streams apiece. [Engine::allocate and Engine::fadeOut](../src/engine.h) |
+| What happens at capacity? | There are 16 active voice slots. Allocation prefers free slots, then releasing voices, then the oldest held voices, with protection for the incoming chord. An audible stolen voice can occupy one of 16 separate fade slots, for up to 256 samples while fewer than eight fade and for up to 32 samples after that. A simultaneous chord replacement can temporarily render **32 voice states**. Each has up to two oscillators with four unison streams apiece. [Engine::allocate and Engine::fadeOut](../src/engine.h) |
 
 ## Where DSP time goes
 
@@ -778,6 +778,23 @@ Peak guest instructions in a 64-frame callback at 44.1 kHz, both builds from Ubu
 The code order in fx.h was not searched again after `renderPairIntoMix` changed size. Cache misses and unit timing are
 unmeasured.
 
+### Sixteen voices
+
+This pass changes the sound where more than 16 voices would ring. Every voice costs the same, heard or not, and the long
+releases kept all 24 busy during ordinary playing. `maxVoices` is 16 in this build and stays 24 in the MPC edition. The order in
+which notes are taken is the same: free slots, the quietest releasing voice, then the oldest held one.
+
+- **Steal fades.** With fewer voices a tail is taken while it is louder. `fadeTicksLeft` counts each fade slot's control
+  ticks: 16 instead of two, so the tail leaves without a click. From the ninth fade at once the next ones take two
+  ticks, which bounds the cost of a full keyboard struck again.
+- **Reverb Size.** A line's length glided towards its target until the step was smaller than half of the float's last
+  place, up to 0.08 samples short. It never settled, and every control tick recomputed the eight feedback gains with `pow`. A
+  step that no longer moves the length now ends the glide. All fingerprints kept their hashes with this change alone.
+
+The renders of all scenes were compared with those of 24 voices sample by sample. None differs before the 24-voice
+build starts a 17th voice. `make test-sp16-voices` checks the limit, which chord keeps sounding, the fades' smoothness and the
+reverb's rest. It fails when the limit, the longer fade or the end of the glide is taken out.
+
 ### Reproduce the comparison
 
 Run these commands inside the unit toolchain image after generating the artwork as described in the [build instructions](../README.md#build-and-check-the-sp-16-clap). `tests/fingerprint-sp16.txt` uses the original bundled binary with SHA-256 `18bf21a66f12e5f8d268a213ff180598735171fd0b467ec486bb4a2f41d40893` for its original 74 scenes, sp16.24 for the five added chord-hit scenes, and the preceding chord-hit build for the width/unison fade scene. The latch/steal scene was checked against the bundled sp16.24 binary, and the stream-count scene against the build at `88010e2`. The sp16.21 binary measured above has SHA-256 `94b90b2ee797bb89007ffa8755a27a87705ba7d69ff31a6f3a7b749bf0c76c8c`.
@@ -790,7 +807,7 @@ qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot build/sp16-fingerprint-arm \
     build/Reverie-sp16.clap tests/fingerprint-sp16.txt
 ```
 
-For a quick polyphony-only audio check, prefix the last command with `FINGERPRINT_ONLY=unit-`. It covers the six original load scenes, five chord-hit scenes, six event spacings and five block sizes for unison changes during voice stealing. It also plays every pair of unison stream counts, each with one of the four filters, and changes width and unison across two strikes 12 samples apart. The complete run prints 82 reference hashes, including all 25 factory sounds. It also checks block-size equivalence within the run. [Fixture source](../tests/fingerprint.cpp) · [ARM reference](../tests/fingerprint-sp16.txt)
+For a quick polyphony-only audio check, prefix the last command with `FINGERPRINT_ONLY=unit-`. It covers the six original load scenes, chords over long tails in three block sizes, five chord-hit scenes, six event spacings and five block sizes for unison changes during voice stealing. It also plays every pair of unison stream counts, each with one of the four filters, and changes width and unison across two strikes 12 samples apart. The complete run prints 85 reference hashes, including all 25 factory sounds. It also checks block-size equivalence within the run. [Fixture source](../tests/fingerprint.cpp) · [ARM reference](../tests/fingerprint-sp16.txt)
 
 To reproduce the cache table, use the same toolchain and QEMU 7.x header as the instruction benchmark.
 The command checks each stereo hash and the measured callback count, and uses a fixed guest path for
