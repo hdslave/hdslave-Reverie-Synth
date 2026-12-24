@@ -5,9 +5,9 @@ if [ "$#" -ne 3 ]; then
     echo "Usage: $0 <sp16plugins checkout> <built SP-16 CLAP> <output ZIP>" >&2
     exit 2
 fi
-case "$3" in
-    *.zip) ;;
-    *) echo "Output must have a .zip extension" >&2; exit 2 ;;
+case "$(basename -- "$3")" in
+    Reverie-*-SP-16.zip) ;;
+    *) echo "Name the ZIP Reverie-<version>-SP-16.zip" >&2; exit 2 ;;
 esac
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -31,8 +31,22 @@ cp "$repo/LICENSE.txt" "$stage/docs/licenses/LICENSE-hdslave-plugin.txt"
 cp "$repo/third_party/clap/LICENSE" "$stage/docs/licenses/MIT-CLAP.txt"
 
 cat > "$stage/docs/INSTALL.txt" <<'EOF'
-Unzip this archive at the root of the USB stick you use to start the SP-16 app.
-The shared plug-in file is Plugins/Reverie.clap.
+hdslave Reverie for the SP-16
+
+1. Unzip this file on your computer.
+2. On the USB stick you start DriftOS from, open the Plugins folder. If the
+   stick has none, make it at the root of the stick.
+3. Drag these two into the Plugins folder:
+     Reverie.clap
+     Reverie   (a folder: this file, the guide and the licenses are in it)
+   If the computer asks, replace the older copies of these two.
+4. Eject the stick before you pull it out.
+
+In DriftOS, choose Track Type > Plugin > Select Plugin > hdslave Reverie, then
+Open UI. README.md is the guide.
+
+Older releases kept the guide in PluginDocs/hdslave Reverie-docs on the
+stick. You can delete that folder.
 EOF
 
-sh "$1/template/package.sh" --name "hdslave Reverie" "$stage/Reverie.clap" "$stage/docs" "$3"
+sh "$1/template/package.sh" "$stage/Reverie.clap" "$stage/docs" "$3"
