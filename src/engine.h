@@ -122,12 +122,12 @@ inline void motionPoint (int shape, float t, float& px, float& py)
 
 struct Envelope
 {
-    enum Stage : uint8_t { idle, attack, decay, release };
+    enum Stage : uint8_t { idle, attack, decay, release, vanish }; // vanish: a release nobody hears any more (SP-16)
     Stage stage = idle;
     float level = 0.0f;
     struct Coefs
     {
-        float attack = 0.0f, decay = 0.0f, sustain = 0.0f, release = 0.0f;
+        float attack = 0.0f, decay = 0.0f, sustain = 0.0f, release = 0.0f, vanish = 1.0f;
 
         void update (float a, float d, float s, float r, float tickMs)
         {
@@ -136,7 +136,11 @@ struct Envelope
             };
             if (a != attackKnob) attack = coefficient (envMs (a), 1.609f), attackKnob = a;
             if (d != decayKnob) decay = coefficient (envMs (d), 4.6f), decayKnob = d;
-            if (r != releaseKnob) release = coefficient (envMs (r), 6.9f), releaseKnob = r;
+            if (r != releaseKnob)
+            {
+                release = coefficient (envMs (r), 6.9f), releaseKnob = r;
+                vanish = std::max (release, coefficient (20.0f, 1.0f));
+            }
             sustain = s;
         }
 
@@ -160,6 +164,12 @@ struct Envelope
                 level -= level * c.release;
                 if (level < 1e-4f) level = 0.0f, stage = idle;
                 break;
+#ifdef REVERIE_SP16
+            case vanish:
+                level -= level * c.vanish;
+                if (level < 1e-4f) level = 0.0f, stage = idle;
+                break;
+#endif
             default: break;
         }
         return level;
@@ -231,7 +241,7 @@ public:
         tickPeak = 0.0f;
         noise = 0x1234567u;
         airLp[0] = airLp[1] = airHp[0] = airHp[1] = 0.0f;
-        silentTicks = 0;
+        silentTicks = ending = 0;
         bend = 0.0f;
         wheel = 0.0f;
         beatClock = hostBeats = 0.0, hostAt = 0;
@@ -453,7 +463,7 @@ public:
         tel->strikes.fetch_add (1, std::memory_order_relaxed);
         if (! fxAwake && activeCount == 0) wokeAt = now;
         fxAwake = true;
-        silentTicks = 0;
+        silentTicks = ending = 0;
     }
 
     // The note a key plays in Key Mode: its own, moved by the track transpose and kept in the MIDI range by octaves.
@@ -526,7 +536,7 @@ public:
         fxChannels |= 1u << channel;
         if (! fxAwake && activeCount == 0) wokeAt = now;
         fxAwake = true;
-        silentTicks = 0;
+        silentTicks = ending = 0;
     }
 
     void inputModeChanged()
@@ -669,6 +679,9 @@ public:
                 }
 #endif
                 if (i < n) finishOutput (left, right, i, n);
+#ifdef REVERIE_SP16
+                if (__builtin_expect (ending != 0, false)) fadeEnding (left, right, n);
+#endif
             }
             else
                 for (int i = 0; i < n; ++i) volumeNow += volumeStep;
@@ -836,6 +849,17 @@ private:
         float drift[2] {};
         double startBeat = 0.0;
 
+        // Held at a Sustain of 0 with nothing left to hear: it keeps its voice, since Sustain can bring it back, but
+        // needs no samples, and the effects can sleep. Its envelope is at 0 on the SP-16 alone.
+        bool silent() const
+        {
+#ifdef REVERIE_SP16
+            return ampNow == 0.0f && ampStep == 0.0f && amp.level == 0.0f && airNow == 0.0f && airStep == 0.0f;
+#else
+            return false;
+#endif
+        }
+
         // releaseIn: a note let go before it was heard plays this many ticks from its turn, then lets go. Below zero
         // it has not been let go: -1, or strumHeld when it was struck with Strum on (let go before its turn, it joins
         // the chord's release). The voice has no byte to spare for a flag of its own.
@@ -930,7 +954,7 @@ private:
     int trackTranspose = 0; // semitones, setTranspose()
 #endif
     uint64_t wokeAt = ~0ull; // the sample a note woke the engine on
-    uint32_t silentTicks = 0;
+    uint32_t silentTicks = 0, ending = 0; // the ticks the output has been silent, then those of its last fade
     float tickPeak = 0.0f;
     int activeCount = 0;
     float volumeNow = 0.0f, volumeStep = 0.0f;
@@ -1471,8 +1495,13 @@ private:
                                                                    [[maybe_unused]] uint32_t frames)
     {
         int active = 0;
+        bool heard = true; // a voice that is not silent()
         [[maybe_unused]] float newestFilter = 0.0f;
         bool mixed = false;
+#ifdef REVERIE_SP16
+        const int beforeQuiet = quietTicks - (int) (now / tickSize % quietTicks); // no batch of ticks runs past the next one
+        if (beforeQuiet == quietTicks && activeCount != 0) endQuietNotes();
+#endif
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         if (__builtin_expect (aheadLeft > 0, false))
         {
@@ -1482,9 +1511,10 @@ private:
             mixed = true;
             goto tick_end;
         }
-        if (frames >= 2 * tickSize && activeCount >= byVoiceMinimum && now >= byVoiceAfter)
+        if (frames >= 2 * tickSize && activeCount >= byVoiceMinimum && beforeQuiet >= 2 && now >= byVoiceAfter)
         {
-            const int ticks = renderByVoice (left, right, (int) std::min<uint32_t> (frames / tickSize, byVoiceTicks), ahead);
+            const int whole = (int) std::min<uint32_t> (frames / tickSize, byVoiceTicks);
+            const int ticks = renderByVoice (left, right, std::min (whole, beforeQuiet), ahead);
             if (ticks > 0)
             {
                 aheadLeft = ticks - 1, aheadAt = 1;
@@ -1555,6 +1585,7 @@ private:
                 && (newestVoice == nullptr || v.born > newestVoice->born || (v.born == newestVoice->born && v.index < newestVoice->index)))
                 newestVoice = &v;
         if (mayHaveFollowers) followChords();
+        heard = false;
         {
             const uint32_t fpMode = scalarFpMode();
             for (auto& v : voices)
@@ -1563,6 +1594,7 @@ private:
                 if (v.waitTicks > 0)
                 {
                     ++active;
+                    heard = true;
                     ++v.ticks;
                     if (--v.waitTicks != 0) continue;
                     v.ticks = 0;
@@ -1573,7 +1605,7 @@ private:
                 // (A note let go on the sample it struck, on this tick's, waits for this first tick before counting.)
                 if (v.releaseIn > 0 && v.ticks > 0 && --v.releaseIn == 0) v.releaseNow();
                 control (v, false, fpMode);
-                if (v.active) ++active;
+                if (v.active) ++active, heard = heard || ! v.silent();
             }
         }
         newestFilter = newestVoice != nullptr ? newestVoice->flt.level : 0.0f;
@@ -1593,29 +1625,93 @@ private:
         if (dlyAt != delayDivisionAt) delayDivisionAt = dlyAt, delayDivision = delayBeats[dlyAt];
         delay.control (smooth[ParamId::dlyMix], (float) (delayDivision * beat), smooth[ParamId::dlyFeedback]);
         reverb.control (smooth[ParamId::revMix], smooth[ParamId::revSize], sh.decay, sh.damp, sh.predelay, smooth[ParamId::shimmer]);
-        // Asleep once nothing sounds and the tails have been quiet for four seconds (the longest delay fits in it).
+#ifdef REVERIE_SP16
+        if (heard && ! fxAwake) fxAwake = true, silentTicks = ending = 0; // Sustain brought a silent held note back
+#endif
+        // Asleep once nothing sounds and the tails have ended.
         if (fxAwake)
         {
 #ifdef REVERIE_SP16
             phaser.control (smooth[ParamId::phaserMix], smooth[ParamId::phaserRate], smooth[ParamId::phaserFeedback],
                             smooth[ParamId::phaserEnv], newestFilter);
 #endif
-            if (active == 0 && tickPeak < 2e-6f)
-            {
-                if (++silentTicks > (uint32_t) (4.0f * tickRate))
-                {
-                    fxAwake = false;
-                    fxChannels = 0;
-                    resetEffects();
-                }
-            }
+            if (heard)
+                silentTicks = ending = 0;
+            else if (! tailEnded())
+                ending = 0;
+#ifdef REVERIE_SP16
+            else if (ending == 0)
+                ending = endingTicks;
+            else if (--ending == 0)
+#else
             else
-                silentTicks = 0;
+#endif
+            {
+                fxAwake = false;
+                if (active == 0) fxChannels = 0;
+                resetEffects();
+            }
         }
         tel->peak.store (tickPeak, std::memory_order_relaxed);
         tickPeak = 0.0f;
         return mixed;
     }
+
+    // Once a tick without a voice to hear: the output has been silent for so long that no echo can follow.
+    bool tailEnded()
+    {
+        float silence = 2e-6f, seconds = 4.0f; // the longest delay fits in it
+#ifdef REVERIE_SP16
+        // -96 dBFS, for as long as this delay takes to come round and the reverb's lines after it. Turned down to less
+        // than a tenth, Volume hides a tail that it could bring back, so that keeps the long wait.
+        if (volumeNow >= 0.1f)
+        {
+            silence = silentPeak, seconds = 0.5f;
+            if (smooth[ParamId::dlyMix] > 0.0f) seconds += std::min ((float) (delayDivision * 60.0 / tempo), PingPong::longest);
+        }
+#endif
+        if (! (tickPeak < silence))
+        {
+            silentTicks = 0;
+            return false;
+        }
+        return ++silentTicks > (uint32_t) (seconds * tickRate);
+    }
+
+#ifdef REVERIE_SP16
+    static constexpr float silentPeak = 1.5e-5f;
+    static constexpr uint32_t endingTicks = 64; // 23 ms at 44.1 kHz
+
+    // The last of a tail nobody hears goes to silence in a straight line, over `ending` ticks.
+    __attribute__((noinline, cold)) void fadeEnding (float* left, float* right, int n) const
+    {
+        for (int j = 0; j < n; ++j)
+        {
+            const float gain = ((float) ending - (float) (tickPos + j) / (float) tickSize) / (float) endingTicks;
+            left[j] *= gain, right[j] *= gain;
+        }
+    }
+
+    // Every `quietTicks` control ticks: a note that is letting go 38 dB under the loudest note sounding is hidden by it.
+    // It fades out within a tenth of a second and frees its voice, instead of falling to -80 dB at the pace of a long
+    // Release. A chord ringing by itself falls together and is left alone. How the limit was found: docs/sp16-software-map.md.
+    static constexpr int quietTicks = 16;
+    static constexpr float quietUnderOthers = 0.0125f;
+
+    __attribute__((noinline)) void endQuietNotes()
+    {
+        float loudest = 0.0f;
+        bool falling = false;
+        for (const auto& v : voices)
+            if (v.active && v.waitTicks == 0)
+                loudest = std::max (loudest, v.ampNow), falling |= v.amp.stage == Envelope::release;
+        if (! falling) return;
+        for (auto& v : voices)
+            if (v.active && v.waitTicks == 0 && v.amp.stage == Envelope::release
+                && v.ampNow < quietUnderOthers * loudest)
+                v.amp.stage = Envelope::vanish;
+    }
+#endif
 
     // The clocks for a new tick, and the Motion path's own point for the page.
     void tickClocks()
@@ -1898,7 +1994,12 @@ private:
         v.shortPan = ShortPan::empty;
 #endif
         const int left = starting ? tickSize - tickPos : tickSize; // samples until the next tick
+#ifdef REVERIE_SP16
+        float amp = v.amp.step (sh.amp);
+        if (amp < 3e-5f && v.amp.stage == Envelope::decay && sh.amp.sustain <= 0.0f) amp = v.amp.level = 0.0f; // Voice::silent()
+#else
         const float amp = v.amp.step (sh.amp);
+#endif
         const float flt = v.flt.step (sh.flt);
         if (v.choking) v.amp.level *= 0.6f; // gone within a few milliseconds
         ++v.ticks;
@@ -2321,7 +2422,7 @@ private:
             std::fill (right, right + n, 0.0f);
 #endif
             for (auto& v : voices)
-                if (v.active && v.waitTicks == 0)
+                if (v.active && v.waitTicks == 0 && ! v.silent())
                 {
                     breathing |= v.airNow > 0.0f || v.airStep > 0.0f;
                     renderVoice (v, left, right, air, n, mix);
@@ -3281,7 +3382,7 @@ private:
             pending = &voice;
         };
         for (auto& v : voices)
-            if (v.active && v.waitTicks == 0)
+            if (v.active && v.waitTicks == 0 && ! v.silent())
             {
                 breathing |= v.airNow > 0.0f || v.airStep > 0.0f;
                 add (v);
@@ -3377,7 +3478,7 @@ private:
         {
             const Voice& v = voices[i];
             if (! v.active) continue;
-            if (v.choking || v.releaseIn > 0) return -1;
+            if (v.choking || v.releaseIn > 0 || v.silent()) return -1;
             if (__builtin_expect (! v.gated, false))
             {
                 if (v.waitTicks > 0 || endsWithin (v.amp, ticks)) return -1;

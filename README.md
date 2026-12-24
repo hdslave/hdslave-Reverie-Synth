@@ -417,7 +417,7 @@ The page draws nothing while nothing changes; while notes sound it moves at 25 f
 
 The [SP-16 software map](docs/sp16-software-map.md) traces a pad strike through the host, voices, effects and panel, and gives the ARM audio comparison commands.
 
-The SP-16 source build, version **0.4.4-sp16.32**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. It also has `org.sixteen.transpose/1` for the host's track transpose. The page and the pad map for the MPC edition's host are left out of this build. The 780 × 285 Reverie panel sits between the
+The SP-16 source build, version **0.4.4-sp16.33**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. It also has `org.sixteen.transpose/1` for the host's track transpose. The page and the pad map for the MPC edition's host are left out of this build. The 780 × 285 Reverie panel sits between the
 host's track header and its six-encoder strip on the 800 × 480 display.
 
 In the track menu, choose **TRACK TYPE → PLUGIN → SELECT PLUGIN → hdslave
@@ -496,7 +496,7 @@ To create a stick ZIP after building, use a local [sp16plugins checkout](https:/
 The ZIP contains `Plugins/Reverie.clap` and `PluginDocs/hdslave Reverie-docs/`, which holds the [SP-16 guide](docs/sp16-guide.md), the illustrated controls and the licenses.
 
 ```sh
-tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.32-SP-16.zip
+tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.33-SP-16.zip
 ```
 
 ## Sounds
@@ -508,6 +508,16 @@ Deep Ocean, Starfield, Lo-Fi Dream, Gospel Glow, Breath of Angels, Velour Swell,
 Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
+
+### Notes and effects that end in 0.4.4-sp16.33
+
+The SP-16 edition no longer spends time on sound that nobody can hear. The MPC edition is unchanged.
+
+- **Tails under other notes.** A note that is letting go and has fallen 38 dB under the loudest note sounding fades out within a tenth of a second and frees its voice. It used to keep the voice until it was 80 dB down. A chord that rings by itself keeps its whole release, because its notes fall together.
+- **Held notes with nothing left.** With Sustain at 0 (Crystal Harp) a held note ends up silent. It stays held and comes back when Sustain is raised, but the audio thread no longer renders it, and the effects can sleep under it.
+- **Effects.** Once no note is left to hear and the output is under -96 dBFS, Reverie waits half a second, plus the delay time when the delay is on, fades the rest out over 23 ms and sleeps. It used to wait four seconds below -114 dBFS. With Volume under a tenth it still does, so a tail hidden by the knob is there when it comes back up.
+
+38 of the 85 fingerprints changed. A voice that ends earlier no longer draws from the random generator that all voices share, so the drift of the others takes different values from there on.
 
 ### Sixteen voices in 0.4.4-sp16.32
 

@@ -43,7 +43,7 @@ This needs a host with `org.sixteen.transpose/1`. Other hosts keep doing what th
 
 ## Demanding sounds
 
-Reverie plays up to 16 voices, one for each note of a chord. That is three to four chords. Long releases keep earlier chords sounding, so a quick progression soon uses them all. A new chord then takes over the quietest notes that are dying away, and after those the oldest notes you hold. If playback becomes crowded, shorten **Release**, or lower **Osc1 Unison** and **Osc2 Unison** on the Synth tab.
+Reverie plays up to 16 voices, one for each note of a chord. That is three to four chords. Long releases keep earlier chords sounding, so a quick progression soon uses them all. A note that is dying away gives up its voice once louder notes hide it. When all 16 are in use, a new chord takes over the quietest notes that are dying away, and after those the oldest notes you hold. If playback becomes crowded, shorten **Release**, or lower **Osc1 Unison** and **Osc2 Unison** on the Synth tab.
 
 ## License
 

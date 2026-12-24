@@ -37,7 +37,7 @@ flowchart LR
 1. **Accept edits and transport.** `pluginProcess` sets the denormal mode for this call, reads tempo and beat position, consumes pending state or preset changes, and returns queued UI edits to the host. A preset change releases held notes and starts a short output correction. Notes at frame zero and multiple events at the same frame retain their delivery order. [CLAP wrapper](../src/reverie.cpp)
 2. **Render to the next event.** The wrapper renders up to the event’s sample, applies it with `handle` or `midi`, then resumes. A touch audition enters at the first rendered span. A single 64-frame callback can therefore contain many spans of one to three samples. [Event handling](../src/reverie.cpp)
 3. **Advance the synth.** `Engine::render` subdivides each span at the existing 16-sample control boundaries. At each tick, controls advance, waiting strums can start, each active voice updates its DSP state, and the shared effects update their coefficients. At sample rate, voices and fading voices render into the outputs, Air is added, then the effects, master gain and soft limiter run. [Voice engine](../src/engine.h) · [Effects](../src/fx.h)
-4. **Finish the block.** `PresetFade::apply` applies the 3 ms preset-boundary correction after the engine output. The wrapper requests a redraw when displayed state changes and returns a CLAP process status. Once releases finish, the engine waits for four seconds of sufficiently quiet effect output before resetting the tails and sleeping. The host has its own sleep checks. [CLAP wrapper](../src/reverie.cpp) · [Voice engine](../src/engine.h)
+4. **Finish the block.** `PresetFade::apply` applies the 3 ms preset-boundary correction after the engine output. The wrapper requests a redraw when displayed state changes and returns a CLAP process status. Once releases finish and the effect output has stayed under -96 dBFS for half a second plus the delay time, the engine fades the rest out, resets the tails and sleeps. The host has its own sleep checks. [CLAP wrapper](../src/reverie.cpp) · [Voice engine](../src/engine.h)
 
 ## From a pad to sounding voices
 
@@ -794,6 +794,31 @@ which notes are taken is the same: free slots, the quietest releasing voice, the
 The renders of all scenes were compared with those of 24 voices sample by sample. None differs before the 24-voice
 build starts a 17th voice. `make test-sp16-voices` checks the limit, which chord keeps sounding, the fades' smoothness and the
 reverb's rest. It fails when the limit, the longer fade or the end of the glide is taken out.
+
+### Notes and effects that end
+
+Three rules in the SP-16 build stop work on sound that nobody can hear. The MPC edition has none of them and keeps its
+samples.
+
+- **`endQuietNotes`.** Every 16 control ticks a releasing voice under `quietUnderOthers` (-38 dB) of the loudest voice's
+  gain enters `Envelope::vanish`: a fall with a 20 ms time constant, or the release's own if that is faster. The voice is
+  free when the envelope reaches -80 dB. A chord that rings by itself falls together and never meets the limit.
+  `renderByVoice` ends its batch at the next decision, so the block size does not change when a voice goes.
+- **`Voice::silent`.** At a Sustain of 0 the held envelope goes to exact zero below 3e-5. The voice keeps its slot, its pad
+  light and its clocks, and `control` still runs. The mix leaves it out,
+  and the effects sleep as if it were not there.
+- **`tailEnded`.** Without a voice to hear, the effects sleep after 0.5 s under -96 dBFS, plus the delay time when Dly Mix is above
+  0, and after a 64-tick fade. While Volume is under 0.1 the earlier rule holds: four seconds under -114 dBFS.
+
+The limits come from renders of all 25 factory sounds in seven playing patterns: three pads changing every 1, 0.5 and
+0.25 seconds, short stabs, a chord every two seconds, one chord left to ring, and long held chords. Two test builds with a random generator
+for each voice differ only in the sound the rules remove. That difference went against a masking model: Bark bands,
+14.5 dB plus the band number under a masker, and the threshold of hearing with full scale at 100 dB SPL. It stays under what the model
+allows in 174 of the 175 renders. Crystal Harp reaches 0.2 dB above it in one 46 ms window at a strike. Three other rules were
+measured and left out because the model says they could be heard: ending a chord by itself at -60 dB, ending the old tail of
+a pad struck again, and letting only the newest three chords ring.
+
+`make test-sp16-voices` checks each rule, what it must not end, and equal samples in blocks of 1, 37, 64, 128 and 4096.
 
 ### Reproduce the comparison
 

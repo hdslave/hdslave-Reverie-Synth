@@ -1,5 +1,5 @@
-// Check what bounds the SP-16's load: 16 voices in all, a stolen voice that leaves without a click, and a reverb that
-// comes to rest after its Size moved.
+// Check what bounds the SP-16's load: 16 voices in all, a stolen voice that leaves without a click, a reverb that comes
+// to rest after its Size moved, and notes and effects that end once nobody can hear them, but not before.
 #include "engine.h"
 #include <cmath>
 #include <cstdio>
@@ -30,6 +30,30 @@ struct Player
     }
     void set (int index, float value) { engine->set ((uint32_t) index, value); }
     int sounding() const { return __builtin_popcount (telemetry.sounding.load()); }
+    void alone() // the voices without the effects, in full level
+    {
+        using namespace ParamId;
+        for (int id : { (int) air, (int) ensMix, (int) dlyMix, (int) revMix, (int) phaserMix }) set (id, 0.0f);
+    }
+    float peak (double from, double to) const // seconds from the start
+    {
+        float most = 0.0f;
+        for (size_t i = (size_t) (from * 44100.0); i < std::min (left.size(), (size_t) (to * 44100.0)); ++i) most = std::max (most, std::fabs (left[i]));
+        return most;
+    }
+    double now() const { return (double) left.size() / 44100.0; }
+    double until (int voices, double limit) // seconds until no more than this many voices sound
+    {
+        const double start = now();
+        while (sounding() > voices && now() - start < limit) play (1);
+        return now() - start;
+    }
+    double untilQuiet (double limit)
+    {
+        const double start = now();
+        while (! engine->quiet() && now() - start < limit) play (1);
+        return now() - start;
+    }
     void play (int blocks)
     {
         for (int b = 0; b < blocks; ++b)
@@ -116,6 +140,127 @@ static void reverbSettles()
         }
 }
 
+// Release 3 s: a tail is 38 dB down after 1.9 s, and at the -80 dB where a voice ends after 4 s.
+static void quietNotesEnd()
+{
+    using namespace ParamId;
+    Player p;
+    p.alone(), p.set (velocity, 0.0f), p.set (ampRelease, envKnob (3000.0f));
+    p.engine->prepare (44100.0);
+    p.engine->noteOn (36, 0.8f), p.play (100);
+    const int chord = p.sounding();
+    p.engine->noteOff (36), p.play (4);
+    const double own = p.until (0, 10.0);
+    check (own > 3.7 && own < 4.3, "a chord that rings by itself keeps its whole release", own);
+
+    p.engine->noteOn (36, 0.8f), p.play (100), p.engine->noteOff (36), p.play (4);
+    p.engine->noteOn (43, 0.8f), p.play (20);
+    const int both = p.sounding();
+    const double hidden = p.until (both - chord, 10.0);
+    check (hidden > 1.6 && hidden < 2.3, "a tail 38 dB under a held chord frees its voices", hidden);
+}
+
+// Held at a Sustain of 0: silent, still held, and back when Sustain is raised.
+static void silentNotesStayHeld()
+{
+    using namespace ParamId;
+    Player p;
+    p.alone(), p.set (ampSustain, 0.0f), p.set (ampDecay, envKnob (300.0f));
+    p.engine->prepare (44100.0);
+    p.engine->noteOn (36, 0.8f), p.play (100);
+    const int chord = p.sounding();
+    p.play (1400);
+    check (p.peak (0.0, 0.1) > 0.01f && p.peak (p.now() - 0.5, p.now()) == 0.0f, "a held chord at Sustain 0 decays to silence", p.peak (p.now() - 0.5, p.now()));
+    check (p.sounding() == chord && (p.telemetry.padsHeld.load() & 1u), "it is still held", p.sounding());
+    p.set (ampSustain, 1.0f), p.play (700);
+    check (p.peak (p.now() - 0.2, p.now()) > 0.01f, "raising Sustain brings it back", p.peak (p.now() - 0.2, p.now()));
+
+    Player r; // under the reverb: its tail ends too, and both come back
+    r.alone(), r.set (revMix, 0.5f), r.set (revDecay, 0.0f), r.set (ampSustain, 0.0f), r.set (ampDecay, envKnob (300.0f));
+    r.engine->prepare (44100.0);
+    r.engine->noteOn (36, 0.8f), r.play (6000);
+    check (r.peak (r.now() - 0.5, r.now()) == 0.0f && r.sounding() == chord, "the reverb ends under a silent held chord", r.peak (r.now() - 0.5, r.now()));
+    r.set (ampSustain, 1.0f), r.play (700), r.engine->noteOff (36), r.set (ampRelease, envKnob (5.0f));
+    r.until (0, 1.0), r.play (70); // the chord itself has ended: what is left is the reverb
+    check (r.sounding() == 0 && r.peak (r.now() - 0.05, r.now()) > 1e-4f, "and the reverb is back with the chord", r.peak (r.now() - 0.05, r.now()));
+}
+
+static void effectsEnd()
+{
+    using namespace ParamId;
+    const auto shortNote = [] (Player& p)
+    {
+        p.set (ampRelease, envKnob (20.0f)), p.engine->prepare (44100.0);
+        p.engine->noteOn (36, 0.8f), p.play (100), p.engine->noteOff (36);
+    };
+    {
+        Player p; // the reverb: heard to -96 dBFS, then asleep without a step
+        p.alone(), p.set (revMix, 0.5f), shortNote (p);
+        const double end = p.untilQuiet (60.0), now = p.now();
+        check (p.engine->quiet() && p.peak (now - 0.7, now) < 2e-5f, "the reverb is under -94 dBFS before it sleeps", p.peak (now - 0.7, now));
+        check (p.peak (now - 1.2, now - 0.5) > 5e-6f, "it sleeps within a second of getting there", end);
+        float step = 0.0f;
+        p.play (4);
+        for (size_t i = (size_t) (now * 44100.0) - 3000; i < p.left.size(); ++i) step = std::max (step, std::fabs (p.left[i] - p.left[i - 1]));
+        check (step < 1e-5f && p.left.back() == 0.0f, "and ends without a step", step);
+    }
+    {
+        Player p; // one echo, 3 s after a short note: silence in between is not the end
+        p.alone(), p.set (dlyMix, 0.8f), p.set (dlyFeedback, 0.0f), p.set (dlyTime, (float) (sizeof (delayBeats) / sizeof (delayBeats[0]) - 1));
+        p.engine->transport (false, 0.0, 40.0);
+        shortNote (p);
+        const double end = p.untilQuiet (30.0);
+        check (p.peak (1.0, 2.5) < 1e-5f && p.peak (2.9, 3.6) > 1e-3f, "an echo after 3 s of silence is heard", p.peak (2.9, 3.6));
+        check (end < 9.0, "and the delay sleeps after the last one", end);
+    }
+    {
+        Player p; // Volume at 0 hides the tail for a second: it is still there
+        p.alone(), p.set (revMix, 0.5f), shortNote (p);
+        p.play (100), p.set (volume, 0.0f), p.play (1400), p.set (volume, 0.8f), p.play (200);
+        check (p.peak (p.now() - 0.2, p.now()) > 1e-4f, "a tail returns when Volume comes back up", p.peak (p.now() - 0.2, p.now()));
+    }
+}
+
+// Where a host cuts its blocks must not decide when a tail goes: fast chord changes over 16 voices, then a held chord at
+// Sustain 0, then the effects' own end.
+static std::vector<float> inBlocksOf (uint32_t size)
+{
+    using namespace ParamId;
+    Player p;
+    p.set (ampRelease, envKnob (900.0f)), p.set (humanize, 0.4f), p.set (revMix, 0.4f), p.set (revDecay, 0.0f), p.set (dlyMix, 0.0f);
+    p.engine->prepare (44100.0);
+    std::vector<float> out;
+    const auto until = [&] (uint32_t end)
+    {
+        while (out.size() < end)
+        {
+            const uint32_t at = (uint32_t) out.size(), n = std::min (size, end - at);
+            float r[4096];
+            out.resize (at + n);
+            p.engine->render (out.data() + at, r, n);
+        }
+    };
+    for (uint32_t c = 0; c < 12; ++c)
+    {
+        until (c * 9001);
+        if (c > 0) p.engine->noteOff ((int) (36 + (c - 1) % 3 * 3));
+        p.engine->noteOn ((int) (36 + c % 3 * 3), c % 4 == 0 ? 1.0f : 0.5f);
+    }
+    until (112001), p.set (ampDecay, envKnob (100.0f)), p.set (ampSustain, 0.0f);
+    until (150001), p.engine->noteOff (42);
+    until (340000);
+    out.push_back (p.engine->quiet() ? 1.0f : 0.0f);
+    return out;
+}
+
+static void sameInEveryBlockSize()
+{
+    const std::vector<float> want = inBlocksOf (64);
+    check (want.back() == 1.0f, "the passage for the block sizes ends asleep", want.back());
+    for (uint32_t size : { 1u, 37u, 128u, 4096u })
+        check (inBlocksOf (size) == want, "the same samples in blocks of", size);
+}
+
 int main()
 {
     uint32_t mode; // as the plug-in's process call: flush to zero
@@ -124,6 +269,10 @@ int main()
     sixteenVoices();
     stealsAreSmooth();
     reverbSettles();
+    quietNotesEnd();
+    silentNotesStayHeld();
+    effectsEnd();
+    sameInEveryBlockSize();
     std::printf ("%d failures\n", failures);
     return failures != 0;
 }
