@@ -797,33 +797,37 @@ reverb's rest. It fails when the limit, the longer fade or the end of the glide 
 
 ### Notes and effects that end
 
-Three rules in the SP-16 build stop work on sound that nobody can hear. The MPC edition has none of them and keeps its
+Two rules in the SP-16 build stop work on sound that nobody can hear. The MPC edition has none of them and keeps its
 samples.
 
-- **`endQuietNotes`.** Every 16 control ticks a releasing voice under `quietUnderOthers` (-38 dB) of the loudest voice's
-  gain enters `Envelope::vanish`: a fall with a 20 ms time constant, or the release's own if that is faster. The voice is
-  free when the envelope reaches -80 dB. A chord that rings by itself falls together and never meets the limit.
-  `renderByVoice` ends its batch at the next decision, so the block size does not change when a voice goes.
 - **`Voice::silent`.** At a Sustain of 0 the held envelope goes to exact zero below 3e-5. The voice keeps its slot, its pad
   light and its clocks, and `control` still runs. The mix leaves it out,
-  and the effects sleep as if it were not there.
+  and the effects sleep as if it were not there. `mayBeSilent` keeps the test out of the mixing loops while no such voice exists.
 - **`tailEnded`.** Without a voice to hear, the effects sleep after 0.5 s under -96 dBFS, plus the delay time when Dly Mix is above
   0, and after a 64-tick fade. While Volume is under 0.1 the earlier rule holds: four seconds under -114 dBFS.
 
-The limits come from renders of all 25 factory sounds in seven playing patterns: three pads changing every 1, 0.5 and
-0.25 seconds, short stabs, a chord every two seconds, one chord left to ring, and long held chords. Two test builds with a random generator
-for each voice differ only in the sound the rules remove. That difference went against a masking model: Bark bands,
-14.5 dB plus the band number under a masker, and the threshold of hearing with full scale at 100 dB SPL. It stays under what the model
-allows in 174 of the 175 renders. Crystal Harp reaches 0.2 dB above it in one 46 ms window at a strike. Three other rules were
-measured and left out because the model says they could be heard: ending a chord by itself at -60 dB, ending the old tail of
-a pad struck again, and letting only the newest three chords ring.
+A third rule was tried and left out: a releasing voice 38 dB under the loudest one faded out within a tenth of a second. A
+tail rings until it has faded by itself or a new note needs its voice.
 
-**Fewer voices must cost less.** The paired mixer and `renderByVoice` used to run with 16 voices only. When a rule freed the 16th
-voice, the other 15 went back to the slower paths, and Satin Keys cost up to 6.6% more with fewer voices. `pairMinimum` is now 2 and
+**Fewer voices must cost less.** The paired mixer and `renderByVoice` used to run with 16 voices only. When the 16th voice
+ended, the other 15 went back to the slower paths, and Satin Keys cost up to 6.6% more with fewer voices. `pairMinimum` is now 2 and
 `byVoiceMinimum` 4. Neither changes a sample: the fingerprints stay as they are, and `checkTicksAhead` in `tests/sp16.cpp`
 compares one, two and seven pads in blocks of 16, 32, 37, 48 and 64.
 
-`make test-sp16-voices` checks each rule, what it must not end, and equal samples in blocks of 1, 37, 64, 128 and 4096.
+### How a voice is taken over
+
+With all 16 voices in use, a new note takes the quietest releasing voice, then the oldest held one. The choice is the same as
+before. `fadeOut` now decides how long the old sound stays, in control ticks of 0.36 ms:
+
+- **By loudness.** `fadeTicks` gives 24 ticks (8.7 ms) to a note as loud as the loudest voice, two and a half fewer for each 6 dB
+  below it, and at least 2. The loudest voice is looked up once for each strike (`loudestVoice`).
+- **By the strum.** Strum starts the notes of a chord one after another. A note that begins later than the fade would end leaves
+  its voice's old sound up to 96 ticks (35 ms), until it begins. The two never sound together, so this adds no voice to a block.
+  `strumFades` marks these fades.
+- **At most eight long fades beside their new notes** (`longFades`). Further ones end within 2 ticks, as all fades did before
+  0.4.4-sp16.32, so a very fast run of chords cannot pile them up.
+
+`make test-sp16-voices` checks the rules, the takeover, and equal samples in blocks of 1, 37, 64, 128 and 4096.
 
 ### Reproduce the comparison
 

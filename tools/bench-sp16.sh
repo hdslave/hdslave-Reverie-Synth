@@ -77,7 +77,7 @@ if [ "$1" = "--cache" ] || [ "$1" = "--passage" ]; then
         cc -O2 -Wall -Wextra -Werror -fPIC -shared -DREVERIE_BENCH_PASSAGE -I"${QEMU_PLUGIN_INCLUDE:-build}" \
             tools/qemu-callback-count.c -o "$work/count.so"
         build_fixture "$work/bench" -DREVERIE_BENCH_PASSAGE
-        echo 'extended-chords f69dc8f07d5fc4ea' > "$work/expected.txt"
+        echo 'extended-chords cdce9dc4f656a8a8' > "$work/expected.txt"
     else
         cc -O2 -Wall -Wextra -Werror -fPIC -shared -I"${QEMU_PLUGIN_INCLUDE:-build}" tools/qemu-callback-cache.c -o "$work/cache.so"
         build_fixture "$work/bench"
@@ -96,7 +96,7 @@ if [ "$1" = "--cache" ] || [ "$1" = "--passage" ]; then
                 }
             cat "$work/report"
             awk '
-                $0 == "extended-chords f69dc8f07d5fc4ea" { hashes++ }
+                $0 == "extended-chords cdce9dc4f656a8a8" { hashes++ }
                 /^Guest instructions per process call: average [0-9]+[.][0-9], max [1-9][0-9]* \(3467 blocks\)$/ { totals++ }
                 /^Follow-up callbacks: 64, p95 [1-9][0-9]*, max [1-9][0-9]*$/ { hits++ }
                 END { exit !(hashes == 1 && totals == 1 && hits == 1) }

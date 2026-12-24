@@ -417,7 +417,7 @@ The page draws nothing while nothing changes; while notes sound it moves at 25 f
 
 The [SP-16 software map](docs/sp16-software-map.md) traces a pad strike through the host, voices, effects and panel, and gives the ARM audio comparison commands.
 
-The SP-16 source build, version **0.4.4-sp16.33**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. It also has `org.sixteen.transpose/1` for the host's track transpose. The page and the pad map for the MPC edition's host are left out of this build. The 780 × 285 Reverie panel sits between the
+The SP-16 source build, version **0.4.4-sp16.34**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. It also has `org.sixteen.transpose/1` for the host's track transpose. The page and the pad map for the MPC edition's host are left out of this build. The 780 × 285 Reverie panel sits between the
 host's track header and its six-encoder strip on the 800 × 480 display.
 
 In the track menu, choose **TRACK TYPE → PLUGIN → SELECT PLUGIN → hdslave
@@ -496,7 +496,7 @@ To create a stick ZIP after building, use a local [sp16plugins checkout](https:/
 The ZIP holds what is dragged into the stick's `Plugins` folder: `Reverie.clap`, and the `Reverie` folder with the [SP-16 guide](docs/sp16-guide.md), the illustrated controls and the licenses in `docs/`.
 
 ```sh
-tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.33-SP-16.zip
+tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.34-SP-16.zip
 ```
 
 ## Sounds
@@ -509,29 +509,31 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
-### Notes and effects that end in 0.4.4-sp16.33
+### Voices that make room for each other in 0.4.4-sp16.34
 
-The SP-16 edition no longer spends time on sound that nobody can hear. The MPC edition is unchanged.
+With all 16 voices in use, a new note takes one over. Which one goes has not changed: the quietest note that is dying away, then the oldest one held. How it goes has.
 
-- **Tails under other notes.** A note that is letting go and has fallen 38 dB under the loudest note sounding fades out within a tenth of a second and frees its voice. It used to keep the voice until it was 80 dB down. A chord that rings by itself keeps its whole release, because its notes fall together.
+- **The old notes leave as the new ones come.** Strum starts the notes of a chord one after another. Each old note now fades until the note that takes its voice begins, for up to 35 ms. The two never sound together, so this costs nothing extra.
+- **By loudness.** With Strum at 0, a note as loud as the loudest one fades out in 8.7 ms, a quieter one faster. 0.4.4-sp16.32 faded every note in 5.8 ms, and the released 0.4.4-sp16.29 in 0.7 ms.
+- **Tails ring out.** A tail ends when it has faded by itself, or when a new note needs its voice.
 - **Held notes with nothing left.** With Sustain at 0 (Crystal Harp) a held note ends up silent. It stays held and comes back when Sustain is raised, but the audio thread no longer renders it, and the effects can sleep under it.
 - **Effects.** Once no note is left to hear and the output is under -96 dBFS, Reverie waits half a second, plus the delay time when the delay is on, fades the rest out over 23 ms and sleeps. It used to wait four seconds below -114 dBFS. With Volume under a tenth it still does, so a tail hidden by the knob is there when it comes back up.
+- **Faster mixing from a chord on.** Voices share a filter in pairs from two voices on, and whole control ticks are mixed voice by voice from four. Both used to need 16. The samples are the same.
 
-The two faster ways to mix voices now start earlier: voices share a filter in pairs from two voices on, and whole control ticks are mixed voice by voice from four. Both used to need all 16, so losing one voice made the other 15 dearer. The samples are the same.
+The MPC edition is unchanged.
 
-| Playing | Mean, .32 | Mean, .33 | Peak, .32 | Peak, .33 |
-| --- | ---: | ---: | ---: | ---: |
-| Four single notes held (Velvet Nebula) | 76,346 | 68,813 | 79,268 | 71,777 |
-| One chord held (Crystal Harp) | 78,696 | 69,288 | 79,498 | 74,303 |
-| One chord let go and left to ring (Reverie) | 57,669 | 46,625 | 85,750 | 80,969 |
-| Three pads, a change every second (Reverie) | 128,246 | 114,782 | 153,629 | 137,067 |
-| Three pads, a change every half second (Reverie) | 130,723 | 126,857 | 156,796 | 157,501 |
-| Three pads, short stabs (Velvet Nebula) | 149,062 | 144,832 | 185,451 | 173,401 |
-| Five chords held, everything up (`worst`) | 161,797 | 162,270 | 163,458 | 164,116 |
+| Playing | Mean, .29 | Mean, .32 | Mean, .34 | Peak, .29 | Peak, .32 | Peak, .34 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One chord held (Crystal Harp) | 90,882 | 78,751 | 66,993 | 91,708 | 79,498 | 74,162 |
+| One chord let go and left to ring (Reverie) | 50,197 | 45,459 | 31,363 | 99,267 | 82,815 | 77,839 |
+| Three pads, a change every second (Reverie) | 224,554 | 142,377 | 138,632 | 261,771 | 153,629 | 153,231 |
+| Three pads, a change every half second (Velvet Nebula) | 292,125 | 157,438 | 156,797 | 336,131 | 176,325 | 173,795 |
+| Three pads, a change every quarter second (Velvet Nebula) | 304,705 | 155,338 | 157,043 | 331,971 | 171,666 | 172,156 |
+| Three pads, short stabs (Velvet Nebula) | 302,523 | 156,356 | 157,272 | 337,350 | 172,681 | 173,301 |
 
-These are guest instructions for each 64-frame callback at 44.1 kHz under Cortex-A9 QEMU. After a chord is let go the effects sleep after 12.5 seconds on average over the 25 factory sounds, instead of 16.7. With all 16 voices in use, looking for tails to end costs 0.2% to 0.8% more. The counts are not time, and this build has not run on an SP-16.
+These are guest instructions for each 64-frame callback at 44.1 kHz under Cortex-A9 QEMU, without the first third of each run. The longer fades cost up to 1.1% in fast changes. In the 192 strikes of five chords (`--passage`) the mean rises by 2.5% to 187,252 and the peak by 0.6% to 309,265. The counts are not time, and this build has not run on an SP-16.
 
-38 of the 85 fingerprints changed. A voice that ends earlier no longer draws from the random generator that all voices share, so the drift of the others takes different values from there on.
+Of the 85 fingerprints 26 differ from 0.4.4-sp16.32. 25 of them play more than 16 voices. The other one, `sleep-wake`, renders the moment the effects go to sleep. All 25 factory sounds in the test give the same samples as in 0.4.4-sp16.29.
 
 ### Sixteen voices in 0.4.4-sp16.32
 
@@ -539,7 +541,7 @@ The SP-16 edition plays 16 voices in all, three to four chords. It had 24. The s
 
 - **What stays the same.** Anything that needs no more than 16 voices gives the same samples as before, among them all 25 factory sounds in the fingerprint test. Notes are still taken in the same order: the quietest one dying away first, then the oldest one held.
 - **What sounds different.** From the 17th voice on, a tail or a held note ends sooner than it did. 32 of the 82 earlier fingerprints play more than 16 voices and changed for that reason. No render differs before its 17th voice.
-- **Notes leave without a click.** A note that is taken over fades out in 5.8 ms instead of 0.7 ms, because it is now louder when it goes.
+- **Notes leave without a click.** A note that is taken over fades out in 5.8 ms instead of 0.7 ms, because it is now louder when it goes. 0.4.4-sp16.34 replaces this fade.
 - **The reverb comes to rest.** After Rev Size moved, also by picking another sound, the length of the reverb's lines stopped just short of its target. The feedback gains were then worked out again 2,756 times a second until the plug-in slept. The AArch64 edition had this too.
 
 | Scene | Mean at `7e8af20` | Mean, .32 | Peak at `7e8af20` | Peak, .32 |
@@ -658,7 +660,7 @@ At callback 128, this intermediate build raised modeled data misses in nine of t
 
 ### SP-16 voice-major rendering and code order
 
-When at least 16 voices (four since 0.4.4-sp16.33) hold steady across two to four whole 16-sample ticks (no moving knobs, no voice that may end or let go early, and nearest-rounding NEON active), the ARMv7 renderer mixes those ticks one voice pair at a time instead of tick by tick. Each tick still reads the samples it needs. Processing consecutive ticks for the same voices helps their state and wavetable rows stay in cache. The effects then run in tick order. Clocks, steal fades (at most two ticks), newest-voice tracking, random draws and per-tick Motion caches are resolved in tick order so every sample adds the exact same floats in the exact same order. Keeping the control tick's tail inside `tick()`, using 32-bit Motion readiness words, storing active voice indices densely, and moving `advanceClocks()` out of line keep the `.clap` at 3,730,316 bytes and eliminate the light-patch and split-callback regressions of the initial voice-major trial. The 26 placed audio functions received a new order chosen from 10,509 evaluated orders by replaying 13 recorded data and instruction traces through the cache model; the rebuilt binary matched every predicted count on all 13 runs.
+When at least 16 voices (four since 0.4.4-sp16.34) hold steady across two to four whole 16-sample ticks (no moving knobs, no voice that may end or let go early, and nearest-rounding NEON active), the ARMv7 renderer mixes those ticks one voice pair at a time instead of tick by tick. Each tick still reads the samples it needs. Processing consecutive ticks for the same voices helps their state and wavetable rows stay in cache. The effects then run in tick order. Clocks, steal fades (at most two ticks, up to 96 since 0.4.4-sp16.34), newest-voice tracking, random draws and per-tick Motion caches are resolved in tick order so every sample adds the exact same floats in the exact same order. Keeping the control tick's tail inside `tick()`, using 32-bit Motion readiness words, storing active voice indices densely, and moving `advanceClocks()` out of line keep the `.clap` at 3,730,316 bytes and eliminate the light-patch and split-callback regressions of the initial voice-major trial. The 26 placed audio functions received a new order chosen from 10,509 evaluated orders by replaying 13 recorded data and instruction traces through the cache model; the rebuilt binary matched every predicted count on all 13 runs.
 
 Against the previous build (`565b011d6e44a56025c5c948c7588faf84b407bb5a8152981757dbb8d9790967`), this candidate (`5dcdfebc35e626fe329b4ead52f22c7a45ea78d5205b39d9a34594a24c83111c`) rendered identical stereo samples across all 81 fingerprints (factory presets and block sizes included) and 123 A/B scenes (including beat-synced retrigger, LFO wrap, strum, phaser and release across block sizes 16–256). The reverb and wave-level tests, `sp16-check-glibc` (`<= 2.13`), ten static panel captures and the `sp16plugins-check --unit` conformance report all matched. Mean Cortex-A9 QEMU guest instructions fell on all 17 workloads (−0.09% to −0.70%, including `pad` and all six unchanged-parameter splits `split-1f` through `split-15f`), and peaks fell on 15 of 17; `hit-offset` peak rose by 432 (+0.12%, 348,266 → 348,698) and `hit-dense` peak rose by 710 (+0.19%, 373,136 → 373,846). On the 3,467-block 192-chord passage, 3,325 callbacks fell, the mean fell from 261,413.0 to 260,108.9, the 64-follow-up p95 fell from 410,310 to 410,266, and the follow-up peak rose by 81 from 414,091 to 414,172.
 

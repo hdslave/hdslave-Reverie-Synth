@@ -30,14 +30,15 @@ namespace reverie
 #ifdef REVERIE_SP16
 // Every voice costs the unit's audio thread the same, heard or not, and the long releases kept 24 of them busy.
 constexpr int maxVoices = 16;
-// A stolen voice fades over this many control ticks (5.8 ms at 44.1 kHz): with fewer voices, tails are taken while they
-// are louder. A fade costs as much as a voice, so past `longFades` at once the next ones take the short fade.
-constexpr int stealTicks = 16, longFades = 8;
+// With fewer voices, tails are taken while they are louder. As loud as the loudest voice, one fades over `stealTicks`
+// control ticks (8.7 ms at 44.1 kHz); a quieter one takes fewer. One whose new note waits for its turn in a strum fades
+// until then, `strumFade` (35 ms) at most: the two are never computed together. The other fades cost a voice each on
+// top, so past `longFades` of them at once the next ones are short.
+constexpr int stealTicks = 24, shortStealTicks = 2, strumFade = 96, longFades = 8;
 #else
 constexpr int maxVoices = 24;
-constexpr int stealTicks = 2, longFades = maxVoices;
+constexpr int stealTicks = 2;
 #endif
-constexpr int shortStealTicks = 2;
 constexpr int maxUnison = 4;
 constexpr int maxStreams = 2 * maxUnison;
 constexpr float outputGain = 2.15f; // a note's level before the chord's 1 / sqrt (notes): a full chord near -19 dBFS RMS
@@ -122,12 +123,12 @@ inline void motionPoint (int shape, float t, float& px, float& py)
 
 struct Envelope
 {
-    enum Stage : uint8_t { idle, attack, decay, release, vanish }; // vanish: a release nobody hears any more (SP-16)
+    enum Stage : uint8_t { idle, attack, decay, release };
     Stage stage = idle;
     float level = 0.0f;
     struct Coefs
     {
-        float attack = 0.0f, decay = 0.0f, sustain = 0.0f, release = 0.0f, vanish = 1.0f;
+        float attack = 0.0f, decay = 0.0f, sustain = 0.0f, release = 0.0f;
 
         void update (float a, float d, float s, float r, float tickMs)
         {
@@ -136,11 +137,7 @@ struct Envelope
             };
             if (a != attackKnob) attack = coefficient (envMs (a), 1.609f), attackKnob = a;
             if (d != decayKnob) decay = coefficient (envMs (d), 4.6f), decayKnob = d;
-            if (r != releaseKnob)
-            {
-                release = coefficient (envMs (r), 6.9f), releaseKnob = r;
-                vanish = std::max (release, coefficient (20.0f, 1.0f));
-            }
+            if (r != releaseKnob) release = coefficient (envMs (r), 6.9f), releaseKnob = r;
             sustain = s;
         }
 
@@ -164,12 +161,6 @@ struct Envelope
                 level -= level * c.release;
                 if (level < 1e-4f) level = 0.0f, stage = idle;
                 break;
-#ifdef REVERIE_SP16
-            case vanish:
-                level -= level * c.vanish;
-                if (level < 1e-4f) level = 0.0f, stage = idle;
-                break;
-#endif
             default: break;
         }
         return level;
@@ -416,6 +407,7 @@ public:
         const int notLetGo = strumTicks > 0.0f ? strumHeld : -1; // each new note's releaseIn
         const float human = chordSet[ParamId::humanize];
         const float norm = 1.0f / std::sqrt ((float) std::max (count, 1));
+        NewNote next = newNote();
 #if defined(REVERIE_SP16) && defined(__arm__)
         ChordSlots slots;
         if (reused < count) slots = chordSlots (group);
@@ -443,13 +435,14 @@ public:
 #endif
                 continue;
             }
-#if defined(REVERIE_SP16) && defined(__arm__)
-            Voice& v = allocate (group, slots);
-#else
-            Voice& v = allocate (group);
-#endif
             int wait = strumTicks == 0.0f ? 0 : (int) std::lround (strumTicks * (float) i);
             if (human > 0.0f) wait += (int) (human * human * 0.02f * tickRate * rng.unit()); // up to 20 ms late
+            next.wait = wait;
+#if defined(REVERIE_SP16) && defined(__arm__)
+            Voice& v = allocate (group, next, slots);
+#else
+            Voice& v = allocate (group, next);
+#endif
             start (v, key, group, notes[i], vel, gain, i, count, isBass, wait, latching, notLetGo);
             v.jitter = jitter, v.level = level;
             v.pressed = true, v.channel = channel, v.noteId = noteId, v.strikeVelocity = velocity;
@@ -525,7 +518,7 @@ public:
             input.struck.set (key);
         }
         const uint32_t group = ++groups;
-        Voice& voice = allocate (group);
+        Voice& voice = allocate (group, newNote());
         start (voice, key, group, keyNote (key), velocity, velocity * outputGain, 0, 1, false, 0, false);
         voice.jitter = 1.0f;
         voice.level = outputGain;
@@ -969,6 +962,10 @@ private:
     uint32_t fadingSlots = 0;
     // The control ticks each busy slot has yet to start. Its fade ends with the last of them.
     uint8_t fadeTicksLeft[maxVoices] {};
+#ifdef REVERIE_SP16
+    uint32_t strumFades = 0; // the fades that end before the note they make room for begins
+    bool mayBeSilent = false; // a held note's envelope is at 0: only then do the mixers look for silent voices, tick by tick
+#endif
     static_assert (maxVoices <= 32, "a bit a slot");
     uint32_t noise = 0x1234567u;
     float airLp[2] {}, airHp[2] {};
@@ -1240,12 +1237,38 @@ private:
             if (v.active && v.channel == channel && v.sustained) releaseVoice (v);
     }
 
+    // A voice the mixers leave out. A note that waits for its turn in a strum is none: its first samples are to come.
+    bool silent ([[maybe_unused]] const Voice& v) const
+    {
+#ifdef REVERIE_SP16
+        return __builtin_expect (mayBeSilent, false) && v.silent();
+#else
+        return false;
+#endif
+    }
+
+    // What a voice that makes room must know of the note that takes it.
+    struct NewNote
+    {
+        int wait = 0; // the ticks until it begins
+        int32_t loudest = 0; // loudestVoice() at the strike
+    };
+
+    NewNote newNote() const
+    {
+#ifdef REVERIE_SP16
+        return { 0, loudestVoice() };
+#else
+        return {};
+#endif
+    }
+
     // A voice for a note of chord `group`: a free one, else the quietest letting go, else the oldest held, each
     // taken from another chord first (a chord struck when every voice began on this sample never takes its own
     // notes). Of voices born on one sample the earliest chord's go first (chords count up), so a fifth chord struck
     // with four others takes the first one's notes, not the fourth's. The stolen voice's sound fades out apart (no
     // click) and it starts clean.
-    Voice& allocate (uint32_t group)
+    Voice& allocate (uint32_t group, NewNote next)
     {
         const auto rather = [group] (const Voice& v, const Voice* best, bool quieter) {
             if (best == nullptr) return true;
@@ -1262,7 +1285,7 @@ private:
         if (best == nullptr)
             for (auto& v : voices)
                 if (rather (v, best, false)) best = &v;
-        fadeOut (*best);
+        fadeOut (*best, next);
         best->active = false;
         return *best;
     }
@@ -1334,11 +1357,11 @@ private:
         return same;
     }
 
-    Voice& allocate (uint32_t group, ChordSlots& slots)
+    Voice& allocate (uint32_t group, NewNote next, ChordSlots& slots)
     {
         // Glide can put existing voices in this chord before the first
         // allocation. Keep the per-voice group preference in that case.
-        if ((int32_t) slots.tied < 0) return allocate (group);
+        if ((int32_t) slots.tied < 0) return allocate (group, next);
         if (__builtin_expect (slots.tied == 0, 1))
         {
             if (slots.free != 0)
@@ -1357,7 +1380,7 @@ private:
         slots.tied &= slots.tied - 1;
         Voice& voice = voices[best];
         voice.active = false; // fadeOut copies only the render state
-        fadeOut (voice);
+        fadeOut (voice, next);
         return voice;
     }
 #endif
@@ -1382,10 +1405,31 @@ private:
     }
 #endif
 
+#ifdef REVERIE_SP16
+    // The loudest voice when a key is struck, as the bits of its gain: those of a positive float are close to its logarithm.
+    int32_t loudestVoice() const
+    {
+        float loudest = 0.0f;
+        for (const auto& v : voices) loudest = std::max (loudest, v.ampNow);
+        int32_t bits;
+        std::memcpy (&bits, &loudest, sizeof (bits));
+        return bits;
+    }
+
+    // The control ticks a stolen voice fades over by its loudness: `stealTicks` for the loudest voice, two and a half
+    // fewer for each halving (6 dB) below it.
+    static int fadeTicks (const Voice& taken, int32_t loudest)
+    {
+        int32_t bits;
+        std::memcpy (&bits, &taken.ampNow, sizeof (bits));
+        return std::max (stealTicks - (((loudest - bits) >> 20) * 5 >> 4), shortStealTicks);
+    }
+#endif
+
     // A stolen voice's sound, ramped to silence in a free slot (a busy one is never taken: with all of them fading, the
     // voice stops at once). The ramp ends with a control tick: this one counts as the first, also on its first sample,
     // where it has yet to run and count down.
-    void fadeOut (Voice& v)
+    void fadeOut (Voice& v, [[maybe_unused]] NewNote next)
     {
         constexpr uint32_t all = maxVoices == 32 ? ~0u : (1u << maxVoices) - 1u;
         if (v.waitTicks > 0 || (v.ampNow <= 1e-6f && v.airNow <= 1e-6f) || fadingSlots == all) return;
@@ -1403,12 +1447,19 @@ private:
 #else
         f = v;
 #endif
-        const int ticks = __builtin_popcount (fadingSlots) < longFades ? stealTicks : shortStealTicks;
+        const uint32_t bit = 1u << slot;
+#ifdef REVERIE_SP16
+        int ticks = fadeTicks (v, next.loudest);
+        strumFades &= ~bit;
+        if (next.wait >= ticks) ticks = std::min (next.wait, strumFade), strumFades |= bit;
+        else if (__builtin_popcount (fadingSlots & ~strumFades) >= longFades) ticks = std::max (next.wait, shortStealTicks);
+#else
+        constexpr int ticks = stealTicks;
+#endif
         const float samples = (float) (ticks * tickSize - tickPos);
         f.ampStep = -v.ampNow / samples;
         f.airStep = -v.airNow / samples;
         f.morphStep[0] = f.morphStep[1] = 0.0f;
-        const uint32_t bit = 1u << slot;
         fadingSlots |= bit;
         fadeTicksLeft[slot] = (uint8_t) (tickPos == 0 ? ticks : ticks - 1);
     }
@@ -1498,10 +1549,6 @@ private:
         bool heard = true; // a voice that is not silent()
         [[maybe_unused]] float newestFilter = 0.0f;
         bool mixed = false;
-#ifdef REVERIE_SP16
-        const int beforeQuiet = quietTicks - (int) (now / tickSize % quietTicks); // no batch of ticks runs past the next one
-        if (beforeQuiet == quietTicks && activeCount != 0) endQuietNotes();
-#endif
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         if (__builtin_expect (aheadLeft > 0, false))
         {
@@ -1511,10 +1558,9 @@ private:
             mixed = true;
             goto tick_end;
         }
-        if (frames >= 2 * tickSize && activeCount >= byVoiceMinimum && beforeQuiet >= 2 && now >= byVoiceAfter)
+        if (frames >= 2 * tickSize && activeCount >= byVoiceMinimum && ! mayBeSilent && now >= byVoiceAfter)
         {
-            const int whole = (int) std::min<uint32_t> (frames / tickSize, byVoiceTicks);
-            const int ticks = renderByVoice (left, right, std::min (whole, beforeQuiet), ahead);
+            const int ticks = renderByVoice (left, right, (int) std::min<uint32_t> (frames / tickSize, byVoiceTicks), ahead);
             if (ticks > 0)
             {
                 aheadLeft = ticks - 1, aheadAt = 1;
@@ -1586,6 +1632,9 @@ private:
                 newestVoice = &v;
         if (mayHaveFollowers) followChords();
         heard = false;
+#ifdef REVERIE_SP16
+        mayBeSilent = false;
+#endif
         {
             const uint32_t fpMode = scalarFpMode();
             for (auto& v : voices)
@@ -1690,26 +1739,6 @@ private:
             const float gain = ((float) ending - (float) (tickPos + j) / (float) tickSize) / (float) endingTicks;
             left[j] *= gain, right[j] *= gain;
         }
-    }
-
-    // Every `quietTicks` control ticks: a note that is letting go 38 dB under the loudest note sounding is hidden by it.
-    // It fades out within a tenth of a second and frees its voice, instead of falling to -80 dB at the pace of a long
-    // Release. A chord ringing by itself falls together and is left alone. How the limit was found: docs/sp16-software-map.md.
-    static constexpr int quietTicks = 16;
-    static constexpr float quietUnderOthers = 0.0125f;
-
-    __attribute__((noinline)) void endQuietNotes()
-    {
-        float loudest = 0.0f;
-        bool falling = false;
-        for (const auto& v : voices)
-            if (v.active && v.waitTicks == 0)
-                loudest = std::max (loudest, v.ampNow), falling |= v.amp.stage == Envelope::release;
-        if (! falling) return;
-        for (auto& v : voices)
-            if (v.active && v.waitTicks == 0 && v.amp.stage == Envelope::release
-                && v.ampNow < quietUnderOthers * loudest)
-                v.amp.stage = Envelope::vanish;
     }
 #endif
 
@@ -1996,7 +2025,8 @@ private:
         const int left = starting ? tickSize - tickPos : tickSize; // samples until the next tick
 #ifdef REVERIE_SP16
         float amp = v.amp.step (sh.amp);
-        if (amp < 3e-5f && v.amp.stage == Envelope::decay && sh.amp.sustain <= 0.0f) amp = v.amp.level = 0.0f; // Voice::silent()
+        if (amp < 3e-5f && v.amp.stage == Envelope::decay && sh.amp.sustain <= 0.0f)
+            amp = v.amp.level = 0.0f, mayBeSilent = true; // Voice::silent()
 #else
         const float amp = v.amp.step (sh.amp);
 #endif
@@ -2422,7 +2452,7 @@ private:
             std::fill (right, right + n, 0.0f);
 #endif
             for (auto& v : voices)
-                if (v.active && v.waitTicks == 0 && ! v.silent())
+                if (v.active && v.waitTicks == 0 && ! silent (v))
                 {
                     breathing |= v.airNow > 0.0f || v.airStep > 0.0f;
                     renderVoice (v, left, right, air, n, mix);
@@ -3383,7 +3413,7 @@ private:
             pending = &voice;
         };
         for (auto& v : voices)
-            if (v.active && v.waitTicks == 0 && ! v.silent())
+            if (v.active && v.waitTicks == 0 && ! silent (v))
             {
                 breathing |= v.airNow > 0.0f || v.airStep > 0.0f;
                 add (v);
@@ -3479,7 +3509,7 @@ private:
         {
             const Voice& v = voices[i];
             if (! v.active) continue;
-            if (v.choking || v.releaseIn > 0 || v.silent()) return -1;
+            if (v.choking || v.releaseIn > 0) return -1;
             if (__builtin_expect (! v.gated, false))
             {
                 if (v.waitTicks > 0 || endsWithin (v.amp, ticks)) return -1;

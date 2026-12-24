@@ -1,5 +1,5 @@
-// Check what bounds the SP-16's load: 16 voices in all, a stolen voice that leaves without a click, a reverb that comes
-// to rest after its Size moved, and notes and effects that end once nobody can hear them, but not before.
+// Check what bounds the SP-16's load: 16 voices in all, a stolen voice that leaves without a click and in its own time,
+// a reverb that comes to rest after its Size moved, and silent notes and effects that end, but none that can be heard.
 #include "engine.h"
 #include <cmath>
 #include <cstdio>
@@ -140,8 +140,8 @@ static void reverbSettles()
         }
 }
 
-// Release 3 s: a tail is 38 dB down after 1.9 s, and at the -80 dB where a voice ends after 4 s.
-static void quietNotesEnd()
+// A tail ends when it has faded by itself, at -80 dB, or when a new note needs its voice: never because others are louder.
+static void tailsRingOut()
 {
     using namespace ParamId;
     Player p;
@@ -156,8 +156,53 @@ static void quietNotesEnd()
     p.engine->noteOn (36, 0.8f), p.play (100), p.engine->noteOff (36), p.play (4);
     p.engine->noteOn (43, 0.8f), p.play (20);
     const int both = p.sounding();
-    const double hidden = p.until (both - chord, 10.0);
-    check (hidden > 1.6 && hidden < 2.3, "a tail 38 dB under a held chord frees its voices", hidden);
+    const double under = p.until (both - chord, 10.0) + 20.0 * 64.0 / 44100.0;
+    check (std::fabs (under - own) < 0.05, "it keeps it under a louder chord too", under);
+}
+
+// How a chord takes over the voices of ringing notes: the sound it takes away, as the difference between a passage with
+// and without the strike of a silent chord. Sixteen single notes ring, and the strike takes the first of them. Returns
+// how much of them is missing 0-4, 8-12, 16-20 and 28-32 ms after the strike, against 60 ms on, when they are gone (over
+// 1 because they fade by themselves too).
+static std::vector<double> takenAway (float strumTime, float takenVelocity)
+{
+    using namespace ParamId;
+    std::vector<float> sound[2];
+    size_t strike = 0;
+    for (int struck = 0; struck < 2; ++struck)
+    {
+        Player p;
+        p.alone(), p.set (velocity, 1.0f), p.set (cutoff, 1.0f);
+        for (int id : { (int) motionDepth, (int) lfoPitch, (int) lfoWave, (int) lfoCutoff, (int) filterEnv, (int) drift }) p.set (id, 0.0f);
+        p.engine->prepare (44100.0);
+        for (int n = 0; n < 16; ++n) p.engine->keyOn (60 + n, n < 8 ? takenVelocity : 0.9f, 0), p.play (2);
+        p.play (60);
+        p.set (strum, strumKnob (strumTime)), p.engine->inputModeChanged(), p.play (4);
+        if (p.sounding() != 16) check (false, "sixteen notes ring before the strike", p.sounding());
+        strike = p.left.size();
+        if (struck != 0) p.engine->noteOn (41, 0.0f);
+        p.play (100);
+        sound[struck] = p.left;
+    }
+    const auto missing = [&] (double from, double to)
+    {
+        double sum = 0.0;
+        const size_t a = strike + (size_t) (from * 44.1), b = strike + (size_t) (to * 44.1);
+        for (size_t i = a; i < b; ++i) sum += std::pow ((double) sound[0][i] - sound[1][i], 2.0);
+        return std::sqrt (sum / (double) (b - a));
+    };
+    const double all = missing (60.0, 120.0);
+    return { missing (0.0, 4.0) / all, missing (8.0, 12.0) / all, missing (16.0, 20.0) / all, missing (28.0, 32.0) / all };
+}
+
+static void voicesHandOver()
+{
+    const auto loud = takenAway (0.0f, 0.9f), quiet = takenAway (0.0f, 0.02f), strummed = takenAway (10.0f, 0.9f);
+    check (loud[0] < 0.5, "a loud note leaves gently", loud[0]);
+    check (loud[1] > 0.95, "and is gone 8 ms after the strike", loud[1]);
+    check (quiet[0] > 0.8, "a quiet note leaves at once", quiet[0]);
+    check (strummed[0] < 0.6 * loud[0] && strummed[1] < 0.8 * loud[1], "under a strum the old notes leave as the new ones come", strummed[1]);
+    check (strummed[3] > 0.9, "and are gone with its first notes", strummed[3]);
 }
 
 // Held at a Sustain of 0: silent, still held, and back when Sustain is raised.
@@ -269,7 +314,8 @@ int main()
     sixteenVoices();
     stealsAreSmooth();
     reverbSettles();
-    quietNotesEnd();
+    voicesHandOver();
+    tailsRingOut();
     silentNotesStayHeld();
     effectsEnd();
     sameInEveryBlockSize();
