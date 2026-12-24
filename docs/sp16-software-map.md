@@ -818,6 +818,11 @@ allows in 174 of the 175 renders. Crystal Harp reaches 0.2 dB above it in one 46
 measured and left out because the model says they could be heard: ending a chord by itself at -60 dB, ending the old tail of
 a pad struck again, and letting only the newest three chords ring.
 
+**Fewer voices must cost less.** The paired mixer and `renderByVoice` used to run with 16 voices only. When a rule freed the 16th
+voice, the other 15 went back to the slower paths, and Satin Keys cost up to 6.6% more with fewer voices. `pairMinimum` is now 2 and
+`byVoiceMinimum` 4. Neither changes a sample: the fingerprints stay as they are, and `checkTicksAhead` in `tests/sp16.cpp`
+compares one, two and seven pads in blocks of 16, 32, 37, 48 and 64.
+
 `make test-sp16-voices` checks each rule, what it must not end, and equal samples in blocks of 1, 37, 64, 128 and 4096.
 
 ### Reproduce the comparison

@@ -2409,7 +2409,7 @@ private:
 #endif
         const MixOptions mix { fpMode, vectorMix };
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        if (vectorMix && (fadingSlots != 0 || activeCount >= 16))
+        if (vectorMix && (fadingSlots != 0 || activeCount >= pairMinimum))
             breathing = renderStereoMix (left, right, air, fpMode, n);
         else
 #endif
@@ -3359,6 +3359,7 @@ private:
         mixPairAir (a, b, air, n);
     }
 
+    static constexpr int pairMinimum = 2; // two voices share the paired filter; one alone has nothing to share
     REVERIE_AUDIO_CODE (renderStereoMix) __attribute__((noinline)) bool renderStereoMix (float* left, float* right, float* air, uint32_t fpMode, int n)
     {
         // Mix directly into stereo pairs and split the channels once,
@@ -3409,14 +3410,14 @@ private:
         return breathing;
     }
 
-    // A dense voice set renders up to four whole ticks voice by voice: one voice's controls and samples for a tick,
+    // From a chord on, up to four whole ticks render voice by voice: one voice's controls and samples for a tick,
     // then for its next tick, then the next voice. Its wavetable lines and its record stay in the data cache from tick
     // to tick; tick by tick, the other voices evicted them in between. Every sample still adds the voices and then
     // the fades in their slot order, each control takes the random draws it would take tick by tick, and the
     // effects then run tick by tick. Anything that could change which voices sound within the ticks (a voice that
     // may end, a note let go early, a moving knob) keeps the tick-by-tick path. Returns the ticks rendered: 0 to
     // try again on a later tick, -1 when a voice may end.
-    static constexpr int byVoiceTicks = 4, byVoiceMinimum = 16;
+    static constexpr int byVoiceTicks = 4, byVoiceMinimum = 4;
     // What the ticks mixed ahead still need for the rest of their control ticks.
     struct Ahead
     {
