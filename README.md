@@ -484,7 +484,7 @@ docker --context colima run --rm -v "$PWD:/work" -w /work --ulimit stack=2684354
 
 The build output is `build/Reverie-sp16.clap`. On the USB
 stick it is `Plugins/Reverie.clap`, in the plug-in folder every app on the stick
-shares. The release's SP-16 ZIP puts it there. The ARMv7
+shares. The ARMv7
 candidate passed the screen and audio smoke test under QEMU and the glibc
 2.13 check. freesp16's Linux host opened the native preview build on
 `40747ce` and exercised the touchscreen, encoders and sound selection. Unit
@@ -493,7 +493,7 @@ playback and real-time CPU load remain unverified.
 The 0.4.4-sp16.22 source build tracks overlapping strikes of the same pad by CLAP note ID, so either strike can be released or choked independently.
 
 To create a stick ZIP after building, use a local [sp16plugins checkout](https://github.com/hdslave/sp16plugins).
-The ZIP contains `Plugins/Reverie.clap` and `PluginDocs/hdslave Reverie-docs/`, which holds the [SP-16 guide](docs/sp16-guide.md), the illustrated controls and the licenses.
+The ZIP holds what is dragged into the stick's `Plugins` folder: `Reverie.clap`, and the `Reverie` folder with the [SP-16 guide](docs/sp16-guide.md), the illustrated controls and the licenses in `docs/`.
 
 ```sh
 tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.31-SP-16.zip
