@@ -4,7 +4,7 @@ Reverie plays voiced chord progressions from sixteen pads. A two-oscillator wave
 
 ## Install
 
-Unzip the archive at the root of the USB stick that starts your sampler app. The plug-in goes to `Plugins/Reverie.clap` and this folder to `PluginDocs`. If the stick already has a Reverie in `Plugins`, replace it. Projects find the plug-in by its ID and keep their settings.
+Unzip the download on your computer. On the USB stick you start DriftOS from, open the `Plugins` folder (make it at the root of the stick if there is none) and drag `Reverie.clap` and the `Reverie` folder into it. If the computer asks, replace the older copies of these two. This guide and the licences are in `Reverie/docs/`. The older `PluginDocs/hdslave Reverie-docs/` can be deleted. Projects find the plug-in by its ID and keep their settings.
 
 In DriftOS, open the track menu and choose **TRACK TYPE → PLUGIN → SELECT PLUGIN → hdslave Reverie → OPEN UI**.
 
