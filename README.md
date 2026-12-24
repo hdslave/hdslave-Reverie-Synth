@@ -25,7 +25,7 @@
 
 | Platform | Release package | Setup and source |
 | --- | --- | --- |
-| MPC Sample | [0.6.9](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.9/Reverie-0.6.9-MPC-Sample.zip) | [MPC install](#install) · `main` |
+| MPC Sample | [0.6.13](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.13/Reverie-0.6.13-MPC-Sample.zip) | [MPC install](#install) · `main` |
 | SP-16 | [0.4.4-sp16.29](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.29/Reverie-0.4.4-sp16.29-SP-16.zip) | [Install the release](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-v0.4.4-sp16.29#sp-16) · [Build from `sp16-screen`](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-screen#sp-16) |
 | macOS Universal | [0.3.16 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.16/Reverie-0.3.16-macOS-universal.zip) | [Desktop guide](mac-clap/README.md) · `main` |
 | Windows x64 | [0.3.16 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.16/Reverie-0.3.16-Windows-x64.zip) | [Desktop guide](mac-clap/README.md) · `main` |
@@ -625,4 +625,6 @@ image in the `colima-melodee` Docker context; start it with `colima start melode
 ## Licence
 
 The page uses Barlow SemiBold (SIL Open Font License, `licenses/OFL-barlow.txt`);
-the CLAP headers are MIT (`third_party/clap/LICENSE`); `src/melodee_screen.h` and `src/sample_screen.h` are MIT.
+the CLAP headers are MIT (`third_party/clap/LICENSE`); `src/melodee_screen.h` and `src/sample_screen.h` are MIT (`licenses/MIT-melodee-screen.txt`).
+The plug-in links the GCC runtime (libstdc++ and libgcc): GPL 3 with the GCC Runtime Library Exception
+(`licenses/GPL-3.0.txt`, `licenses/GCC-runtime-exception.txt`).
