@@ -26,11 +26,11 @@
 | Platform | Release package | Setup and source |
 | --- | --- | --- |
 | MPC Sample | [0.6.13](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.13/Reverie-0.6.13-MPC-Sample.zip) | [MPC install](#install) · `main` |
-| SP-16 | [0.4.4-sp16.29](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.29/Reverie-0.4.4-sp16.29-SP-16.zip) | [Install the release](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-v0.4.4-sp16.29#sp-16) · [Build from `sp16-screen`](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-screen#sp-16) |
+| SP-16 | [0.4.4-sp16.35](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.35/Reverie-0.4.4-sp16.35-SP-16.zip) | [Install the release](https://github.com/hdslave/hdslave-Reverie-Synth/blob/sp16-v0.4.4-sp16.35/docs/sp16-guide.md#install) · [Build from `sp16-screen`](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-screen#sp-16) |
 | macOS Universal | [0.3.16 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.16/Reverie-0.3.16-macOS-universal.zip) | [Desktop guide](mac-clap/README.md) · `main` |
 | Windows x64 | [0.3.16 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.16/Reverie-0.3.16-Windows-x64.zip) | [Desktop guide](mac-clap/README.md) · `main` |
 
-The [0.4.4-sp16.30 source build](https://github.com/hdslave/hdslave-Reverie-Synth/tree/8453318b9f91e6f8f4d2b1cee989a6a043c5ca37#cost) reduces the work of playing dense chords on the SP-16. In a 192-chord replay under Cortex-A9 emulation, it used 6.5% fewer ARM instructions per audio block on average and 5.1% fewer at peak than the 0.4.4-sp16.29 download. The stereo audio hashes matched. Timing and playback on a physical SP-16 remain unverified.
+On the SP-16, [0.4.4-sp16.35](https://github.com/hdslave/hdslave-Reverie-Synth/releases/tag/sp16-v0.4.4-sp16.35) plays 16 voices, fades old notes out as new ones come in and adds a Key Mode for playing melodies. Under Cortex-A9 emulation, changing between three pads every quarter second (Velvet Nebula) takes 48% fewer ARM instructions per audio block on average than 0.4.4-sp16.29. It has not been tried on a physical SP-16 yet.
 
 Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melodee-sample) / [hdslaveOS](https://github.com/hdslave/hdslaveOS) (64-bit ARM Linux, Cortex-A55). New MPC tracks open on Velvet Night, the first of Reverie’s 46 original progressions. Each has six voicings and plays in any key. The 208 factory progressions remain available for saved projects. A Mood can override either bank with sixteen individually voiced chords. Built for huge, lush, evolving pads: dual morphing wavetable oscillators with unison, drift, and air, a per-note X/Y **Motion** path, an envelope-controlled stereo phaser, ensemble chorus, tempo-synced delay, and a big modulated shimmer reverb across six Frutiger Aero screen pages.
 
@@ -48,7 +48,7 @@ You may use these plug-ins to make, perform, record and sell music, including pa
 
 ## Platform compatibility
 
-All four platforms share 25 factory sounds, 46 Original progressions and 18 Mood sets. MPC Sample and SP-16 also provide the 208 Factory progressions and expose 88 parameters. The macOS and Windows editions expose 86 parameters and add MIDI Learn. CLAP and VST3 on desktop use the same synth and editor.
+All four platforms share 25 factory sounds, 46 Original progressions and 18 Mood sets. MPC Sample and SP-16 also provide the 208 Factory progressions. MPC Sample exposes 88 parameters and SP-16 exposes 89, with its Input Mode. The macOS and Windows editions expose 86 parameters and add MIDI Learn. CLAP and VST3 on desktop use the same synth and editor.
 
 MPC Sample uses the host drum pad map. Both hardware builds accept MIDI tie and slide messages. The SP-16 build adds its six-encoder panel, maps chromatic notes 60–75 to the chord pads and fades held audio when changing sounds. Use the [desktop state import guide](mac-clap/README.md#progression-and-mood) when moving a patch from hardware.
 

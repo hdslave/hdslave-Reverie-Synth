@@ -2,7 +2,7 @@
 
 Play voiced chords on sixteen pads and use X/Y Motion to animate a two-oscillator wavetable patch.
 
-These controls apply to **0.4.4-sp16.29**. The illustrations show 0.4.4-sp16.24. Choose Perform, Synth or Output, then tap a section and bank. Turn SELECT through banks. The six physical encoders follow the active bank.
+These controls apply to **0.4.4-sp16.35**. The illustrations show 0.4.4-sp16.24. Choose Perform, Synth or Output, then tap a section and bank. Turn SELECT through banks. The six physical encoders follow the active bank.
 
 [![Reverie on SP-16 with labeled controls](overview.webp)](overview.webp)
 
@@ -21,6 +21,12 @@ These controls apply to **0.4.4-sp16.29**. The illustrations show 0.4.4-sp16.24.
 | Motion lens | Drag the point to move X and Y. The four routes can animate different sound parameters. |
 
 </details>
+
+## Input mode
+
+On **Perform**, tap **Pad Mode** to switch to **Key Mode**. The same setting is on encoder 6 in **Chords / Feel**.
+Key Mode plays incoming MIDI notes at their own pitch. The touchscreen chord pads and their encoder assignments are inactive.
+Switch back to recall your saved pad settings. Factory sounds keep your selected mode.
 
 ## Parameter sheets
 
