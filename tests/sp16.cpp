@@ -562,9 +562,9 @@ static void checkParameterSpans (const clap_plugin_factory_t& factory)
 
 // Sixteen frames never mix a tick ahead. Compare the same notes and releases
 // with two, three and four ticks at once, plus callbacks that split a tick.
-static void checkDenseSpans (const clap_plugin_factory_t& factory)
+static void checkTicksAhead (const clap_plugin_factory_t& factory)
 {
-    auto play = [&] (unsigned block) {
+    auto play = [&] (unsigned block, int pads) {
         Fixture f;
         assert (block > 0 && block < std::size (f.left)); // room for the guard sample
         f.attach (factory);
@@ -599,26 +599,31 @@ static void checkDenseSpans (const clap_plugin_factory_t& factory)
                 frames -= n;
             }
         };
-        for (int key = 36; key < 42; ++key) span (CLAP_EVENT_NOTE_ON, key, 83);
-        span (CLAP_EVENT_NOTE_ON, 42, 2801); // include LFO wraps under full polyphony
-        for (int key = 36; key <= 42; ++key) span (CLAP_EVENT_NOTE_OFF, key, 37);
+        const int last = 35 + pads;
+        for (int key = 36; key < last; ++key) span (CLAP_EVENT_NOTE_ON, key, 83);
+        span (CLAP_EVENT_NOTE_ON, last, 2801); // include LFO wraps under every voice
+        for (int key = 36; key <= last; ++key) span (CLAP_EVENT_NOTE_OFF, key, 37);
         span (CLAP_EVENT_NOTE_ON, 43, 571); // steal during release, off the tick boundary
         f.stop();
         return stereo;
     };
-    const auto reference = play (16);
-    assert (std::any_of (reference.begin(), reference.end(), [] (float x) { return std::fabs (x) > 1e-5f; }));
-    for (unsigned block : { 32u, 37u, 48u, 64u })
+    // One pad is a single chord, two leave voices free, seven fill all of them and steal.
+    for (int pads : { 1, 2, 7 })
     {
-        const auto actual = play (block);
-        assert (actual.size() == reference.size());
-        for (size_t i = 0; i < reference.size(); ++i)
-            if (std::memcmp (&actual[i], &reference[i], sizeof (float)) != 0)
-            {
-                std::fprintf (stderr, "Dense chord mismatch at block size %u, frame %zu, channel %zu (%a vs %a)\n",
-                              block, i / 2, i % 2, actual[i], reference[i]);
-                assert (false);
-            }
+        const auto reference = play (16, pads);
+        assert (std::any_of (reference.begin(), reference.end(), [] (float x) { return std::fabs (x) > 1e-5f; }));
+        for (unsigned block : { 32u, 37u, 48u, 64u })
+        {
+            const auto actual = play (block, pads);
+            assert (actual.size() == reference.size());
+            for (size_t i = 0; i < reference.size(); ++i)
+                if (std::memcmp (&actual[i], &reference[i], sizeof (float)) != 0)
+                {
+                    std::fprintf (stderr, "Mismatch with %d pads at block size %u, frame %zu, channel %zu (%a vs %a)\n",
+                                  pads, block, i / 2, i % 2, actual[i], reference[i]);
+                    assert (false);
+                }
+        }
     }
 }
 
@@ -1451,13 +1456,13 @@ int main (int argc, char** argv)
 
     f.stop();
 #if defined(__arm__)
-    checkDenseSpans (*factory);
+    checkTicksAhead (*factory);
     checkParameterSpans (*factory);
-    // Both channels of the packaged 0.4.4-sp16.29 instrument, before the oscillator changes.
-    assert (repeatedPadHash (*factory) == 0x0b2dcb3453d22151ull);
-    // Stereo reference from the preceding SP-16 build, including a mode change mid-fade.
-    assert (stealRoundingHash (*factory, false) == 0x33f8aa4304c040bfull);
-    assert (stealRoundingHash (*factory, true) == 0x97e189986dc3c295ull);
+    // Both channels. The samples are those of the packaged 0.4.4-sp16.29 until the fourth strike, the first past 16 voices.
+    assert (repeatedPadHash (*factory) == 0xdaca61913c95498eull);
+    // Stereo reference with the 16 voices and the steal fades of 0.4.4-sp16.35, including a mode change mid-fade.
+    assert (stealRoundingHash (*factory, false) == 0x85c2e5c96413f185ull);
+    assert (stealRoundingHash (*factory, true) == 0xbb055f16ffb63357ull);
 #endif
     entry->deinit();
     dlclose (dylib);
