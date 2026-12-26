@@ -1,6 +1,6 @@
 # hdslave Reverie for SP-16
 
-Reverie plays voiced chord progressions from sixteen pads. A two-oscillator wavetable synth with X/Y Motion, a phaser, ensemble, tempo-synced delay and shimmer reverb makes the sound. This guide is for the SP-16 plug-in, version **0.4.4-sp16.34**.
+Reverie plays voiced chord progressions from sixteen pads. A two-oscillator wavetable synth with X/Y Motion, a phaser, ensemble, tempo-synced delay and shimmer reverb makes the sound. This guide is for the SP-16 plug-in, version **0.4.4-sp16.35**.
 
 ## Install
 

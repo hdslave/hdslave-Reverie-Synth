@@ -1459,10 +1459,10 @@ int main (int argc, char** argv)
     checkTicksAhead (*factory);
     checkParameterSpans (*factory);
     // Both channels. The samples are those of the packaged 0.4.4-sp16.29 until the fourth strike, the first past 16 voices.
-    assert (repeatedPadHash (*factory) == 0xb385795ca9981cc7ull);
-    // Stereo reference with the 16 voices and the steal fades of 0.4.4-sp16.34, including a mode change mid-fade.
-    assert (stealRoundingHash (*factory, false) == 0xdc918e25757a60ccull);
-    assert (stealRoundingHash (*factory, true) == 0x3fa8322eb5a4de98ull);
+    assert (repeatedPadHash (*factory) == 0xdaca61913c95498eull);
+    // Stereo reference with the 16 voices and the steal fades of 0.4.4-sp16.35, including a mode change mid-fade.
+    assert (stealRoundingHash (*factory, false) == 0x85c2e5c96413f185ull);
+    assert (stealRoundingHash (*factory, true) == 0xbb055f16ffb63357ull);
 #endif
     entry->deinit();
     dlclose (dylib);

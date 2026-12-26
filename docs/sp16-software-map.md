@@ -46,7 +46,7 @@ flowchart LR
 | Which chord? | `padOf` maps SP-16 chromatic notes 60–75 and legacy notes 36–51 onto the same 16 slots. The internal touch keys 128–143 have independent ownership. Other MIDI banks select octave shifts. `performanceChord` selects a Mood or the progression, voicing, key and slot. There are 46 Original progressions, 208 Factory progressions, six voicings and 18 Mood sets. [Pad mapping](../src/chords.h) · [Progressions](../src/progressions.h) · [Voicing lookup](../src/voicings.h) · [Mood lookup](../src/mood.h) |
 | Where do the pitches come from? | The factory voice-leading search runs at build time. Playback reads a packed chord from the generated Factory table or the historical Original table. Mood data supplies the original bass and upper intervals. Bass level, transposition, velocity, humanize and strum determine which notes start, how loudly and on which tick. [Generator](../tools/voicings.cpp) · [Original table](../mac-clap/src/voicings.inc) · [Mood data](../src/mood_data.h) · [Engine::noteOn](../src/engine.h) |
 | Who owns a note? | A voice carries channel, key, CLAP note ID, strike group, birth time and chord position. Repeats on the same key and channel at the same sample keep the louder strike and its original jitter. An intervening release permits a fresh strike. Glide can reuse held notes in pitch order. Release, choke, latch, sustain, CC 84 ties, and notes released before their strum turn have distinct paths. Channel silence clears shared effect returns once all their contributing channels are silenced. [Note and controller handling](../src/engine.h) |
-| What happens at capacity? | There are 16 active voice slots. Allocation prefers free slots, then releasing voices, then the oldest held voices, with protection for the incoming chord. An audible stolen voice can occupy one of 16 separate fade slots, for up to 256 samples while fewer than eight fade and for up to 32 samples after that. A simultaneous chord replacement can temporarily render **32 voice states**. Each has up to two oscillators with four unison streams apiece. [Engine::allocate and Engine::fadeOut](../src/engine.h) |
+| What happens at capacity? | There are 16 active voice slots. Allocation prefers free slots, then releasing voices, then the oldest held voices, with protection for the incoming chord. An audible stolen voice can occupy one of 32 separate fade slots, for up to 384 samples. While its new note waits in a strum it can fade for up to 1,536, until that note begins. Past eight fades beside their new notes, further ones take up to 32. A simultaneous chord replacement can temporarily render **32 voice states**, at most eight of the fades for longer than 32 samples. Each has up to two oscillators with four unison streams apiece. [Engine::allocate and Engine::fadeOut](../src/engine.h) |
 
 ## Where DSP time goes
 
@@ -785,11 +785,12 @@ releases kept all 24 busy during ordinary playing. `maxVoices` is 16 in this bui
 which notes are taken is the same: free slots, the quietest releasing voice, then the oldest held one.
 
 - **Steal fades.** With fewer voices a tail is taken while it is louder. `fadeTicksLeft` counts each fade slot's control
-  ticks: 16 instead of two, so the tail leaves without a click. From the ninth fade at once the next ones take two
-  ticks, which bounds the cost of a full keyboard struck again.
+  ticks, more than the two before, so the tail leaves without a click.
+  [How a voice is taken over](#how-a-voice-is-taken-over) has the rules.
 - **Reverb Size.** A line's length glided towards its target until the step was smaller than half of the float's last
   place, up to 0.08 samples short. It never settled, and every control tick recomputed the eight feedback gains with `pow`. A
-  step that no longer moves the length now ends the glide. All fingerprints kept their hashes with this change alone.
+  step that no longer moves the length now ends the glide. All fingerprints kept their hashes with this change alone. After
+  a move of Rev Size it does change samples, so the MPC edition does not have it.
 
 The renders of all scenes were compared with those of 24 voices sample by sample. None differs before the 24-voice
 build starts a 17th voice. `make test-sp16-voices` checks the limit, which chord keeps sounding, the fades' smoothness and the
@@ -805,6 +806,8 @@ samples.
   and the effects sleep as if it were not there. `mayBeSilent` keeps the test out of the mixing loops while no such voice exists.
 - **`tailEnded`.** Without a voice to hear, the effects sleep after 0.5 s under -96 dBFS, plus the delay time when Dly Mix is above
   0, and after a 64-tick fade. While Volume is under 0.1 the earlier rule holds: four seconds under -114 dBFS.
+  `tailHidden` starts the count again when Volume crosses 0.1. Otherwise the silence of a turned-down Volume would count against
+  a delay that is still between two echoes.
 
 A third rule was tried and left out: a releasing voice 38 dB under the loudest one faded out within a tenth of a second. A
 tail rings until it has faded by itself or a new note needs its voice.
@@ -826,6 +829,14 @@ before. `fadeOut` now decides how long the old sound stays, in control ticks of 
   `strumFades` marks these fades.
 - **At most eight long fades beside their new notes** (`longFades`). Further ones end within 2 ticks, as all fades did before
   0.4.4-sp16.32, so a very fast run of chords cannot pile them up.
+- **No longer than the note itself** (`ownTicks`). A choked voice, one in a short release or a short pluck (Sustain at 0) fades over
+  the ticks it would have sounded by itself. A choke of every note and All Sound Off cut the running fades of their channel to 2 ticks (`chokeFades`).
+- **With its own Unison.** A fade renders the streams its voice had. When Unison moves while fades run, `keepFadeUnison` keeps the
+  old counts for them in `fadeUnison`, and `mixOwnUnison` renders those fades last. No other tick pays for it.
+
+There are 32 fade slots (`fadeSlots`). Pads struck a few milliseconds apart with a long strum use more than 16, and a voice that
+found none was cut dead. From the 17th fade on, a voice that has barely begun (`barelyBegun`, 54 dB below full level) stops at once:
+two strikes within a millisecond would otherwise render the first one's notes, unheard, in the most expensive block there is.
 
 `make test-sp16-voices` checks the rules, the takeover, and equal samples in blocks of 1, 37, 64, 128 and 4096.
 
@@ -853,7 +864,7 @@ QEMU_PLUGIN_INCLUDE=/path/to/qemu/include/qemu \
     tools/bench-sp16.sh --cache /path/to/prior/Reverie.clap build/Reverie-sp16.clap
 ```
 
-`--presets` takes the same two files and measures every factory sound with its 24 voices sounding and nine more
+`--presets` takes the same two files and measures every factory sound with all its voices sounding and nine more
 five-chord strikes. It prints the mean and peak instructions of each sound, and fails when the audio of the two files
 differs or a run is incomplete. `BENCH_JOBS` sets how many sounds run at once.
 

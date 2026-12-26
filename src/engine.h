@@ -35,9 +35,13 @@ constexpr int maxVoices = 16;
 // until then, `strumFade` (35 ms) at most: the two are never computed together. The other fades cost a voice each on
 // top, so past `longFades` of them at once the next ones are short.
 constexpr int stealTicks = 24, shortStealTicks = 2, strumFade = 96, longFades = 8;
+constexpr int fadeSlots = 32; // pads struck a few milliseconds apart take more than one set of voices within a strum's fades
+// With a fade for every voice already running, a note that has barely begun stops at once: 54 dB below full level.
+constexpr float barelyBegun = 2e-3f;
 #else
 constexpr int maxVoices = 24;
 constexpr int stealTicks = 2;
+constexpr int fadeSlots = maxVoices;
 #endif
 constexpr int maxUnison = 4;
 constexpr int maxStreams = 2 * maxUnison;
@@ -243,14 +247,10 @@ public:
         sh.amp = {};
         sh.flt = {};
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        for (int i = 0; i < maxVoices; ++i)
-        {
-            fading[i].pan = nullptr;
-            voices[i].shortPanSlot = (uint8_t) i;
-            fading[i].shortPanSlot = (uint8_t) (maxVoices + i);
-        }
-        std::fill_n (panRefs, 2 * maxVoices, uint8_t (0));
-        freePans = ~uint64_t (0) >> (64 - 2 * maxVoices);
+        for (int i = 0; i < maxVoices; ++i) voices[i].shortPanSlot = (uint8_t) i;
+        for (int i = 0; i < fadeSlots; ++i) fading[i].pan = nullptr, fading[i].shortPanSlot = (uint8_t) (maxVoices + i);
+        std::fill_n (panRefs, panSlots, uint8_t (0));
+        freePans = ~uint64_t (0) >> (64 - panSlots);
 #endif
         fadingSlots = 0;
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
@@ -550,6 +550,9 @@ public:
     void choke (int key, int channel = -1, int32_t noteId = -1)
     {
         releaseNotes (key, channel, noteId, true);
+#ifdef REVERIE_SP16
+        if (fadingSlots != 0 && noteId < 0) chokeFades (key, channel);
+#endif
     }
 
     // All Sound Off (CC 120): every voice choked and the effects' tails gone. The effects' resets do no work on their
@@ -687,6 +690,14 @@ public:
 
     bool quiet() const { return ! fxAwake && activeCount == 0; }
 
+    // The voices the last control tick mixed, those that fade out for a new note too (for the tests).
+    int mixedVoices() const
+    {
+        int mixed = __builtin_popcount (fadingSlots);
+        for (const auto& v : voices) mixed += v.active && v.waitTicks == 0 && ! v.silent();
+        return mixed;
+    }
+
     // The chords the pads play now (for the tests).
     const VoicingSet& voicings()
     {
@@ -748,7 +759,8 @@ private:
     static constexpr uint8_t noPan = 0xff;
     // A tick's stream gains keep the rounding mode of its first span, also after the host changes it.
     enum class ShortPan : uint8_t { empty, deferredNearest, nearest, otherMode };
-    static_assert (2 * maxVoices <= 64);
+    static constexpr int panSlots = maxVoices + fadeSlots; // a row an owner at most
+    static_assert (panSlots <= 64);
 #endif
     // Steal fades keep the last render state without carrying the old
     // voice's note, allocation, envelope and modulation bookkeeping.
@@ -954,19 +966,22 @@ private:
     bool volumePrimed = false;
     bool publishedQuiet = false;
     const Voice* newestVoice = nullptr;
-    VoiceRenderState fading[maxVoices];
+    VoiceRenderState fading[fadeSlots];
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
     // Only short event fragments need these gains. Full ticks scan the compact voice state.
-    alignas (16) float shortPanStorage[2 * maxVoices][2 * maxStreams] {};
+    alignas (16) float shortPanStorage[panSlots][2 * maxStreams] {};
 #endif
     uint32_t fadingSlots = 0;
     // The control ticks each busy slot has yet to start. Its fade ends with the last of them.
-    uint8_t fadeTicksLeft[maxVoices] {};
+    uint8_t fadeTicksLeft[fadeSlots] {};
 #ifdef REVERIE_SP16
     uint32_t strumFades = 0; // the fades that end before the note they make room for begins
+    uint32_t ownUnison = 0; // the fades whose voice had other unison counts (fadeUnison) than the voices have now
+    uint8_t fadeUnison[fadeSlots][2] {}, fadeChannel[fadeSlots] {}, fadeKey[fadeSlots] {};
+    bool tailHidden = false; // Volume was too low for tailEnded() to tell a tail from silence
     bool mayBeSilent = false; // a held note's envelope is at 0: only then do the mixers look for silent voices, tick by tick
 #endif
-    static_assert (maxVoices <= 32, "a bit a slot");
+    static_assert (maxVoices <= 32 && fadeSlots <= 32, "a bit a slot");
     uint32_t noise = 0x1234567u;
     float airLp[2] {}, airHp[2] {};
 
@@ -1424,16 +1439,88 @@ private:
         std::memcpy (&bits, &taken.ampNow, sizeof (bits));
         return std::max (stealTicks - (((loudest - bits) >> 20) * 5 >> 4), shortStealTicks);
     }
+
+    // The ticks a stolen voice may fade over at most: `strumFade`, or as long as it would have sounded by itself where
+    // it is choked, in a short release or a pluck that decays to nothing (a straight line of 2 / c ticks holds as much as
+    // losing the share c a tick).
+    int ownTicks (const Voice& taken) const
+    {
+        const bool plucked = taken.amp.stage == Envelope::decay && sh.amp.sustain <= 0.0f;
+        const float lost = taken.choking ? 0.4f : ! taken.gated ? sh.amp.release : plucked ? sh.amp.decay : 0.0f;
+        return lost * (float) strumFade <= 2.0f ? strumFade : std::max ((int) (2.0f / lost), shortStealTicks);
+    }
+
+    // A choke (All Sound Off too) ends the fades of its notes as fast as the voices it chokes.
+    __attribute__((noinline, cold)) void chokeFades (int key, int channel)
+    {
+        for (uint32_t m = fadingSlots; m != 0; m &= m - 1)
+        {
+            const int slot = __builtin_ctz (m);
+            if ((channel < 0 || channel == fadeChannel[slot]) && (key < 0 || key == fadeKey[slot]) && fadeTicksLeft[slot] > shortStealTicks)
+                rampOut (slot, shortStealTicks);
+        }
+    }
+
+    // The unison counts changed. The fades keep the streams and the gains they had.
+    __attribute__((noinline, cold)) void keepFadeUnison (const int (&before)[2])
+    {
+        for (uint32_t m = fadingSlots; m != 0; m &= m - 1)
+        {
+            const uint32_t bit = m & -m;
+            uint8_t (&own)[2] = fadeUnison[__builtin_ctz (m)];
+            if ((ownUnison & bit) == 0) own[0] = (uint8_t) before[0], own[1] = (uint8_t) before[1];
+            const bool differs = own[0] != sh.unison[0] || own[1] != sh.unison[1];
+            ownUnison = differs ? ownUnison | bit : ownUnison & ~bit;
+        }
+    }
+
+    // Mix the fades that kept their own unison counts, one by one, after all others.
+    template <typename Mix>
+    __attribute__((noinline, cold)) void mixOwnUnison (Mix&& mix)
+    {
+        const int now[2] = { sh.unison[0], sh.unison[1] };
+        for (uint32_t m = fadingSlots & ownUnison; m != 0; m &= m - 1)
+        {
+            const int slot = __builtin_ctz (m);
+            sh.unison[0] = fadeUnison[slot][0], sh.unison[1] = fadeUnison[slot][1];
+            mix (fading[slot]);
+        }
+        sh.unison[0] = now[0], sh.unison[1] = now[1];
+    }
 #endif
 
-    // A stolen voice's sound, ramped to silence in a free slot (a busy one is never taken: with all of them fading, the
-    // voice stops at once). The ramp ends with a control tick: this one counts as the first, also on its first sample,
-    // where it has yet to run and count down.
+    // The fades that share the voices' unison counts.
+    uint32_t plainFades() const
+    {
+#ifdef REVERIE_SP16
+        return fadingSlots & ~ownUnison;
+#else
+        return fadingSlots;
+#endif
+    }
+
+    // The fade in a slot goes to silence in a straight line that ends with a control tick: this one counts as the first,
+    // also on its first sample, where it has yet to run and count down.
+    void rampOut (int slot, int ticks)
+    {
+        VoiceRenderState& f = fading[slot];
+        const float samples = (float) (ticks * tickSize - tickPos);
+        f.ampStep = -f.ampNow / samples;
+        f.airStep = -f.airNow / samples;
+        fadeTicksLeft[slot] = (uint8_t) (tickPos == 0 ? ticks : ticks - 1);
+    }
+
+    // A stolen voice's sound fades in a free slot. A busy one is never taken: with all of them fading, the voice stops
+    // at once. Two strikes within a millisecond take the first one's notes too, before anyone has heard them: a fade
+    // each would add half as many voices again to the most expensive block there is.
     void fadeOut (Voice& v, [[maybe_unused]] NewNote next)
     {
-        constexpr uint32_t all = maxVoices == 32 ? ~0u : (1u << maxVoices) - 1u;
+        constexpr uint32_t all = ~0u >> (32 - fadeSlots);
         if (v.waitTicks > 0 || (v.ampNow <= 1e-6f && v.airNow <= 1e-6f) || fadingSlots == all) return;
         const int slot = __builtin_ctz (~fadingSlots);
+#ifdef REVERIE_SP16
+        if (slot >= maxVoices && v.ampNow < barelyBegun && v.airNow < barelyBegun) return;
+#endif
         VoiceRenderState& f = fading[slot];
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
         // Transfer the live pan row and its short-span gains to the new fade.
@@ -1449,19 +1536,19 @@ private:
 #endif
         const uint32_t bit = 1u << slot;
 #ifdef REVERIE_SP16
-        int ticks = fadeTicks (v, next.loudest);
-        strumFades &= ~bit;
-        if (next.wait >= ticks) ticks = std::min (next.wait, strumFade), strumFades |= bit;
-        else if (__builtin_popcount (fadingSlots & ~strumFades) >= longFades) ticks = std::max (next.wait, shortStealTicks);
+        const int own = ownTicks (v);
+        int ticks = std::min (fadeTicks (v, next.loudest), own);
+        const int room = tickPos == 0 ? next.wait - 1 : next.wait; // the ticks that end before the new note begins
+        strumFades &= ~bit, ownUnison &= ~bit;
+        fadeChannel[slot] = (uint8_t) v.channel, fadeKey[slot] = (uint8_t) v.key;
+        if (room >= ticks) ticks = std::min (room, own), strumFades |= bit;
+        else if (__builtin_popcount (fadingSlots & ~strumFades) >= longFades) ticks = std::max (room, shortStealTicks);
 #else
         constexpr int ticks = stealTicks;
 #endif
-        const float samples = (float) (ticks * tickSize - tickPos);
-        f.ampStep = -v.ampNow / samples;
-        f.airStep = -v.airNow / samples;
         f.morphStep[0] = f.morphStep[1] = 0.0f;
         fadingSlots |= bit;
-        fadeTicksLeft[slot] = (uint8_t) (tickPos == 0 ? ticks : ticks - 1);
+        rampOut (slot, ticks);
     }
 
     void start (Voice& v, int key, uint32_t group, int note, float vel, float gain, int index, int size, bool isBass, int wait, bool latching,
@@ -1675,7 +1762,12 @@ private:
         delay.control (smooth[ParamId::dlyMix], (float) (delayDivision * beat), smooth[ParamId::dlyFeedback]);
         reverb.control (smooth[ParamId::revMix], smooth[ParamId::revSize], sh.decay, sh.damp, sh.predelay, smooth[ParamId::shimmer]);
 #ifdef REVERIE_SP16
-        if (heard && ! fxAwake) fxAwake = true, silentTicks = ending = 0; // Sustain brought a silent held note back
+        if (heard && ! fxAwake) // Sustain brought a silent held note back
+        {
+            fxAwake = true, silentTicks = ending = 0;
+            for (const auto& v : voices)
+                if (v.active) fxChannels |= 1u << v.channel;
+        }
 #endif
         // Asleep once nothing sounds and the tails have ended.
         if (fxAwake)
@@ -1697,7 +1789,7 @@ private:
 #endif
             {
                 fxAwake = false;
-                if (active == 0) fxChannels = 0;
+                fxChannels = 0;
                 resetEffects();
             }
         }
@@ -1711,9 +1803,11 @@ private:
     {
         float silence = 2e-6f, seconds = 4.0f; // the longest delay fits in it
 #ifdef REVERIE_SP16
+        // Silence under a Volume that hides the tail says nothing about it: what follows is counted from the start.
+        if (tailHidden != (volumeNow < 0.1f)) tailHidden = ! tailHidden, silentTicks = 0;
         // -96 dBFS, for as long as this delay takes to come round and the reverb's lines after it. Turned down to less
         // than a tenth, Volume hides a tail that it could bring back, so that keeps the long wait.
-        if (volumeNow >= 0.1f)
+        if (! tailHidden)
         {
             silence = silentPeak, seconds = 0.5f;
             if (smooth[ParamId::dlyMix] > 0.0f) seconds += std::min ((float) (delayDivision * 60.0 / tempo), PingPong::longest);
@@ -1728,7 +1822,7 @@ private:
     }
 
 #ifdef REVERIE_SP16
-    static constexpr float silentPeak = 1.5e-5f;
+    static constexpr float silentPeak = 1.5e-5f, silentLevel = 3e-5f; // of the output, and of a held note's envelope
     static constexpr uint32_t endingTicks = 64; // 23 ms at 44.1 kHz
 
     // The last of a tail nobody hears goes to silence in a straight line, over `ending` ticks.
@@ -1831,8 +1925,8 @@ private:
     // line. Nothing reads them, so they have no initializer: one would lengthen the plug-in's constructor and
     // move the oscillator code that follows it.
     static constexpr int panCacheSize = 32;
-    alignas (16) PanGains pans[2 * maxVoices];
-    uint8_t panCache[panCacheSize] {}, lineSpacing[16], panRefs[2 * maxVoices] {};
+    alignas (16) PanGains pans[panSlots];
+    uint8_t panCache[panCacheSize] {}, lineSpacing[16], panRefs[panSlots] {};
     uint64_t freePans = 0;
 
     void releasePan (const PanGains* pan)
@@ -1861,6 +1955,9 @@ private:
         using namespace ParamId;
         const float* p = smooth;
         deriveCurves (p);
+#ifdef REVERIE_SP16
+        const int unisonBefore[2] = { sh.unison[0], sh.unison[1] };
+#endif
         for (int o = 0; o < 2; ++o)
         {
             const uint32_t b = ParamId::osc (o, 0);
@@ -1876,6 +1973,9 @@ private:
             sh.detune[o] = detuneCents (p[b + 6]) * 0.01f;
             sh.level[o] = p[b + 7];
         }
+#ifdef REVERIE_SP16
+        if (fadingSlots != 0 && (sh.unison[0] != unisonBefore[0] || sh.unison[1] != unisonBefore[1])) keepFadeUnison (unisonBefore);
+#endif
         sh.width = p[width];
         sh.air = p[air] * p[air] * 0.35f;
         sh.drift = driftCents (p[drift]) * 0.01f;
@@ -1961,7 +2061,7 @@ private:
             return;
         }
         // Release this voice's old row before claiming one. Even with all
-        // fade slots occupied, at most 2 * maxVoices - 1 owners remain here.
+        // fade slots occupied, at most panSlots - 1 owners remain here.
         releasePan (voice.pan);
         const uint8_t slot = (uint8_t) __builtin_ctzll (freePans);
         panCache[index] = slot;
@@ -2025,7 +2125,7 @@ private:
         const int left = starting ? tickSize - tickPos : tickSize; // samples until the next tick
 #ifdef REVERIE_SP16
         float amp = v.amp.step (sh.amp);
-        if (amp < 3e-5f && v.amp.stage == Envelope::decay && sh.amp.sustain <= 0.0f)
+        if (amp < silentLevel && v.amp.stage == Envelope::decay && sh.amp.sustain <= 0.0f)
             amp = v.amp.level = 0.0f, mayBeSilent = true; // Voice::silent()
 #else
         const float amp = v.amp.step (sh.amp);
@@ -2457,12 +2557,15 @@ private:
                     breathing |= v.airNow > 0.0f || v.airStep > 0.0f;
                     renderVoice (v, left, right, air, n, mix);
                 }
-            for (uint32_t m = fadingSlots; m != 0; m &= m - 1)
+            const auto fade = [&] (VoiceRenderState& f)
             {
-                VoiceRenderState& f = fading[__builtin_ctz (m)];
                 breathing |= f.airNow > 0.0f;
                 renderVoice (f, left, right, air, n, mix);
-            }
+            };
+            for (uint32_t m = plainFades(); m != 0; m &= m - 1) fade (fading[__builtin_ctz (m)]);
+#ifdef REVERIE_SP16
+            if (__builtin_expect ((fadingSlots & ownUnison) != 0, false)) mixOwnUnison (fade);
+#endif
         }
         // Air: one stereo noise in its band, under the sum of the voices' air envelopes (the same sound as a noise
         // a voice, for a twentieth of the work).
@@ -3418,13 +3521,15 @@ private:
                 breathing |= v.airNow > 0.0f || v.airStep > 0.0f;
                 add (v);
             }
-        for (uint32_t mask = fadingSlots; mask != 0; mask &= mask - 1)
+        for (uint32_t mask = plainFades(); mask != 0; mask &= mask - 1)
         {
             VoiceRenderState& v = fading[__builtin_ctz (mask)];
             breathing |= v.airNow > 0.0f;
             add (v);
         }
         if (pending != nullptr) renderIntoMix (*pending, output, air, fpMode, n);
+        if (__builtin_expect ((fadingSlots & ownUnison) != 0, false))
+            mixOwnUnison ([&] (VoiceRenderState& v) { breathing |= v.airNow > 0.0f, renderIntoMix (v, output, air, fpMode, n); });
         const int vectorFrames = n & ~3;
         for (int j = 0; j < vectorFrames; j += 4)
         {
@@ -3484,7 +3589,7 @@ private:
     {
         const uint32_t fpMode = scalarFpMode();
         const uintptr_t l = reinterpret_cast<uintptr_t> (left), r = reinterpret_cast<uintptr_t> (right);
-        if (! fxAwake || dirty || smoothing || stale || mayHaveFollowers
+        if (! fxAwake || dirty || smoothing || stale || mayHaveFollowers || (fadingSlots & ownUnison) != 0
             || (mayHaveLatchedVoices && target[ParamId::latch] < 0.5f) || ! fast::neonMatchesScalar (fpMode)
             || ! (sh.lfoInc >= 0.0f) || (l < r ? r - l : l - r) < (uintptr_t) (ticks * tickSize) * sizeof (float))
             return 0;
@@ -3497,6 +3602,12 @@ private:
         uint32_t anyWrap = 0;
         const float lfoInc = sh.lfoInc;
         const float safeLfo = 0.99999f - (float) ticks * lfoInc;
+        // What is left of a held note's envelope after the ticks where it falls to a Sustain of 0. The effects count
+        // towards their sleep from the very tick it falls silent, so that tick is never one of several.
+        float falls = 1.0f;
+        if (sh.amp.sustain <= 0.0f)
+            for (int t = 0; t < ticks; ++t) falls *= 1.0f - sh.amp.decay;
+        const float silentWithin = falls < 1.0f ? silentLevel * 1.01f : 0.0f;
         // The newest voice that sounds from each tick on: the latest born, then the lowest chord position, then the
         // first slot, as tick() picks it.
         const Voice* newestFrom[byVoiceTicks] {};
@@ -3514,6 +3625,7 @@ private:
             {
                 if (v.waitTicks > 0 || endsWithin (v.amp, ticks)) return -1;
             }
+            else if ((v.amp.stage == Envelope::decay ? v.amp.level : 1.0f) * falls < silentWithin) return -1;
             const uint32_t bit = 1u << count;
             activeSlots[count++] = (uint8_t) i;
             int from = 0;
@@ -3717,7 +3829,7 @@ private:
                     breathing[t] |= (soundsA && a.airNow > 0.0f) || (soundsB && b->airNow > 0.0f);
                     float* out = output + 2 * tickSize * t;
                     float* breath = air + tickSize * t;
-                    if (soundsA && soundsB && a.filterMode == b->filterMode)
+                    if (soundsA && soundsB && a.filterMode == b->filterMode && takesNearestGains (a) && takesNearestGains (*b))
                         renderPairIntoMix (a, *b, out, breath, fpMode, tickSize);
                     else
                     {

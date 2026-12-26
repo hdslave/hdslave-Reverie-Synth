@@ -29,32 +29,32 @@
 #define REVERIE_AUDIO_SECTION_NAME(place) ".text.sorted.reverie." #place
 #define REVERIE_AUDIO_SECTION(place) __attribute__((section (REVERIE_AUDIO_SECTION_NAME (place))))
 #define REVERIE_AUDIO_CODE(function) REVERIE_AUDIO_SECTION (REVERIE_PLACE_##function)
-#define REVERIE_PLACE_renderPairIntoMix 10
-#define REVERIE_PLACE_finishOutput 11
-#define REVERIE_PLACE_control 12
-#define REVERIE_PLACE_delayProcess 13
-#define REVERIE_PLACE_addStereoAir 14
-#define REVERIE_PLACE_prepareShortPan 15
-#define REVERIE_PLACE_renderByVoice 16
-#define REVERIE_PLACE_renderVoice 17
-#define REVERIE_PLACE_playAudition 18
-#define REVERIE_PLACE_routeMotion 19
-#define REVERIE_PLACE_renderStereoMix 20
-#define REVERIE_PLACE_renderIntoMix 22
+#define REVERIE_PLACE_limit 10
+#define REVERIE_PLACE_control 11
+#define REVERIE_PLACE_delayProcess 12
+#define REVERIE_PLACE_voiceModulation 13
+#define REVERIE_PLACE_sharedMotionPoint 14
+#define REVERIE_PLACE_playAudition 15
+#define REVERIE_PLACE_renderPairIntoMix 16
+#define REVERIE_PLACE_renderStereoMix 17
+#define REVERIE_PLACE_handle 18
+#define REVERIE_PLACE_tick 19
+#define REVERIE_PLACE_finishOutput 20
+#define REVERIE_PLACE_addStereoAir 21
+#define REVERIE_PLACE_routeMotion 22
 #define REVERIE_PLACE_fillVoicePan 23
-#define REVERIE_PLACE_voiceModulation 24
-#define REVERIE_PLACE_limit 25
+#define REVERIE_PLACE_renderIntoMix 24
+#define REVERIE_PLACE_renderByVoice 25
 #define REVERIE_PLACE_render 26
-#define REVERIE_PLACE_sharedMotionPoint 27
-#define REVERIE_PLACE_derive 28
-#define REVERIE_PLACE_pluginProcess 29
-#define REVERIE_PLACE_sinesOfPhases 30
-#define REVERIE_PLACE_tellHost 31
-#define REVERIE_PLACE_tick 32
-#define REVERIE_PLACE_noteOn 33
-#define REVERIE_PLACE_handle 34
-#define REVERIE_PLACE_requestPaint 35
-#define REVERIE_PLACE_reverbControl 36
+#define REVERIE_PLACE_prepareShortPan 27
+#define REVERIE_PLACE_tellHost 28
+#define REVERIE_PLACE_derive 29
+#define REVERIE_PLACE_pluginProcess 30
+#define REVERIE_PLACE_sinesOfPhases 31
+#define REVERIE_PLACE_noteOn 32
+#define REVERIE_PLACE_renderVoice 33
+#define REVERIE_PLACE_requestPaint 34
+#define REVERIE_PLACE_reverbControl 35
 #define REVERIE_PLACE_end 99
 #else
 #define REVERIE_AUDIO_CODE(function)
@@ -1018,11 +1018,15 @@ public:
             if (! primed) length[i] = target;
             if (length[i] != target)
             {
-                const float before = length[i];
+                [[maybe_unused]] const float before = length[i];
                 length[i] += (target - length[i]) * std::min (1.0f, tickSeconds / 0.25f); // Size glides (a quarter second)
+                if (std::fabs (length[i] - target) < 0.01f) length[i] = target;
+#ifdef REVERIE_SP16
                 // Near the target a step is less than half of the float's last place and no longer moves the length.
                 // It arrives then too: short of the target it never settled, and every tick worked out the gains again.
-                if (std::fabs (length[i] - target) < 0.01f || length[i] == before) length[i] = target;
+                // (The MPC edition keeps its samples: its lines stay up to a tenth of a sample short.)
+                else if (length[i] == before) length[i] = target;
+#endif
                 lengths = true;
             }
             phase[i] += 6.2831853f * modHz[i] * tickSeconds;
