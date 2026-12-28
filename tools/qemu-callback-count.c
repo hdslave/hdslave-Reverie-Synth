@@ -33,6 +33,9 @@ static void capture(unsigned int cpu, void *user)
         if (followup_count < 64 && blocks + 48 == (8192u + followup_count * 3u * 1103u + 12u) / 64u)
             followups[followup_count++] = cost;
 #endif
+#ifdef REVERIE_BENCH_PRESSURE
+        fprintf(stderr, "block %" PRIu64 " %" PRIu64 "\n", blocks, cost);
+#endif
         sum += cost;
         if (cost > max) max = cost;
         ++blocks;

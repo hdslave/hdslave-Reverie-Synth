@@ -87,7 +87,7 @@ struct Rng
 };
 
 // The path a Motion shape draws, at phase t (cycles), in -1..1 each way.
-inline void motionPoint (int shape, float t, float& px, float& py)
+inline void motionPoint (int shape, float t, float& px, float& py, [[maybe_unused]] uint32_t mode = 0)
 {
     constexpr float tau = 6.2831853f;
     t -= fast::floorPhase (t);
@@ -115,6 +115,25 @@ inline void motionPoint (int shape, float t, float& px, float& py)
             const int k = (int) s;
             float f = s - (float) k;
             f = f * f * (3.0f - 2.0f * f);
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+            if (static_cast<unsigned> (k) < 5 && fast::neonMatchesScalar (mode))
+            {
+                // Each stroke has its own rounded start and end angles. Use
+                // the original polynomial and store the rounded displacement.
+                struct Stroke { float x, y, dx, dy; };
+                constexpr auto stroke = [] (int i)
+                {
+                    const float a0 = 1.5707963f + tau * 0.4f * (float) i, a1 = a0 + tau * 0.4f;
+                    const float x = fast::cos<true> (a0), y = fast::sin<true> (a0);
+                    return Stroke { x, y, fast::cos<true> (a1) - x, fast::sin<true> (a1) - y };
+                };
+                static constexpr Stroke strokes[] { stroke (0), stroke (1), stroke (2), stroke (3), stroke (4) };
+                const Stroke& line = strokes[k];
+                px = line.x + line.dx * f;
+                py = line.y + line.dy * f;
+                break;
+            }
+#endif
             const float a0 = 1.5707963f + tau * 0.4f * (float) k, a1 = a0 + tau * 0.4f;
             px = fast::cos<true> (a0) + (fast::cos<true> (a1) - fast::cos<true> (a0)) * f;
             py = fast::sin<true> (a0) + (fast::sin<true> (a1) - fast::sin<true> (a0)) * f;
@@ -194,6 +213,9 @@ public:
         if (running && std::memcmp (&target[index], &v, sizeof (v)) == 0) return;
         target[index] = v;
         if (paramTable[index].kind != Kind::continuous || ! running) smooth[index] = v;
+#if defined(REVERIE_SP16) && defined(__arm__)
+        else pendingKnobs[index / 32] |= 1u << (index % 32);
+#endif
         dirty = true;
     }
 
@@ -221,7 +243,7 @@ public:
     void reset()
     {
         for (auto& v : voices) v = Voice {};
-        for (int i = 0; i < engineParamCount; ++i) smooth[i] = target[i];
+        snapKnobs();
         resetEffects();
         for (auto& input : channels) input = {};
         fxChannels = 0;
@@ -303,7 +325,7 @@ public:
         // first sample: no glide in from the one before.
         if ((dirty || smoothing) && ((! fxAwake && activeCount == 0) || wokeAt == now))
         {
-            std::memcpy (smooth, target, sizeof (smooth));
+            snapKnobs();
             dirty = smoothing = false;
             stale = true;
             volumeNow = target[ParamId::volume], volumeStep = 0.0f;
@@ -407,10 +429,12 @@ public:
         const int notLetGo = strumTicks > 0.0f ? strumHeld : -1; // each new note's releaseIn
         const float human = chordSet[ParamId::humanize];
         const float norm = 1.0f / std::sqrt ((float) std::max (count, 1));
-        NewNote next = newNote();
 #if defined(REVERIE_SP16) && defined(__arm__)
+        NewNote next;
         ChordSlots slots;
-        if (reused < count) slots = chordSlots (group);
+        if (reused < count) slots = chordSlots (group, next);
+#else
+        NewNote next = newNote();
 #endif
         for (int i = 0; i < count; ++i)
         {
@@ -478,7 +502,7 @@ public:
         velocity = std::clamp (velocity, 0.0f, 1.0f);
         if ((dirty || smoothing) && ((! fxAwake && activeCount == 0) || wokeAt == now))
         {
-            std::memcpy (smooth, target, sizeof (smooth));
+            snapKnobs();
             dirty = smoothing = false;
             stale = true;
             volumeNow = target[ParamId::volume], volumeStep = 0.0f;
@@ -925,6 +949,20 @@ private:
     Rng rng;
     static constexpr int engineParamCount = ParamId::inputMode;
     float target[engineParamCount] {}, smooth[engineParamCount] {};
+#if defined(REVERIE_SP16) && defined(__arm__)
+    // Only continuous targets can lag. A ramp stalled one ULP away must
+    // remain eligible when the next edit wakes the smoother.
+    static constexpr int knobWords = (engineParamCount + 31) / 32;
+    uint32_t pendingKnobs[knobWords] {};
+#endif
+
+    void snapKnobs()
+    {
+        std::memcpy (smooth, target, sizeof (smooth));
+#if defined(REVERIE_SP16) && defined(__arm__)
+        std::fill_n (pendingKnobs, knobWords, 0u);
+#endif
+    }
     float rate = 48000.0f, tickRate = 3000.0f, smoothCoef = 0.016f;
     bool running = false, dirty = true, smoothing = false, stale = true;
     int tickPos = 0;
@@ -1005,13 +1043,21 @@ private:
         float lfoInc = 0.0f, lfoFadeTicks = 1.0f, lfoPitch = 0.0f, lfoCutoff = 0.0f, lfoWave = 0.0f;
         int motion = 0;
         bool retrig = false, sync = false;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        bool distinctRoutes = false;
+#endif
         float depth = 0.0f, spreadPath = 0.0f, mx = 0.0f, my = 0.0f, motionRate = 0.0f;
         double divBeats = 16.0;
         uint8_t routeSlot[motionRouteCount] {}, routeIndex[Dest::count] {};
         float amt[motionRouteCount] {};
         float unisonGain[2] { 1.0f, 1.0f };
-        float at[maxUnison][maxUnison] {}; // each unison voice's place, -1 .. 1, for 1 to 4 of them
+        // Controls only read the current oscillator counts. Fades can temporarily
+        // restore older counts during mixing, after all positions have been used.
+        float at[2][maxUnison] {};
         float volume = 0.7f, ensHz = 0.35f, decay = 5.0f, damp = 5500.0f, predelay = 20.0f;
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        uint8_t routeBytes[32] {};
+#endif
     } sh;
 
     // Voices at a shared Motion point use the same knob and route calculations.
@@ -1019,6 +1065,38 @@ private:
     {
         float lfoDepth, detune, width, damping, level, air, oscGain[2];
     };
+
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+    __attribute__((always_inline)) VoiceModulation vectorModulation (float32x4_t routed) const
+    {
+        const uint8x16_t values = vreinterpretq_u8_f32 (routed);
+        const uint8x8x2_t table = { vget_low_u8 (values), vget_high_u8 (values) };
+        const auto lookup = [&] (int offset)
+        {
+            const uint8_t* order = sh.routeBytes + offset;
+            return vreinterpretq_f32_u8 (vcombine_u8 (vtbl2_u8 (table, vld1_u8 (order)),
+                                                    vtbl2_u8 (table, vld1_u8 (order + 8))));
+        };
+        const float32x4_t offsets = lookup (0);
+        float32x4_t origin = vld1q_lane_f32 (&sh.width, vdupq_n_f32 (1.0f), 2);
+        origin = vld1q_lane_f32 (&sh.reso, origin, 3);
+        const float32x4_t limits = { 2.0f, 3.0f, 1.0f, 1.0f };
+        const float32x4_t zero = vdupq_n_f32 (0.0f);
+        const float32x4_t depths = vminq_f32 (limits, vmaxq_f32 (zero, vaddq_f32 (origin, offsets)));
+
+        // A positive mix attenuates the first oscillator, a negative one the second.
+        // Clamping 1 +/- mix to [0, 1] keeps the same rounded subtraction on the active side.
+        const float32x4_t changes = lookup (16);
+        const float32x4_t scale = { 0.5f, 0.15f, -1.0f, 1.0f };
+        const float32x4_t levels = vld1q_lane_f32 (&sh.air, vdupq_n_f32 (1.0f), 1);
+        const float32x4_t ceiling = { 1.5f, 0.5f, 1.0f, 1.0f };
+        const float32x4_t gains = vminq_f32 (ceiling, vmaxq_f32 (zero, vmlaq_f32 (levels, changes, scale)));
+        const float32x2_t osc = vmul_f32 (vmul_f32 (vld1_f32 (sh.level), vget_high_f32 (gains)), vld1_f32 (sh.unisonGain));
+        return { vgetq_lane_f32 (depths, 0), vgetq_lane_f32 (depths, 1), vgetq_lane_f32 (depths, 2),
+                 2.0f - 1.94f * vgetq_lane_f32 (depths, 3), vgetq_lane_f32 (gains, 0), vgetq_lane_f32 (gains, 1),
+                 { vget_lane_f32 (osc, 0), vget_lane_f32 (osc, 1) } };
+    }
+#endif
 
 #if defined(REVERIE_SP16) && defined(__arm__)
     __attribute__((noinline))
@@ -1051,7 +1129,7 @@ private:
 #if defined(REVERIE_SP16) && defined(__arm__)
     __attribute__((noinline))
 #endif
-    REVERIE_AUDIO_CODE (routeMotion) void routeMotion (MotionRoutes& routes, float px, float py) const
+    REVERIE_AUDIO_CODE (routeMotion) void routeMotion (MotionRoutes& routes, float px, float py, [[maybe_unused]] uint32_t mode = 0) const
     {
         routes.x = sh.mx;
         routes.y = sh.my;
@@ -1060,9 +1138,36 @@ private:
             routes.x = std::clamp (sh.mx + sh.depth * px, -1.0f, 1.0f);
             routes.y = std::clamp (sh.my + sh.depth * py, -1.0f, 1.0f);
         }
-        std::fill_n (routes.amount, motionRouteCount + 1, 0.0f);
-        for (int i = 0; i < motionRouteCount; ++i)
-            routes.amount[sh.routeSlot[i]] += sh.amt[i] * (i < 2 ? routes.x : routes.y);
+        // For repeated destinations preserve both the order and rounding of the sums.
+        const auto accumulate = [&]
+        {
+            std::fill_n (routes.amount, motionRouteCount + 1, 0.0f);
+            for (int i = 0; i < motionRouteCount; ++i)
+                routes.amount[sh.routeSlot[i]] += sh.amt[i] * (i < 2 ? routes.x : routes.y);
+        };
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        if (__builtin_expect (fast::neonMatchesScalar (mode), true))
+        {
+            float32x4_t values;
+            if (__builtin_expect (sh.distinctRoutes, true))
+            {
+                // Each destination owns its numbered slot, with a single term.
+                const auto xy = vcombine_f32 (vdup_n_f32 (routes.x), vdup_n_f32 (routes.y));
+                values = vmlaq_f32 (vdupq_n_f32 (0.0f), vld1q_f32 (sh.amt), xy);
+                routes.amount[0] = 0.0f;
+                vst1q_f32 (routes.amount + 1, values);
+            }
+            else
+            {
+                accumulate();
+                values = vld1q_f32 (routes.amount + 1);
+            }
+            routes.voice = vectorModulation (values);
+            routes.fpMode = mode;
+            return;
+        }
+#endif
+        accumulate();
 #if defined(REVERIE_SP16) && defined(__arm__)
         routes.fpMode = ~0u;
 #endif
@@ -1072,18 +1177,23 @@ private:
     const WaveBank* waveBank = nullptr;
     float motionPathX = 0.0f, motionPathY = 0.0f;
     // One tick's Motion routes for each chord position. Rendering voice by voice keeps one of these for each tick.
-    struct MotionCache
+    // Align each tick, including every element of the look-ahead array.
+    // A chord position then fits into two consecutive 32-byte cache lines.
+    struct alignas (32) MotionCache
     {
         MotionRoutes points[maxChordNotes * (maxChordNotes + 1) / 2];
         uint32_t ready[2];
         float tickPhase;
+        // In retrigger mode only slot zero is used by the free-running panel.
+        // Keep one row per chord position for identical phases in this tick.
+        uint32_t phases[maxChordNotes];
     };
     static_assert (sizeof (MotionCache::points) / sizeof (MotionCache::points[0]) <= 64, "one bit per chord position");
     MotionCache motionCache {};
     MotionCache* motionNow = &motionCache; // the tick the controls run for
 
     __attribute__((noinline))
-    REVERIE_AUDIO_CODE (sharedMotionPoint) MotionRoutes& sharedMotionPoint (int size, int index)
+    REVERIE_AUDIO_CODE (sharedMotionPoint) MotionRoutes& sharedMotionPoint (int size, int index, uint32_t mode)
     {
         // Free-running Motion has one point for each position in a chord of a given size.
         // Sizes are 1 through maxChordNotes. Unsigned division by two needs no sign correction.
@@ -1098,8 +1208,8 @@ private:
                 cache.tickPhase = (float) (motionPhase - fast::floorPhase (motionPhase));
             const float place = slot == 0 ? 0.0f : sh.spreadPath * (float) index / (float) size;
             float x, y;
-            motionPoint (sh.motion, cache.tickPhase + place, x, y);
-            routeMotion (point, x, y);
+            motionPoint (sh.motion, cache.tickPhase + place, x, y, mode);
+            routeMotion (point, x, y, mode);
             // The Motion panel follows the origin of the path.
             if (slot == 0)
             {
@@ -1138,8 +1248,12 @@ private:
 
     void replaceKey (int key, int channel)
     {
+        // A replacement usually skips most of the voice pool on key alone.
+#if defined(REVERIE_SP16) && defined(__arm__)
+#pragma GCC unroll 2
+#endif
         for (auto& v : voices)
-            if (v.active && v.key == key && v.channel == channel && (v.noteId < 0 || ! v.pressed))
+            if (v.key == key && v.active && v.channel == channel && (v.noteId < 0 || ! v.pressed))
             {
                 v.pressed = false;
                 v.noteId = -1;
@@ -1220,9 +1334,12 @@ private:
     // after other pads have been retriggered or its delayed strum has started.
     void releaseNotes (int key, int channel, int32_t noteId, bool choking)
     {
+#if defined(REVERIE_SP16) && defined(__arm__)
+#pragma GCC unroll 2
+#endif
         for (auto& v : voices)
         {
-            if (!v.active || (key >= 0 && key != v.key) || (channel >= 0 && channel != v.channel)
+            if ((key >= 0 && key != v.key) || !v.active || (channel >= 0 && channel != v.channel)
                 || (noteId >= 0 && noteId != v.noteId)) continue;
             v.pressed = false;
             if (choking) v.chokeNow();
@@ -1233,11 +1350,13 @@ private:
             }
         }
         // An identified release cannot clear the same-frame marker for an unaddressed strike.
-        if (noteId >= 0) return;
-        for (int i = 0; i < 16; ++i)
+        if (noteId >= 0 || channel >= 16) return;
+        // Only a wildcard release has to visit every channel.
+        const int end = channel < 0 ? 16 : channel + 1;
+        for (int i = std::max (0, channel); i < end; ++i)
         {
             auto& input = channels[i];
-            if ((channel >= 0 && channel != i) || input.strikeSample != now) continue;
+            if (input.strikeSample != now) continue;
             if (key < 0)
                 input.struck.reset();
             else if (key < int (input.struck.size()))
@@ -1316,12 +1435,20 @@ private:
         uint32_t tied = 0;
     };
 
-    ChordSlots chordSlots (uint32_t group) const
+    ChordSlots chordSlots (uint32_t group, NewNote& next) const
     {
+        // Steal fades use the loudest gain at the strike, before the first
+        // allocation. Read it in the same pass that finds the slots.
         ChordSlots slots;
+        // Positive float bits sort by level. Negative values lose to the
+        // initial zero and subnormals cannot start an audible fade.
+        int32_t loudest = 0;
         for (int i = 0; i < maxVoices; ++i)
         {
             const Voice& voice = voices[i];
+            int32_t level;
+            std::memcpy (&level, &voice.ampNow, sizeof (level));
+            loudest = std::max (loudest, level);
             const uint32_t bit = 1u << i;
             if (! voice.active) slots.free |= bit;
             else
@@ -1331,6 +1458,7 @@ private:
                 else slots.releasing |= bit;
             }
         }
+        next.loudest = loudest;
         return slots;
     }
 
@@ -1670,7 +1798,7 @@ private:
         {
             if (dirty || smoothing)
             {
-                std::memcpy (smooth, target, sizeof (smooth));
+                snapKnobs();
                 dirty = smoothing = false;
                 stale = true;
             }
@@ -1682,17 +1810,35 @@ private:
         if (dirty || smoothing)
         {
             bool moving = false;
+            const auto advance = [&] (int i)
+            {
+                const float previous = smooth[i];
+                smooth[i] += (target[i] - smooth[i]) * smoothCoef;
+                if (std::fabs (target[i] - smooth[i]) <= 1e-6f * (1.0f + std::fabs (target[i])))
+                {
+                    smooth[i] = target[i];
+                    return true;
+                }
+                // At high rates a float may stop changing just outside the tolerance. Keep
+                // its settled value: later ticks would calculate exactly the same coefficients.
+                if (smooth[i] != previous) moving = true;
+                return false;
+            };
+#if defined(REVERIE_SP16) && defined(__arm__)
+            for (int word = 0; word < knobWords; ++word)
+                for (uint32_t bits = pendingKnobs[word]; bits; bits &= bits - 1)
+                {
+                    const int i = 32 * word + __builtin_ctz (bits);
+                    if (smooth[i] == target[i] || advance (i)) pendingKnobs[word] &= ~(bits & -bits);
+                }
+#else
             for (int i = 0; i < engineParamCount; ++i)
             {
                 if (smooth[i] == target[i]) continue;
                 if (paramTable[i].kind != Kind::continuous) { smooth[i] = target[i]; continue; }
-                const float previous = smooth[i];
-                smooth[i] += (target[i] - smooth[i]) * smoothCoef;
-                if (std::fabs (target[i] - smooth[i]) <= 1e-6f * (1.0f + std::fabs (target[i]))) smooth[i] = target[i];
-                // At high rates a float may stop changing just outside the tolerance. Keep
-                // its settled value: later ticks would calculate exactly the same coefficients.
-                else if (smooth[i] != previous) moving = true;
+                advance (i);
             }
+#endif
             dirty = false, smoothing = moving;
             derive();
             stale = false;
@@ -1837,12 +1983,12 @@ private:
 #endif
 
     // The clocks for a new tick, and the Motion path's own point for the page.
-    void tickClocks()
+    void tickClocks ([[maybe_unused]] uint32_t mode = scalarFpMode())
     {
         advanceClocks();
         float px = 0.0f, py = 0.0f;
 #if defined(REVERIE_SP16) && defined(__arm__)
-        sharedMotionPoint (1, 0);
+        sharedMotionPoint (1, 0, mode);
         px = motionPathX, py = motionPathY;
 #else
         motionPoint (sh.motion, (float) (motionPhase - fast::floorPhase (motionPhase)), px, py);
@@ -2011,9 +2157,31 @@ private:
             sh.routeSlot[i] = index;
             sh.amt[i] = p[dests[i] + 1];
         }
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        // The four accumulated routes occupy 16 bytes. Slot zero maps outside
+        // this table, so an unmapped destination reads four zero bytes.
+        const int fields[] = { Dest::lfoDepth, Dest::detune, Dest::width, Dest::resonance,
+                               Dest::level, Dest::air, Dest::oscMix, Dest::oscMix };
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 4; ++j)
+                sh.routeBytes[4 * i + j] = uint8_t (4 * (sh.routeIndex[fields[i]] - 1) + j);
+        static_assert (motionRouteCount == 4);
+        sh.distinctRoutes = sh.routeSlot[1] == 2 && sh.routeSlot[2] == 3 && sh.routeSlot[3] == 4;
+#endif
         for (int o = 0; o < 2; ++o) sh.unisonGain[o] = 1.0f / std::sqrt ((float) sh.unison[o]);
-        for (int n = 1; n <= maxUnison; ++n)
-            for (int s = 0; s < n; ++s) sh.at[n - 1][s] = n == 1 ? 0.0f : -1.0f + 2.0f * (float) s / (float) (n - 1);
+        // Preserve the original constant-folded positions under every host
+        // rounding mode. In particular the two inner lanes are asymmetric.
+        static_assert (maxUnison == 4);
+        static constexpr float positions[maxUnison][maxUnison] {
+            { 0.0f },
+            { -1.0f, 1.0f },
+            { -1.0f, 0.0f, 1.0f },
+            { -1.0f, -1.0f + 2.0f / 3.0f, -1.0f + 4.0f / 3.0f, 1.0f }
+        };
+        static_assert (positions[3][1] == -0x1.555554p-2f && positions[3][2] == 0x1.555558p-2f,
+                       "four-stream positions retain the original rounded divisions");
+        for (int o = 0; o < 2; ++o)
+            std::copy_n (positions[sh.unison[o] - 1], maxUnison, sh.at[o]);
         sh.volume = p[ParamId::volume];
         sh.predelay = predelayMs (p[ParamId::revPredelay]);
     }
@@ -2079,7 +2247,7 @@ private:
         for (int o = 0; o < 2; ++o)
         {
             const int n = sh.unison[o], stream = o * maxUnison;
-            const float32x4_t spread = vmulq_n_f32 (vld1q_f32 (sh.at[n - 1]), width);
+            const float32x4_t spread = vmulq_n_f32 (vld1q_f32 (sh.at[o]), width);
             float32x4_t position = vmlaq_n_f32 (vdupq_n_f32 (home), spread, o == 0 ? 0.8f : -0.8f);
             position = vminq_f32 (vmaxq_f32 (position, vdupq_n_f32 (-1.0f)), vdupq_n_f32 (1.0f));
             const float32x4_t angle = vmulq_n_f32 (vaddq_f32 (position, vdupq_n_f32 (1.0f)), 0.78539816f);
@@ -2096,12 +2264,12 @@ private:
 
 #endif
 
-    MotionRoutes& voiceMotion (const Voice& v, MotionRoutes& local)
+    MotionRoutes& voiceMotion (const Voice& v, MotionRoutes& local, uint32_t mode)
     {
 #if defined(REVERIE_SP16) && defined(__arm__)
         // Free-running voices at the same chord position share all four route sums.
-        if (sh.depth == 0.0f) return sharedMotionPoint (1, 0);
-        if (!sh.retrig) return sharedMotionPoint (v.size, v.index);
+        if (sh.depth == 0.0f) return sharedMotionPoint (1, 0, mode);
+        if (!sh.retrig) return sharedMotionPoint (v.size, v.index, mode);
 #endif
         float px = 0.0f, py = 0.0f;
         if (sh.depth > 0.0f)
@@ -2110,9 +2278,29 @@ private:
                 ? (sh.sync ? (beatClock - v.startBeat) / sh.divBeats : (double) v.ticks * (double) sh.motionRate / (double) tickRate)
                 : motionPhase;
             const float place = v.size > 1 ? sh.spreadPath * (float) v.index / (float) v.size : 0.0f;
-            motionPoint (sh.motion, (float) (t - fast::floorPhase (t)) + place, px, py);
+            const float phase = (float) (t - fast::floorPhase (t)) + place;
+#if defined(REVERIE_SP16) && defined(__arm__)
+            // Strums and releases can give two voices at the same chord
+            // position different clocks. Only reuse an exact match, including
+            // the scalar mode. A collision replaces a row, never a phase.
+            MotionCache& cache = *motionNow;
+            static_assert (maxChordNotes < 32 && sizeof (cache.points) / sizeof (*cache.points) > maxChordNotes);
+            uint32_t key;
+            std::memcpy (&key, &phase, sizeof (key));
+            const uint32_t row = v.index;
+            const uint32_t bit = 2u << row;
+            MotionRoutes& point = cache.points[1 + row];
+            if ((cache.ready[0] & bit) && cache.phases[row] == key && point.fpMode == mode) return point;
+            motionPoint (sh.motion, phase, px, py, mode);
+            routeMotion (point, px, py, mode);
+            cache.phases[row] = key;
+            cache.ready[0] |= bit;
+            return point;
+#else
+            motionPoint (sh.motion, phase, px, py, mode);
+#endif
         }
-        routeMotion (local, px, py);
+        routeMotion (local, px, py, mode);
         return local;
     }
 
@@ -2185,7 +2373,7 @@ private:
 
         // Drift: each oscillator's own slow wander (an Ornstein-Uhlenbeck walk, about half a hertz)
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        if (fast::neonMatchesScalar (fpMode))
+        if (__builtin_expect (fast::neonMatchesScalar (fpMode), true))
         {
             // Consume the same two random values in oscillator order.
             const uint32_t raw0 = rng.next(), raw1 = rng.next();
@@ -2201,7 +2389,7 @@ private:
             for (int o = 0; o < 2; ++o) v.drift[o] += 0.0775f * rng.bipolar() - 0.001f * v.drift[o];
 
         MotionRoutes localRoutes;
-        MotionRoutes& routes = voiceMotion (v, localRoutes);
+        MotionRoutes& routes = voiceMotion (v, localRoutes, fpMode);
         const int slot = (int) (&v - voices);
         tel->x[slot].store (routes.x, std::memory_order_relaxed);
         tel->y[slot].store (routes.y, std::memory_order_relaxed);
@@ -2244,7 +2432,7 @@ private:
                 const int n = sh.unison[o], stream = o * maxUnison;
                 for (int s = 0; s < n; ++s)
                 {
-                    const float at = sh.at[n - 1][s];
+                    const float at = sh.at[o][s];
                     const float pan = std::clamp (home + width * at * (o == 0 ? 0.8f : -0.8f), -1.0f, 1.0f);
                     const float angle = (pan + 1.0f) * 0.78539816f;
                     v.panL[stream + s] = fast::cos (angle);
@@ -2259,19 +2447,32 @@ private:
             }
 #endif
         }
+        const float oct = sh.cutoffOct + sh.envAmt * flt + sh.keyTrack * (v.pitch - 60.0f) / 12.0f + sh.velCut * (v.velocity - 1.0f) * 3.0f
+                    + lfo * sh.lfoCutoff + mod[sh.routeIndex[Dest::cutoff]] * 4.0f;
 #if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
-        float frequencies[2];
-        if (fast::neonMatchesScalar (fpMode))
+        float frequencies[2], cutoffHz;
+        if (__builtin_expect (fast::neonMatchesScalar (fpMode), true))
         {
             float32x2_t pitch = vadd_f32 (vld1_f32 (sh.offset), vdup_n_f32 (pitchMod));
             // Read drift depth directly from its scalar register for both oscillators.
             asm ("vmla.f32 %P0, %P1, %y2" : "+w" (pitch) : "w" (vld1_f32 (v.drift)), "t" (sh.drift));
             const float32x2_t exponent = vmul_n_f32 (vsub_f32 (pitch, vdup_n_f32 (69.0f)), 1.0f / 12.0f);
-            vst1_f32 (frequencies, vmul_n_f32 (fast::exp2 (exponent), 440.0f));
+            // The cutoff uses the same power of two as the two pitches. Calculate all three
+            // with one polynomial, keeping the scalar operation order in every lane.
+            const float32x4_t hz = fast::exp2 (vcombine_f32 (exponent, vdup_n_f32 (oct)));
+            vst1_f32 (frequencies, vmul_n_f32 (vget_low_f32 (hz), 440.0f));
+            // Keep the cutoff in the NEON register through both limits.
+            const float32x2_t upper = vmin_f32 (vdup_n_f32 (20000.0f), vdup_n_f32 (0.45f * rate));
+            cutoffHz = vget_lane_f32 (vmin_f32 (upper, vmax_f32 (vdup_n_f32 (16.0f), vget_high_f32 (hz))), 0);
         }
         else
+        {
+            cutoffHz = std::clamp (fast::exp2 (oct), 16.0f, std::min (20000.0f, 0.45f * rate));
             for (int o = 0; o < 2; ++o)
                 frequencies[o] = 440.0f * fast::exp2 ((pitchMod + sh.offset[o] + v.drift[o] * sh.drift - 69.0f) * (1.0f / 12.0f));
+        }
+#else
+        const float cutoffHz = fast::exp2 (oct);
 #endif
 #if defined(REVERIE_SP16) && defined(__arm__)
         static_assert (Dest::wave2 == Dest::wave1 + 1);
@@ -2280,7 +2481,7 @@ private:
         float wavePosition[2];
         int waveFrame[2];
 #if defined(__ARM_NEON)
-        if (fast::neonMatchesScalar (fpMode))
+        if (__builtin_expect (fast::neonMatchesScalar (fpMode), true))
         {
             const float32x2_t waveMods = vset_lane_f32 (mod[sh.routeIndex[Dest::wave2]],
                                                         vld1_dup_f32 (&mod[sh.routeIndex[Dest::wave1]]), 1);
@@ -2296,6 +2497,12 @@ private:
             waveFrame[1] = f1;
             if (__builtin_expect (! starting && f0 == v.frame[0] && f1 == v.frame[1], true))
                 vst1_f32 (v.morphStep, vmul_n_f32 (vsub_f32 (fracs, vld1_f32 (v.morphNow)), 1.0f / (float) tickSize));
+            else if (starting || (f0 != v.frame[0] && f1 != v.frame[1]))
+            {
+                v.frame[0] = f0, v.frame[1] = f1;
+                vst1_f32 (v.morphNow, fracs);
+                vst1_f32 (v.morphStep, vdup_n_f32 (0.0f));
+            }
             else
             {
                 float waveFrac[2];
@@ -2334,6 +2541,9 @@ private:
             }
         }
 #endif
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+#pragma GCC unroll 2
+#endif
         for (int o = 0; o < 2; ++o)
         {
             const int n = sh.unison[o];
@@ -2366,7 +2576,7 @@ private:
             if (n >= 2)
             {
                 const float32x4_t wobble = vld1q_f32 (v.wobble + o * maxUnison);
-                const float32x4_t positions = vmlaq_n_f32 (vld1q_f32 (sh.at[n - 1]), wobble, 0.08f);
+                const float32x4_t positions = vmlaq_n_f32 (vld1q_f32 (sh.at[o]), wobble, 0.08f);
                 // Use the existing scalar registers as NEON lanes for spread and base frequency.
                 float32x4_t semis;
                 asm ("vmul.f32 %q0, %q1, %y2" : "=w" (semis) : "w" (positions), "t" (spread));
@@ -2404,7 +2614,7 @@ private:
                 float top = base;
                 for (int s = 0; s < n; ++s)
                 {
-                    const float at = sh.at[n - 1][s];
+                    const float at = sh.at[o][s];
                     const float semis = spread * (at + 0.08f * v.wobble[o * maxUnison + s]);
                     const float cycles = std::min (base * fast::exp2Small (semis * (1.0f / 12.0f)), 0.49f);
                     v.inc[o * maxUnison + s] = (uint32_t) (cycles * 4294967296.0f);
@@ -2428,9 +2638,11 @@ private:
         }
 
         // Filter
-        float oct = sh.cutoffOct + sh.envAmt * flt + sh.keyTrack * (v.pitch - 60.0f) / 12.0f + sh.velCut * (v.velocity - 1.0f) * 3.0f
-                    + lfo * sh.lfoCutoff + mod[sh.routeIndex[Dest::cutoff]] * 4.0f;
-        const float hz = std::clamp (fast::exp2 (oct), 16.0f, std::min (20000.0f, 0.45f * rate));
+#if defined(REVERIE_SP16) && defined(__arm__) && defined(__ARM_NEON)
+        const float hz = cutoffHz;
+#else
+        const float hz = std::clamp (cutoffHz, 16.0f, std::min (20000.0f, 0.45f * rate));
+#endif
         // LP 24's second stage runs only in LP 24. Coming back to it, the stage starts clean, as on a first switch
         // (the voice's start cleared it), not from where it stopped when the filter left LP 24.
         if (sh.filter == Filter::lp24 && v.filterMode != Filter::lp24)
@@ -2533,7 +2745,11 @@ private:
         // Four samples can be mixed together when the channels do not overlap
         // and NEON has the same rounding and subnormal behavior as the scalar mix.
         const uintptr_t l = reinterpret_cast<uintptr_t> (left), r = reinterpret_cast<uintptr_t> (right);
-        const bool vectorMix = n >= 4 && (l < r ? r - l : l - r) >= n * sizeof (float) && fast::neonMatchesScalar (fpMode);
+        // The four-stream oscillator has a one-sample tail loop and can start
+        // there. The other paired kernels require at least one full group.
+        // A fade with its own unison count can still use the single-voice path.
+        const bool canPair = n >= groupFrames || (sh.unison[0] == 4 && sh.unison[1] == 4);
+        const bool vectorMix = canPair && (l < r ? r - l : l - r) >= n * sizeof (float) && fast::neonMatchesScalar (fpMode);
 #else
         constexpr bool vectorMix = false;
 #endif
@@ -2662,14 +2878,125 @@ private:
                  vmlaq_f32 (d0, vsubq_f32 (d1, d0), f) };
     }
 
+    // Four consecutive frames. Each tap vector carries one lane per unison stream.
+    // q11 advances by q12. q13-q15 address the table. Each load starts
+    // one register later, keeping the previous results in q4, q5 and q6
+    // without a copy. q8 becomes scratch again after the address transfer.
+    // Transpose the four results before mixing so every frame still sums in stream order.
+    REVERIE_AUDIO_CODE (renderFourWide) __attribute__((noinline, noclone)) static void renderFourWide (VoiceRenderState& v, int o, float* lr, int n, bool fresh)
+    {
+        const auto table = v.table[o];
+        const int first = o * maxUnison;
+        uint32_t* phases = v.phase + first;
+        register uint32x4_t phase asm ("q11") = vld1q_u32 (phases);
+        register uint32x4_t increment asm ("q12") = vld1q_u32 (v.inc + first);
+        register int32x4_t rightShift asm ("q13") = vdupq_n_s32 (-int (table.shift()));
+        register int32x4_t leftShift asm ("q14") = vdupq_n_s32 (32 - int (table.shift()));
+        register uint32x4_t segment asm ("q15") = vdupq_n_u32 (reinterpret_cast<uintptr_t> (table.data()));
+        register float32x4_t left asm ("q1") = vld1q_f32 (v.pan->left + first);
+        register float32x4_t right asm ("q2") = vld1q_f32 (v.pan->right + first);
+        // Read the gain once into the free scalar next to the morph ramp.
+        asm ("vmul.f32 q1, q1, %y2\n\t"
+             "vmul.f32 q2, q2, %y2"
+             : "+&w" (left), "+w" (right) : "t" (v.oscGain[o]));
+        register float morph asm ("s12") = v.morphNow[o];
+        register float step asm ("s13") = v.morphStep[o];
+        uint32_t a, b, c, d;
+#define REVERIE_QUAD_FRAME(x, y, z, w, a0, b0, c0, d0, a1, b1, c1, d1) \
+        "vshl.u32 q8, q11, q13\n\t" \
+        "vshl.u32 q0, q11, q14\n\t" \
+        "vshl.i32 q8, q8, #3\n\t" \
+        "vadd.i32 q11, q11, q12\n\t" \
+        "vadd.i32 q8, q8, q15\n\t" \
+        "vcvt.f32.u32 q0, q0, #32\n\t" \
+        "vmov %[a], %[b], d16\n\t" \
+        "vmov %[c], %[d], d17\n\t" \
+        "vld4.32 {" #a0 "[0], " #b0 "[0], " #c0 "[0], " #d0 "[0]}, [%[a]]\n\t" \
+        "vld4.32 {" #a0 "[1], " #b0 "[1], " #c0 "[1], " #d0 "[1]}, [%[b]]\n\t" \
+        "vld4.32 {" #a1 "[0], " #b1 "[0], " #c1 "[0], " #d1 "[0]}, [%[c]]\n\t" \
+        "vld4.32 {" #a1 "[1], " #b1 "[1], " #c1 "[1], " #d1 "[1]}, [%[d]]\n\t" \
+        "vsub.f32 " #z ", " #z ", " #x "\n\t" \
+        "vsub.f32 " #w ", " #w ", " #y "\n\t" \
+        "vmla.f32 " #x ", " #z ", q0\n\t" \
+        "vmla.f32 " #y ", " #w ", q0\n\t" \
+        "vmla.f32 " #x ", " #y ", d6[0]\n\t" \
+        "vadd.f32 s12, s12, s13\n\t"
+        // Bias the count by four so each subtraction tests the next group.
+        // Only the final one to three frames of a split tick use the
+        // stereo lanes below. Keep their phases and morph in the same loop.
+        asm volatile ("subs %[n], %[n], #4\n\t"
+            "blt 4f\n\t"
+            "1:\n\t"
+            REVERIE_QUAD_FRAME (q4, q5, q6, q7, d8, d10, d12, d14, d9, d11, d13, d15)
+            REVERIE_QUAD_FRAME (q5, q6, q7, q8, d10, d12, d14, d16, d11, d13, d15, d17)
+            REVERIE_QUAD_FRAME (q6, q7, q8, q9, d12, d14, d16, d18, d13, d15, d17, d19)
+            REVERIE_QUAD_FRAME (q7, q8, q9, q10, d14, d16, d18, d20, d15, d17, d19, d21)
+            "vtrn.32 q4, q5\n\t"
+            "vtrn.32 q6, q7\n\t"
+            "vswp d9, d12\n\t"
+            "vswp d11, d14\n\t"
+#if defined(__thumb2__)
+            "cbz %[fresh], 2f\n\t"
+#else
+            "cmp %[fresh], #0\n\t"
+            "beq 2f\n\t"
+#endif
+            "vmul.f32 q8, q4, d2[0]\n\t"
+            "vmul.f32 q9, q4, d4[0]\n\t"
+            "b 3f\n\t"
+            "2:\n\t"
+            "vld2.32 {d16-d19}, [%[lr]]\n\t"
+            "vmla.f32 q8, q4, d2[0]\n\t"
+            "vmla.f32 q9, q4, d4[0]\n\t"
+            "3:\n\t"
+            "vmla.f32 q8, q5, d2[1]\n\t"
+            "vmla.f32 q9, q5, d4[1]\n\t"
+            "vmla.f32 q8, q6, d3[0]\n\t"
+            "vmla.f32 q9, q6, d5[0]\n\t"
+            "vmla.f32 q8, q7, d3[1]\n\t"
+            "vmla.f32 q9, q7, d5[1]\n\t"
+            "subs %[n], %[n], #4\n\t"
+            "vst2.32 {d16-d19}, [%[lr]]!\n\t"
+            "bge 1b\n\t"
+            "4:\n\t"
+            "adds %[n], %[n], #4\n\t"
+            "beq 8f\n\t"
+            "vzip.32 q1, q2\n\t"
+            "5:\n\t"
+            REVERIE_QUAD_FRAME (q4, q5, q6, q7, d8, d10, d12, d14, d9, d11, d13, d15)
+#if defined(__thumb2__)
+            "cbz %[fresh], 6f\n\t"
+#else
+            "cmp %[fresh], #0\n\t"
+            "beq 6f\n\t"
+#endif
+            "vmul.f32 d16, d2, d8[0]\n\t"
+            "b 7f\n\t"
+            "6:\n\t"
+            "vld1.32 {d16}, [%[lr]]\n\t"
+            "vmla.f32 d16, d2, d8[0]\n\t"
+            "7:\n\t"
+            "vmla.f32 d16, d3, d8[1]\n\t"
+            "vmla.f32 d16, d4, d9[0]\n\t"
+            "vmla.f32 d16, d5, d9[1]\n\t"
+            "subs %[n], %[n], #1\n\t"
+            "vst1.32 {d16}, [%[lr]]!\n\t"
+            "bne 5b\n\t"
+            "8:"
+            : [lr] "+&r" (lr), [n] "+&r" (n), "+w" (phase), "+w" (left), "+w" (right), "+t" (morph),
+              [a] "=&r" (a), [b] "=&r" (b), [c] "=&r" (c), [d] "=&r" (d)
+            : "w" (increment), "w" (rightShift), "w" (leftShift), "w" (segment), "t" (step), [fresh] "l" ((int) fresh)
+            : "q0", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "cc", "memory");
+#undef REVERIE_QUAD_FRAME
+        vst1q_u32 (phases, phase);
+        v.morphNow[o] = morph;
+    }
+
     // One lane per unison stream. The phase and morph advance once per sample,
     // and the four stereo contributions are still added in stream order.
-    // Without a prepared pan the caller has checked that NEON matches the host FP mode.
-    template <bool panIsPrepared = false, bool overwrite = false>
-    __attribute__((noinline)) static void renderFourStreams (VoiceRenderState& v, int oscillator, float* lr, int n, [[maybe_unused]] const float* pan = nullptr)
+    // Short spans and alternate floating-point modes use precomputed stereo gains.
+    __attribute__((noinline)) static void renderFourStreams (VoiceRenderState& v, int o, float* lr, int n, const float* pan)
     {
-        // Only oscillator zero starts a fresh buffer in the paired mixer.
-        const int o = overwrite ? 0 : oscillator;
         static_assert (maxUnison == 4, "each unison stream occupies one NEON lane");
         const int first = o * maxUnison;
         const auto table = v.table[o];
@@ -2677,21 +3004,8 @@ private:
         const uint32_t shift = table.shift(), fracShift = 32u - shift;
         float morph = v.morphNow[o];
         const float morphStep = v.morphStep[o];
-        float32x4_t firstGains, lastGains;
-        if constexpr (! panIsPrepared)
-        {
-            const float32x2_t gain = vld1_dup_f32 (v.oscGain + o);
-            firstGains = vmulq_lane_f32 (vld1q_f32 (v.pan->left + first), gain, 0);
-            lastGains = vmulq_lane_f32 (vld1q_f32 (v.pan->right + first), gain, 0);
-            // One VZIP interleaves the two registers in place: the first two streams' left and right gains,
-            // then the last two. The intrinsic copies both registers and zips twice.
-            asm ("vzip.32 %q0, %q1" : "+w" (firstGains), "+w" (lastGains));
-        }
-        else
-        {
-            firstGains = vld1q_f32 (pan);
-            lastGains = vld1q_f32 (pan + 4);
-        }
+        const float32x4_t firstGains = vld1q_f32 (pan);
+        const float32x4_t lastGains = vld1q_f32 (pan + 4);
         uint32x4_t phase = vld1q_u32 (v.phase + first);
         const uint32x4_t increment = vld1q_u32 (v.inc + first);
         const int32x4_t indexShift = vdupq_n_s32 (-int (shift));
@@ -2703,14 +3017,8 @@ private:
             float32x4_t samples = wave.value;
             // Use the scalar morph register as a NEON lane on Cortex-A9.
             asm ("vmla.f32 %q0, %q1, %y2" : "+w" (samples) : "w" (wave.difference), "t" (morph));
-            float32x2_t sum;
-            if constexpr (overwrite)
-                sum = vmul_lane_f32 (vget_low_f32 (firstGains), vget_low_f32 (samples), 0);
-            else
-            {
-                sum = vld1_f32 (lr);
-                sum = vmla_lane_f32 (sum, vget_low_f32 (firstGains), vget_low_f32 (samples), 0);
-            }
+            float32x2_t sum = vld1_f32 (lr);
+            sum = vmla_lane_f32 (sum, vget_low_f32 (firstGains), vget_low_f32 (samples), 0);
             sum = vmla_lane_f32 (sum, vget_high_f32 (firstGains), vget_low_f32 (samples), 1);
             sum = vmla_lane_f32 (sum, vget_low_f32 (lastGains), vget_high_f32 (samples), 0);
             sum = vmla_lane_f32 (sum, vget_high_f32 (lastGains), vget_high_f32 (samples), 1);
@@ -2912,15 +3220,17 @@ private:
     // One to three streams, for voice `a`, then groupedFrames (n) on for voice `b`. The same voice twice renders it once.
     //   s7   the ramp's step     q5   the third stream's phases, or a single stream's stride
     template <int streams, bool fresh>
-    __attribute__((noinline, noclone)) static void renderStreams (VoiceRenderState& a, VoiceRenderState& b, int o, float* lr, int n)
+    __attribute__((noinline, noclone)) static void renderStreams (VoiceRenderState& a, VoiceRenderState& b, int oscillator, float* lr, int n)
     {
+        // A fresh buffer always starts with oscillator zero and both gains checked by renderPairIntoMix.
+        const int o = fresh ? 0 : oscillator;
         static_assert (streams >= 1 && streams <= 3 && streams <= maxUnison);
         using V = VoiceRenderState;
         const int first = o * maxUnison;
         for (V* v = &a;; v = &b)
         {
             float* const gain = v->oscGain + o; // the ramp and its step are read at their distance from it
-            if (__builtin_expect (*gain <= 0.0f, false))
+            if (! fresh && __builtin_expect (*gain <= 0.0f, false))
             {
                 moveSilentRamp (*v, o, n);
                 lr += 2 * groupedFrames (n);
@@ -2957,7 +3267,11 @@ private:
                      ".if %c[streams] > 2\n\t"
                      "vdup.32 q10, d5[0]\n\t"
                      ".endif\n\t"
+                     ".if %c[streams] == 2\n\t"
+                     "vstmia %[strides], {d16-d19}\n\t"
+                     ".else\n\t"
                      "vstmia %[strides], {d16-d21}\n\t"
+                     ".endif\n\t"
                      ".endif"
                      : "=&w" (phase0), "=&w" (phase1), "=&w" (phase2), "=m" (strides)
                      : [phases] "r" (phases), [strides] "r" (strides), [lanes] "w" (lanes), [streams] "i" (streams),
@@ -2975,13 +3289,9 @@ private:
                      "vldr d2, [%[pan]]\n\t"
                      "vldr s7, [%[gain], #%c[step]]\n\t"
                      "vldr d4, [%[pan], #%c[right]]\n\t"
-                     "vmul.f32 s4, s4, s11\n\t"
+                     "vmul.f32 d2, d2, d5[1]\n\t"
+                     "vmul.f32 d4, d4, d5[1]\n\t"
                      "vadd.f32 s1, s0, s7\n\t"
-                     "vmul.f32 s8, s8, s11\n\t"
-                     ".if %c[streams] > 1\n\t"
-                     "vmul.f32 s5, s5, s11\n\t"
-                     "vmul.f32 s9, s9, s11\n\t"
-                     ".endif\n\t"
                      "vadd.f32 s2, s1, s7\n\t"
                      ".if %c[streams] > 2\n\t"
                      "vldr s6, [%[pan], #8]\n\t"
@@ -3015,7 +3325,11 @@ private:
                          // The ramp and the phases move on while the last stream's samples settle.
                          "vadd.f32 s0, s3, s7\n\t"
                          ".if %c[streams] > 1\n\t"
+                         ".if %c[streams] == 2\n\t"
+                         "vldmia %[strides], {d18-d21}\n\t"
+                         ".else\n\t"
                          "vldmia %[strides], {d18-d23}\n\t"
+                         ".endif\n\t"
                          ".endif\n\t"
                          "vadd.f32 s1, s0, s7\n\t"
                          ".if %c[streams] == 1\n\t"
@@ -3087,7 +3401,7 @@ private:
         }
         for (VoiceRenderState* v = &a;; v = &b, lr += 2 * groupedFrames (n))
         {
-            if (fresh || v->oscGain[o] > 0.0f) renderFourStreams<false, fresh> (*v, o, lr, n);
+            if (fresh || v->oscGain[o] > 0.0f) renderFourWide (*v, o, lr, n, fresh);
             else moveSilentRamp (*v, o, n);
             if (v == &b) return;
         }
@@ -3106,7 +3420,7 @@ private:
             for (int o = 0; o < 2; ++o)
             {
                 if (sh.unison[o] == maxUnison && v.oscGain[o] > 0.0f)
-                    renderFourStreams<true> (v, o, lr, n, shortPan + 2 * o * maxUnison);
+                    renderFourStreams (v, o, lr, n, shortPan + 2 * o * maxUnison);
                 else
                     renderOscillator<fixedFrames> (v, o, lr, n, shortPan);
             }
@@ -3295,10 +3609,23 @@ private:
              : "=&w" (gains), "=&w" (a1), "=&w" (a2), "=&w" (a3), "=&w" (b1), "=&w" (b2), "=&w" (b3)
              : [ampA] "r" (&a.ampNow), [ampB] "r" (&b.ampNow), [resonantA] "r" (&a.a1), [resonantB] "r" (&b.a1),
                [firstA] "r" (&a.firstA1), [firstB] "r" (&b.firstA1), [twoStages] "i" (twoStages), "m" (a), "m" (b));
-        register float32x4_t s1 asm ("q8") = vcombine_f32 (a.filterState[0].s1, b.filterState[0].s1);
-        register float32x4_t s2 asm ("q9") = vcombine_f32 (a.filterState[0].s2, b.filterState[0].s2);
-        register float32x4_t t1 asm ("q10") = vcombine_f32 (a.filterState[1].s1, b.filterState[1].s1);
-        register float32x4_t t2 asm ("q11") = vcombine_f32 (a.filterState[1].s2, b.filterState[1].s2);
+        // Load each voice into its half of the state registers. LP12
+        // needs only the first stage, including on an odd last sample.
+        register float32x4_t s1 asm ("q8"), s2 asm ("q9"), t1 asm ("q10"), t2 asm ("q11");
+        asm ("vldr d16, %4\n\t"
+             "vldr d17, %5\n\t"
+             "vldr d18, %6\n\t"
+             "vldr d19, %7\n\t"
+             ".if %c[twoStages]\n\t"
+             "vldr d20, %8\n\t"
+             "vldr d21, %9\n\t"
+             "vldr d22, %10\n\t"
+             "vldr d23, %11\n\t"
+             ".endif"
+             : "=w" (s1), "=w" (s2), "=w" (t1), "=w" (t2)
+             : "Uv" (a.filterState[0].s1), "Uv" (b.filterState[0].s1), "Uv" (a.filterState[0].s2), "Uv" (b.filterState[0].s2),
+               "Uv" (a.filterState[1].s1), "Uv" (b.filterState[1].s1), "Uv" (a.filterState[1].s2), "Uv" (b.filterState[1].s2),
+               [twoStages] "i" (twoStages));
         register float32x2_t two asm ("d2") = vdup_n_f32 (2.0f);
         // One sample into `out`. `enter` and `add` carry the sign of the first stage's states.
 #define REVERIE_LOW_PASS(enter, add, a1, a2, a3) \
@@ -3351,8 +3678,10 @@ private:
              "vst1.32 {d30}, [%[mix]]\n\t"
              "vneg.f32 q8, q8\n\t"
              "vneg.f32 q9, q9\n\t"
+             ".if %c[twoStages]\n\t"
              "vneg.f32 q10, q10\n\t"
              "vneg.f32 q11, q11\n\t"
+             ".endif\n\t"
              "3:"
              : [lrA] "+r" (lrA), [lrB] "+r" (lrB), [mix] "+r" (mix), [n] "+r" (n), "+w" (gains), "+w" (s1), "+w" (s2), "+w" (t1), "+w" (t2)
              : "w" (two), "w" (a1), "w" (a2), "w" (a3), "w" (b1), "w" (b2), "w" (b3), [twoStages] "i" (twoStages)
@@ -3470,7 +3799,8 @@ private:
 
     REVERIE_AUDIO_CODE (renderPairIntoMix) __attribute__((noinline, noclone)) void renderPairIntoMix (VoiceRenderState& a, VoiceRenderState& b, float* output, float* air, uint32_t fpMode, int n)
     {
-        alignas (32) float lrA[4 * tickSize];
+        // Both stereo streams use doubleword loads. Grouped spans keep lrB aligned.
+        alignas (8) float lrA[4 * tickSize];
         // A chord or automation event can split a tick after any sample. The second voice begins after the first one's
         // last group of four.
         float* const lrB = lrA + 2 * groupedFrames (n);
@@ -3562,6 +3892,9 @@ private:
     Ahead ahead {};
     int aheadAt = 0, aheadLeft = 0; // the ticks mixed ahead that tick() has not finished yet
     uint64_t byVoiceAfter = 0; // tick by tick until this sample, after a voice that may end
+    // Reuse aligned look-ahead storage across calls. tickClocks invalidates
+    // each active tick before its first lookup, including after reset.
+    MotionCache later[byVoiceTicks - 1];
 
     // A letting-go voice's envelope reaches idle within `ticks` control ticks (the voice would end).
     __attribute__((noinline, cold)) bool endsWithin (Envelope amp, int ticks) const
@@ -3664,7 +3997,6 @@ private:
         }
         fadingSlots = fades[ticks - 1];
         const Voice* newest[byVoiceTicks];
-        alignas (32) MotionCache later[byVoiceTicks - 1];
         const bool staticMotion = sh.depth == 0.0f;
         MotionCache* motionAt[byVoiceTicks];
         const uint64_t first = now;
@@ -3674,7 +4006,7 @@ private:
             MotionCache* mc = (t == 0 || staticMotion) ? &motionCache : &later[t - 1];
             motionAt[t] = mc;
             motionNow = mc;
-            tickClocks();
+            tickClocks (fpMode);
             clocks[t] = beatClock;
             const Voice* best = t == 0 ? nullptr : newest[t - 1];
             if (newestFrom[t] != nullptr && newer (*newestFrom[t], best)) best = newestFrom[t];

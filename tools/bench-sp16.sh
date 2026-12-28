@@ -7,6 +7,7 @@ usage () {
     echo "       QEMU_PLUGIN_INCLUDE=dir tools/bench-sp16.sh --cache BASELINE.clap CANDIDATE.clap" >&2
     echo "       QEMU_PLUGIN_INCLUDE=dir tools/bench-sp16.sh --passage BASELINE.clap CANDIDATE.clap" >&2
     echo "       QEMU_PLUGIN_INCLUDE=dir tools/bench-sp16.sh --presets BASELINE.clap CANDIDATE.clap" >&2
+    echo "       QEMU_PLUGIN_INCLUDE=dir tools/bench-sp16.sh --pressure BASELINE.clap CANDIDATE.clap" >&2
     exit 2
 }
 build_fixture () {
@@ -23,6 +24,54 @@ find_markers () {
 
 [ "$#" -gt 0 ] || usage
 mkdir -p build
+if [ "$1" = "--pressure" ]; then
+    # Prefix hashes for comparison so awk cannot round numeric-looking hex strings.
+    # Include the first block, peak and the worst consecutive runs of steals.
+    [ "$#" -eq 3 ] || usage
+    work=$(mktemp -d build/sp16-pressure.XXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    cc -O2 -Wall -Wextra -Werror -fPIC -shared -DREVERIE_BENCH_PRESSURE -I"${QEMU_PLUGIN_INCLUDE:-build}" \
+        tools/qemu-callback-count.c -o "$work/count.so"
+    build_fixture "$work/bench" -DREVERIE_BENCH_PRESSURE
+    markers=$(find_markers "$work/bench")
+    sha256sum "$2" "$3"
+    for mode in double fast move release strum layers retrig sync switch bursts polar; do
+        for side in base trial; do
+            file=$2
+            if [ "$side" = trial ]; then file=$3; fi
+            cp -- "$file" "$work/Reverie.clap"
+            (cd "$work" && FINGERPRINT_ONLY="pressure-$mode" qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot \
+                -plugin "./count.so,$markers" ./bench ./Reverie.clap) > "$work/$side" 2>&1 || {
+                    cat "$work/$side" >&2
+                    exit 1
+                }
+        done
+        awk -v scene="pressure-$mode" '
+            FNR == 1 { side++ }
+            $1 == scene && NF == 2 && length($2) == 16 && $2 ~ /^[[:xdigit:]]+$/ { hash[side] = $2; hashes[side]++ }
+            $1 == "block" {
+                if (NF != 3 || $2 !~ /^[0-9]+$/ || $2 != n[side]+0 || $3 !~ /^[0-9]+$/ || $3 < 1) bad = 1
+                i = n[side]++
+                cost[side,i] = $3
+                total[side] += $3
+                for (width=1; width<=8; width*=2) {
+                    rolling[side,width] += $3
+                    if (i >= width) rolling[side,width] -= cost[side,i-width]
+                    if (rolling[side,width] > peak[side,width]) peak[side,width] = rolling[side,width]
+                }
+            }
+            END {
+                if (bad || n[1] != 311 || n[2] != 311 || hashes[1] != 1 || hashes[2] != 1 || ("h" hash[1]) != ("h" hash[2])) {
+                    print scene ": incomplete run or different audio"; exit 1
+                }
+                for (s=1; s<=2; ++s)
+                    printf "%s %s %s first %d mean %.1f peak %d pair %d four %d eight %d\n", scene, \
+                        (s == 1 ? "base" : "trial"), hash[s], cost[s,0], total[s]/n[s], peak[s,1], peak[s,2], peak[s,4], peak[s,8]
+            }
+        ' "$work/base" "$work/trial"
+    done
+    exit 0
+fi
 if [ "$1" = "--presets" ]; then
     # Every factory sound with all its voices sounding and struck: the mean and the peak of each, and the same audio.
     [ "$#" -eq 3 ] || usage
@@ -54,11 +103,11 @@ if [ "$1" = "--presets" ]; then
             }
             /^FAIL/ { bad = 1 }
             END {
-                if (bad || !hash["b"] || !hash["c"] || !mean["b"] || !mean["c"]) { print key ": incomplete measurement"; exit 1 }
+                if (bad || !("b" in hash) || !("c" in hash) || !mean["b"] || !mean["c"]) { print key ": incomplete measurement"; exit 1 }
                 printf "%-18s %10.0f %10.0f %+7.2f%% %10d %10d %+7.2f%%%s\n", key, mean["b"], mean["c"],
                     100 * (mean["c"] / mean["b"] - 1), peak["b"], peak["c"], 100 * (peak["c"] / peak["b"] - 1),
-                    hash["b"] == hash["c"] ? "" : "  AUDIO DIFFERS " hash["b"] " " hash["c"]
-                exit hash["b"] != hash["c"]
+                    ("h" hash["b"]) == ("h" hash["c"]) ? "" : "  AUDIO DIFFERS " hash["b"] " " hash["c"]
+                exit (("h" hash["b"]) != ("h" hash["c"]))
             }' "$work/base/$key.txt" "$work/cand/$key.txt" || failed=$((failed + 1))
     done < "$work/keys"
     count=$(wc -l < "$work/keys")

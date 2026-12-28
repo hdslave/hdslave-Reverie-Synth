@@ -823,7 +823,7 @@ With all 16 voices in use, a new note takes the quietest releasing voice, then t
 before. `fadeOut` now decides how long the old sound stays, in control ticks of 0.36 ms:
 
 - **By loudness.** `fadeTicks` gives 24 ticks (8.7 ms) to a note as loud as the loudest voice, two and a half fewer for each 6 dB
-  below it, and at least 2. The loudest voice is looked up once for each strike (`loudestVoice`).
+  below it, and at least 2. The loudest level is read once per strike. On ARMv7 the chord allocator collects it in the same pass as the slots.
 - **By the strum.** Strum starts the notes of a chord one after another. A note that begins later than the fade would end leaves
   its voice's old sound up to 96 ticks (35 ms), until it begins. The two never sound together, so this adds no voice to a block.
   `strumFades` marks these fades.
@@ -839,6 +839,173 @@ found none was cut dead. From the 17th fade on, a voice that has barely begun (`
 two strikes within a millisecond would otherwise render the first one's notes, unheard, in the most expensive block there is.
 
 `make test-sp16-voices` checks the rules, the takeover, and equal samples in blocks of 1, 37, 64, 128 and 4096.
+
+### What shipped in 0.4.4-sp16.36
+
+The [release comparison](../README.md#cost) uses the versioned ARM binary and the published
+0.4.4-sp16.35 plug-in. The following sections record intermediate builds and their individual
+tradeoffs. The version string itself can change the placement of read-only data when the
+linker merges identical string suffixes. The last development build and the final binary
+had identical instruction counts in the standard probe, but a few cache counts moved by
+one miss. Gains vary with placement. For example, Sunrise Bloom used fewer instructions
+while incurring more modeled data misses across the placements tested.
+
+### ARMv7 voice and reverb costs (first pass for 0.4.4-sp16.36)
+
+Each voice needs two oscillator frequencies and a filter cutoff per tick. With round-to-nearest and
+flush-to-zero enabled, `control` evaluates their powers of two together. Each lane uses the same
+coefficients, polynomial order and exponent bits as the scalar calculation. The six coefficients and
+two bounds fit in one 32-byte line. Other floating-point modes keep the scalar calculation.
+`test-sp16-wave-level` compares the lanes to the scalar result around integer exponents and the clamp limits.
+
+The paired mixer starts a fresh buffer only when oscillator zero has positive gain on both voices.
+The one- to three-stream paths use that check directly. They scale the first two pan gains by the oscillator
+level in parallel, and the two-stream loop transfers just the two strides it needs. At four streams,
+`renderFourWide` transposes four frames of interpolated samples before adding the streams in order.
+It finishes any remaining frames with the same phase and morph registers. Short single-voice spans
+can still use prepared stereo gains. The two active rows of unison positions come from a constant
+table so other host rounding modes preserve the exact inner positions. Each tick of the Motion cache
+starts on a 32-byte boundary.
+
+The vector reverb splits its work at the next diffuser or feedback wrap. The feedback rings have
+power-of-two lengths, so every wrap coincides with a wrap of the shortest ring. Each span sets up
+its write addresses once. The left and right sums use the same sequence of scalar additions and
+subtractions. The shimmer heads read relative to the newest sample before advancing the write position.
+The audio function order in `fx.h` was searched again and the rebuilt binary checked on both stack layouts.
+
+On ARMv7 with round-to-nearest and flush-to-zero, `routeMotion` evaluates the four amounts together
+when their destinations are distinct. Routes that share a destination still add to it one at a time
+in slot order. In either case, `vectorModulation` selects the sums for the eight voice controls with
+byte lookups. The tick keeps the sums so a change of rounding mode can rebuild the controls.
+The Star path uses five strokes computed from the original polynomial. Each stroke retains its own
+rounded start and displacement. `test-sp16-voices` compares 8,224 phases to the scalar path,
+including either side of each corner. The filter cutoff stays in the vector register through both
+limits, and the four-stream loop tests for a complete group while updating its frame count.
+
+The four-stream loop keeps each interpolated frame in the register used by the transpose.
+When both oscillators have four streams, the paired mixer can start directly in its one- to
+three-frame tail. Other stream counts retain the short single-voice path. The voice test
+compares both channels in 1-, 2-, 3- and 37-frame blocks with 64-frame blocks while unison
+changes across repeated strikes.
+
+The ARMv7 smoother tracks pending continuous controls in a bit set. A ramp that stops moving
+outside the tolerance stays eligible on the next edit. The mask clears whenever all controls
+snap to their targets. With retriggered Motion, voices at the same chord position may share
+a point within the tick only when the phase bits and floating-point mode agree. The panel's
+free-running origin has its own row.
+
+Compared with 0.4.4-sp16.35, the factory preset stress test gave matching stereo sample hashes for all
+25 sounds. At 44.1 kHz with 64-frame callbacks, mean guest instructions fell 4.92–12.98% per preset
+and peaks fell 4.21–12.09%. The five highest mean counts in the release were also the five highest peaks.
+Each test sets Strum to zero, starts five chords, then replaces them nine times, alternating between
+the block boundary and seven samples into a block. Counts cover 642 callbacks after the first 48.
+
+| Preset | Mean, release | Mean, new | Peak, release | Peak, new |
+| --- | ---: | ---: | ---: | ---: |
+| Velvet Nebula | 162,939 | 152,878 | 249,312 | 237,698 |
+| Polar Lights | 161,566 | 148,265 | 244,146 | 229,879 |
+| Silk Strings | 156,938 | 146,911 | 238,971 | 227,420 |
+| Velour Swell | 156,905 | 146,878 | 238,950 | 227,399 |
+| Sunrise Bloom | 155,041 | 140,457 | 243,424 | 218,973 |
+
+The extended chord test's peak fell from 311,435 to 287,978. The most expensive eight consecutive
+callbacks fell from 1,750,954 to 1,609,275 instructions. All 18 standard scenes, including parameter events
+spaced 1, 2, 3, 4, 7 and 15 frames apart, had lower means and peaks. The additional double-strike
+test with Motion X events every three samples reached 353,687 instructions at its peak, down from
+384,662. These are Cortex-A9 QEMU instruction counts. In the cache model, the three standard
+chord hits had fewer L1 data and instruction misses on both stack layouts than the release.
+Sunrise Bloom's peak had 89–92 more data misses and 11 more instruction misses despite the lower
+instruction count. Timing on a physical unit is unverified.
+
+### ARMv7 filter state and cache layout (0.4.4-sp16.36)
+
+The paired low-pass loads each voice's stereo state directly into one half of a NEON
+register. The 12 dB filter skips the second stage's loads and sign correction on odd
+spans. The 24 dB filter still carries both stages across callbacks.
+
+The SP-16 wavetable bank uses the same 89 cache lines of padding in a different order.
+The constructor distributes the ten bands and the gaps between wave pairs across
+cache sets. The oscillator still indexes by wave, frame and pitch. All 360 segments
+matched byte for byte, including their wrap samples. The linker also places the audio
+functions in a new order. Neither layout requires extra work inside the sample loop.
+
+The comparison below starts from the preceding development build
+(`75433529c27584f3dc628e9b2d2f9cca14cac3a4eaba2c7de6ad42479887f514`).
+Each pair gives the previous and current count for block 128. Both stack layouts
+used the same CLAP load address. L1 counts use the four-way 32 KiB model for each cache.
+
+| Scene | Guest instructions | L1 data misses, short | L1 data misses, long | L1 instruction misses, both |
+| --- | ---: | ---: | ---: | ---: |
+| Dense | 264,918 → 264,630 | 4,596 → 4,506 | 4,585 → 4,518 | 302 → 297 |
+| Seven-sample offset | 243,259 → 243,007 | 4,419 → 4,205 | 4,406 → 4,226 | 337 → 333 |
+| Burst | 232,987 → 232,763 | 3,950 → 3,867 | 4,013 → 3,896 | 253 → 271 |
+
+The burst traded 18 extra instruction misses for 83–117 fewer data misses.
+Across its 297 measured callbacks, average data misses rose by 0.63–0.69%.
+At the peak of Sunrise Bloom, data misses fell from 2,919 to 2,809 on the short
+stack and from 2,913 to 2,820 on the long stack. Instruction misses fell from
+246 to 240. These QEMU comparisons do not establish the time saved on hardware.
+
+### ARMv7 repeated strikes and Polar Lights (0.4.4-sp16.36)
+
+Key-specific replacements and releases check the key before the active flag. When clearing
+same-sample strikes on a release without a note ID, only a channel wildcard visits every channel.
+On ARMv7 the compiler unrolls the voice scans in pairs and can specialize each oscillator
+in the two-oscillator control loop. The SP-16 bank maps physical slots to the same logical
+waves at initialization. Its 89 lines of padding and all 360 segments are unchanged in size.
+The function order places the active paths across the instruction cache sets.
+
+The comparison below starts at the preceding cache build (SHA-256 prefix `cd633843`). These development
+`--pressure` runs included 310 full 64-frame callbacks and a final five-frame callback. Each column gives the largest total guest ARM
+instruction count over the indicated number of consecutive calls. All stereo hashes matched.
+
+| Scene | One | Two | Four | Eight |
+| --- | ---: | ---: | ---: | ---: |
+| Motion double strike | 353,009 → 350,963 | 557,338 → 555,170 | 936,150 → 933,726 | 1,627,448 → 1,624,512 |
+| Motion retrigger | 302,430 → 300,420 | 501,874 → 499,736 | 908,671 → 906,281 | 1,645,309 → 1,642,407 |
+| Rapid preset switch | 472,388 → 471,978 | 923,167 → 922,903 | 1,827,278 → 1,826,798 | 3,635,521 → 3,634,609 |
+| Five-pad bursts | 264,980 → 263,890 | 470,669 → 469,451 | 912,580 → 910,142 | 1,745,468 → 1,740,594 |
+| Polar Lights bursts | 250,374 → 249,284 | 437,428 → 436,210 | 850,830 → 848,392 | 1,629,747 → 1,624,873 |
+
+At callback 128, `--cache` measured the following counts on two guest stacks. The new
+binary loaded one page lower. Replaying both at the same alternate alignment increased
+Burst data misses by 118–164. These QEMU counts depend on the build and memory layout.
+They cannot predict the SP-16's elapsed time or guarantee a deadline.
+
+| Scene | Guest instructions | Data misses, short | Data misses, long | Instruction misses |
+| --- | ---: | ---: | ---: | ---: |
+| Dense | 264,630 → 263,120 | 4,506 → 4,427 | 4,518 → 4,419 | 297 → 276 |
+| Offset | 243,007 → 241,917 | 4,205 → 4,179 | 4,226 → 4,172 | 333 → 315 |
+| Burst | 232,763 → 231,713 | 3,867 → 3,713 | 3,896 → 3,725 | 271 → 243 |
+
+### ARMv7 Motion storage and wave placement (0.4.4-sp16.36)
+
+The paired mixer uses eight-byte alignment for its stereo scratch. The engine owns the three
+look-ahead Motion caches. Each tick invalidates its cache before the first lookup. With the
+SP-16 toolchain, this adds 7,104 bytes per instance and reduces the static stack frame for
+`renderByVoice` from 8,512 to 1,392 bytes. The compiler reports the size of this frame only.
+
+On ARMv7 the wave bank places each pitch band's twelve waves in an independent order at
+initialization. Playback still uses the same logical wave, frame and pitch indices. The 89
+padding lines and the original sample pairs are retained. The function order also changed.
+
+The table compares the preceding offline binary (`e28b6e9c`) to `497ecdda` with `--pressure`.
+Each number is the largest sum of guest instructions over that many consecutive process
+calls. The toolchain fixture ran at 44.1 kHz with 310 full 64-frame calls and a final five-frame call.
+Both files gave the same stereo hashes.
+
+| Scene | One | Two | Four | Eight |
+| --- | ---: | ---: | ---: | ---: |
+| Five-pad bursts | 263,890 → 263,693 | 469,451 → 469,075 | 910,142 → 909,404 | 1,740,594 → 1,739,145 |
+| Polar Lights bursts | 249,284 → 249,099 | 436,210 → 435,834 | 848,392 → 847,671 | 1,624,873 → 1,623,436 |
+| Motion double strike | 350,963 → 350,811 | 555,170 → 554,937 | 933,726 → 933,389 | 1,624,512 → 1,623,999 |
+| Motion retrigger | 300,420 → 300,331 | 499,736 → 499,595 | 906,281 → 906,037 | 1,642,407 → 1,641,988 |
+| Rapid preset switch | 471,978 → 471,980 | 922,903 → 922,853 | 1,826,798 → 1,826,708 | 3,634,609 → 3,634,439 |
+
+The cache tradeoff varies with placement. In the ordinary `--cache` probe the original Burst
+attack at block 128 used fewer instructions but had more data misses on both stacks.
+On the short stack they rose from 3,713 to 3,830. Test the whole sequence and compare
+several loads on the device before drawing timing conclusions.
 
 ### Reproduce the comparison
 
@@ -871,6 +1038,19 @@ differs or a run is incomplete. `BENCH_JOBS` sets how many sounds run at once.
 ```sh
 QEMU_PLUGIN_INCLUDE=/path/to/qemu/include/qemu \
     tools/bench-sp16.sh --presets /path/to/prior/Reverie.clap build/Reverie-sp16.clap
+```
+
+The release `--pressure` comparison counts 311 full 64-frame calls at 44.1 kHz. It reports the first callback, mean, peak
+and largest sums of two, four and eight consecutive callbacks. Eight scenes strike twice 12 frames
+apart at each offset in a 16-frame control tick. They vary attack, release, Motion, strum and preset.
+The ninth switches through all factory sounds in a running instance. The two burst cases
+alternate two five-pad chords four times in each of four clusters. They cover every control
+offset on the heavy test patch and on Polar Lights with Strum at zero. The counter covers
+only the process calls. The test rejects failed preset loads, processing errors, incomplete runs and mismatched stereo hashes.
+
+```sh
+QEMU_PLUGIN_INCLUDE=/path/to/qemu/include/qemu \
+    tools/bench-sp16.sh --pressure /path/to/prior/Reverie.clap build/Reverie-sp16.clap
 ```
 
 To reproduce the mean and maximum counts, supply a directory containing the matching QEMU 7.x `qemu-plugin.h` and the baseline CLAP as the first file (sp16.24, the chord-hit test build, or the cache-tuned test build). The script checks for 297 measured calls per original load scene, 145 per chord-hit scene and 56 per event-spacing scene. The counter runs on the build machine and brackets the guest callback. Audio hashing, event-list construction and painting are outside the counted region. [Benchmark driver](../tools/bench-sp16.sh) · [Instruction counter](../tools/qemu-callback-count.c)

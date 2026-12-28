@@ -2,6 +2,7 @@
 // a reverb that comes to rest after its Size moved, and silent notes and effects that end, but none that can be heard.
 #include "engine.h"
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <memory>
 #include <vector>
@@ -535,11 +536,87 @@ static void sameInEveryBlockSize()
     check (same == all, "and where held notes fall silent", same);
 }
 
+// Check both sides of each stroke boundary as well as phases across a wrap.
+// The panel uses the scalar path. The audio thread may use the cached strokes.
+static void motionCoordinates()
+{
+    int compared = 0, different = 0;
+    const auto compare = [&] (int shape, float phase)
+    {
+        float x, y, quickX, quickY;
+        motionPoint (shape, phase, x, y);
+        motionPoint (shape, phase, quickX, quickY, fast::armScalarFpMode());
+        ++compared;
+        if (std::memcmp (&x, &quickX, sizeof x) || std::memcmp (&y, &quickY, sizeof y)) ++different;
+    };
+    for (int i = 0; i <= 10; ++i)
+    {
+        const float boundary = (float) i / 5.0f;
+        compare (Motion::star, boundary);
+        compare (Motion::star, std::nextafter (boundary, 3.0f));
+        if (i) compare (Motion::star, std::nextafter (boundary, 0.0f));
+    }
+    for (int i = 0; i < 8192; ++i)
+        compare (Motion::star, (float) i / 4096.0f);
+    check (different == 0, "Motion coordinates match at every tested phase", compared);
+}
+
+// Stress the 1-3 sample paths while old unison counts are still fading.
+// The same timeline must give identical stereo samples with larger buffers.
+static void shortUnisonSpans()
+{
+    using namespace ParamId;
+    const auto play = [] (uint32_t block)
+    {
+        Player p;
+        p.set (ampAttack, 0.0f);
+        p.set (osc1Unison, 4), p.set (osc2Unison, 4);
+        p.set (motionShape, Motion::star), p.set (motionDepth, 1.0f), p.set (motionRetrig, 1);
+        p.set (motionSpread, 0.0f), p.set (xDest1, Dest::width), p.set (yDest1, Dest::waves);
+        p.engine->prepare (44100.0);
+        constexpr uint32_t frames = 4096;
+        std::vector<float> stereo (2 * frames);
+        uint32_t at = 0;
+        const auto until = [&] (uint32_t end)
+        {
+            while (at < end)
+            {
+                const uint32_t n = std::min (block, end - at);
+                p.engine->render (stereo.data() + at, stereo.data() + frames + at, n);
+                at += n;
+            }
+        };
+        for (int key = 44; key <= 48; ++key) p.engine->noteOn (key, 0.8f);
+        for (uint32_t i = 0; i < 8; ++i)
+        {
+            const uint32_t hit = 1024 + 321 * i;
+            until (hit);
+            p.set (motionX, (i & 1) ? 1.0f : -1.0f);
+            p.set (motionSync, (i & 2) ? 1.0f : 0.0f);
+            p.set (osc2Unison, (i & 1) ? 4.0f : 2.0f);
+            for (int key = 44; key <= 48; ++key) p.engine->noteOff (key), p.engine->noteOn (key - 8, 0.8f);
+            until (hit + 12);
+            p.set (osc2Unison, 4);
+            for (int key = 44; key <= 48; ++key) p.engine->noteOff (key - 8), p.engine->noteOn (key, 0.8f);
+        }
+        until (frames);
+        return stereo;
+    };
+    const auto want = play (64);
+    check (std::any_of (want.begin(), want.end(), [] (float v) { return std::fabs (v) > 0.001f; }),
+           "the short-span passage sounds", (double) (want.size() / 2));
+    for (uint32_t block : { 1u, 2u, 3u, 37u })
+        check (std::memcmp (play (block).data(), want.data(), want.size() * sizeof (float)) == 0,
+               "same stereo samples on split unison retriggers in blocks of", block);
+}
+
 int main()
 {
     uint32_t mode; // as the plug-in's process call: flush to zero
     asm volatile ("vmrs %0, fpscr" : "=r" (mode));
     asm volatile ("vmsr fpscr, %0" :: "r" (mode | (1u << 24)));
+    motionCoordinates();
+    shortUnisonSpans();
     sixteenVoices();
     stealsAreSmooth();
     reverbSettles();

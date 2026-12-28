@@ -417,7 +417,7 @@ The page draws nothing while nothing changes; while notes sound it moves at 25 f
 
 The [SP-16 software map](docs/sp16-software-map.md) traces a pad strike through the host, voices, effects and panel, and gives the ARM audio comparison commands.
 
-The SP-16 source build, version **0.4.4-sp16.35**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. It also has `org.sixteen.transpose/1` for the host's track transpose. The page and the pad map for the MPC edition's host are left out of this build. The 780 × 285 Reverie panel sits between the
+The SP-16 source build, version **0.4.4-sp16.36**, implements `sp16plugins` 0.2: `org.sixteen.screen/2` (dirty rectangles, coalesced `request_redraw`, and optional `clap.timer-support`), `clap.remote-controls` across all 18 six-encoder banks with `suggest_page`, and paired Motion X/Y touch-drag gestures, while keeping `org.sixteen.screen/1` beside it for v1 hosts. It also has `org.sixteen.transpose/1` for the host's track transpose. The page and the pad map for the MPC edition's host are left out of this build. The 780 × 285 Reverie panel sits between the
 host's track header and its six-encoder strip on the 800 × 480 display.
 
 In the track menu, choose **TRACK TYPE → PLUGIN → SELECT PLUGIN → hdslave
@@ -496,7 +496,7 @@ To create a stick ZIP after building, use a local [sp16plugins checkout](https:/
 The ZIP holds what is dragged into the stick's `Plugins` folder: `Reverie.clap`, and the `Reverie` folder with the [SP-16 guide](docs/sp16-guide.md), the illustrated controls and the licenses in `docs/`.
 
 ```sh
-tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.35-SP-16.zip
+tools/package-sp16.sh /path/to/sp16plugins build/Reverie-sp16.clap build/Reverie-0.4.4-sp16.36-SP-16.zip
 ```
 
 ## Sounds
@@ -508,6 +508,62 @@ Deep Ocean, Starfield, Lo-Fi Dream, Gospel Glow, Breath of Angels, Velour Swell,
 Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
+
+### Chord changes and sustained load in 0.4.4-sp16.36
+
+The SP-16 build keeps the 16 voices, note fades and presets from 0.4.4-sp16.35.
+It reuses Motion calculations across voices, mixes four unison streams at a time and
+reads the same wavetable samples from a new layout. It also does less work when a
+chord replaces existing notes and when the reverb crosses a delay buffer boundary.
+
+Under Cortex-A9 QEMU, all 25 factory presets used fewer guest ARM instructions in
+the five-pad test with Strum at zero. The average fell by 5.2–13.2% and the
+peak by 4.9–12.7%. The table shows the five presets with the highest previous average.
+
+| Preset | Mean in .35 | Mean in .36 | Peak in .35 | Peak in .36 |
+| --- | ---: | ---: | ---: | ---: |
+| Velvet Nebula | 162,939 | 152,444 | 249,312 | 236,161 |
+| Polar Lights | 161,566 | 147,830 | 244,146 | 228,342 |
+| Silk Strings | 156,938 | 146,454 | 238,971 | 225,856 |
+| Velour Swell | 156,905 | 146,444 | 238,950 | 225,862 |
+| Sunrise Bloom | 155,041 | 139,825 | 243,424 | 217,052 |
+
+All 18 standard workloads improved in both average and peak count. On the extended
+chord passage, the peak of the 64 follow-up callbacks fell from 311,435 to 285,926.
+The stress test below counts 311 full callbacks per scene, including the first.
+The eight-call column is the highest sum over eight consecutive callbacks.
+
+| Scene | Peak in .35 | Peak in .36 | Eight calls in .35 | Eight calls in .36 |
+| --- | ---: | ---: | ---: | ---: |
+| Repeated five-pad changes | 285,677 | 263,693 | 1,886,440 | 1,739,145 |
+| Polar Lights, repeated changes | 266,718 | 249,099 | 1,754,468 | 1,623,436 |
+| Motion double strike | 384,662 | 350,811 | 1,787,382 | 1,623,999 |
+| Motion retrigger | 353,434 | 300,331 | 1,924,637 | 1,641,988 |
+| Rapid preset changes | 477,994 | 471,980 | 3,693,632 | 3,648,756 |
+
+The cache model below counts distinct data lines, L1 data misses, L1 instruction
+misses and guest instructions in block 128, in that order. Each row compares the
+same stack placement. The model uses separate 32 KiB, four-way caches with 32-byte lines.
+
+| Scene and stack | 0.4.4-sp16.35 | 0.4.4-sp16.36 |
+| --- | ---: | ---: |
+| Burst, short | 2,828 / 3,982 / 287 / 252,493 | 2,818 / 3,838 / 253 / 231,538 |
+| Dense strike, short | 2,758 / 4,644 / 340 / 283,389 | 2,746 / 4,586 / 284 / 262,925 |
+| Offset strike, short | 2,733 / 4,473 / 356 / 261,694 | 2,719 / 4,235 / 311 / 241,731 |
+| Burst, long | 2,828 / 3,988 / 287 / 252,493 | 2,818 / 3,819 / 253 / 231,538 |
+| Dense strike, long | 2,758 / 4,632 / 340 / 283,389 | 2,746 / 4,586 / 284 / 262,925 |
+| Offset strike, long | 2,733 / 4,429 / 356 / 261,694 | 2,719 / 4,229 / 311 / 241,731 |
+
+The fixtures process up to 64 frames at 44.1 kHz. The preset comparison excludes the first 48 callbacks.
+All 85 reference audio hashes matched, as did the stereo output of each paired
+stress test. Saved state matched in both directions for all 25 presets.
+These offline counts cannot establish playback headroom or freedom from dropouts
+on a physical SP-16. [Test commands and implementation notes](docs/sp16-software-map.md#reproduce-the-comparison)
+
+| ARMv7 build | SHA-256 of the CLAP |
+| --- | --- |
+| 0.4.4-sp16.35 | `4719381e27cd76222e8a96b8264f968f15a2a421de06964f62e8be6f4fd1dc08` |
+| 0.4.4-sp16.36 | `2ea4daa822e6f8bd9bd428538d8db0f745bd99fe472eec268d9bc0f4ba5bbff9` |
 
 ### Voices that make room for each other in 0.4.4-sp16.35
 

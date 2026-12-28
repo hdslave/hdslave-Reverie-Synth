@@ -79,6 +79,29 @@ static bool phaseMatches (uint32_t bits, uint32_t mode)
     return false;
 }
 
+// A negative pitch octave and a positive filter cutoff share the vector. Check their
+// individual scalar results, including both sides of each exponent boundary.
+static bool exponentLanes()
+{
+    for (int i = -128; i <= 128; ++i)
+    {
+        const float x = (float) i;
+        const float input[] = { std::nextafter (x, -129.0f), x, std::nextafter (x, 129.0f), 0.375f - x };
+        float out[4];
+        vst1q_f32 (out, reverie::fast::exp2 (vld1q_f32 (input)));
+        for (int j = 0; j < 4; ++j)
+        {
+            const float expected = reverie::fast::exp2 (input[j]);
+            if (std::memcmp (&expected, out + j, sizeof (float)) != 0)
+            {
+                std::fprintf (stderr, "exp2 lane %d at %a expected %a, got %a\n", j, input[j], expected, out[j]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 int main()
 {
     if (! checkSegments()) return 1;
@@ -89,6 +112,7 @@ int main()
     {
         const uint32_t fpscr = (saved & ~(7u << 22)) | (mode << 22);
         asm volatile ("vmsr fpscr, %0" :: "r" (fpscr) : "memory");
+        if (reverie::fast::neonMatchesScalar (mode) && ! exponentLanes()) ++failures;
         // Check both sides of the sine folds and reduction boundary, including the wrap at one.
         for (uint32_t edge : { 0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3f800000u })
             for (uint32_t bits = edge - 8; bits <= edge + 8 && bits < 0x3f800000u; ++bits)

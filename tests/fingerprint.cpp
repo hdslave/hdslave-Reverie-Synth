@@ -23,7 +23,7 @@
 #include <vector>
 
 #ifdef REVERIE_PROFILE_CALLBACKS
-// The unit benchmark counts only the process calls after the first 48 hardware-sized blocks.
+// Pressure runs include the first callback. Other benchmarks warm up for 48 hardware blocks.
 extern "C" __attribute__((noinline, noclone)) void bench_begin() { asm volatile ("" ::: "memory"); }
 extern "C" __attribute__((noinline, noclone)) void bench_end() { asm volatile ("" ::: "memory"); }
 #endif
@@ -62,15 +62,20 @@ uint64_t fnv (uint64_t h, const void* data, size_t n)
 uint64_t render (const Scenario& s)
 {
     const clap_plugin* plugin = factory->create_plugin (factory, &host, "com.hdslave.reverie");
-    plugin->init (plugin);
+    const auto fail = [&] (const char* stage)
+    {
+        std::fprintf (stderr, "FAIL %s: %s\n", s.name.c_str(), stage);
+        std::exit (1);
+    };
+    if (! plugin || ! plugin->init (plugin)) fail ("plug-in initialization");
     if (! s.preset.empty())
     {
         const auto* presets = static_cast<const clap_plugin_preset_load*> (plugin->get_extension (plugin, CLAP_EXT_PRESET_LOAD));
-        if (! presets->from_location (plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, s.preset.c_str()))
-            std::printf ("no preset %s\n", s.preset.c_str());
+        if (! presets || ! presets->from_location (plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, s.preset.c_str()))
+            fail ("could not load preset");
     }
-    plugin->activate (plugin, s.rate, 1, 4096);
-    plugin->start_processing (plugin);
+    if (! plugin->activate (plugin, s.rate, 1, 4096)) fail ("activation");
+    if (! plugin->start_processing (plugin)) fail ("start processing");
     struct Any { union { clap_event_header header; clap_event_note note; clap_event_param_value param; clap_event_midi midi; }; };
     std::vector<Any> list;
     clap_input_events in { &list, [] (const clap_input_events* e) { return (uint32_t) static_cast<std::vector<Any>*> (e->ctx)->size(); },
@@ -88,6 +93,15 @@ uint64_t render (const Scenario& s)
         for (const auto& e : s.events)
             if (e.kind != 4 && e.frame >= at && e.frame < at + n)
             {
+#ifdef REVERIE_BENCH_PRESSURE
+                if (e.kind == 5) // load before the first sample of this block
+                {
+                    const auto* presets = static_cast<const clap_plugin_preset_load*> (plugin->get_extension (plugin, CLAP_EXT_PRESET_LOAD));
+                    if (! presets || ! presets->from_location (plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, presetTable[e.key].key))
+                        fail ("could not switch preset");
+                    continue;
+                }
+#endif
                 Any a {};
                 const uint32_t t = (uint32_t) (e.frame - at);
                 if (e.kind == 3)
@@ -112,12 +126,18 @@ uint64_t render (const Scenario& s)
         p.in_events = &in;
         p.out_events = &out;
 #ifdef REVERIE_PROFILE_CALLBACKS
-        if (at >= 48 * 64) bench_begin();
+#ifdef REVERIE_BENCH_PRESSURE
+        constexpr uint64_t first = 0;
+#else
+        constexpr uint64_t first = 48 * 64;
 #endif
-        plugin->process (plugin, &p);
+        if (at >= first) bench_begin();
+#endif
+        const auto status = plugin->process (plugin, &p);
 #ifdef REVERIE_PROFILE_CALLBACKS
-        if (at >= 48 * 64) bench_end();
+        if (at >= first) bench_end();
 #endif
+        if (status == CLAP_PROCESS_ERROR) fail ("audio processing");
         for (uint32_t i = 0; i < n; ++i) // frame by frame, so the hash does not depend on the block
         {
             h = fnv (h, &l[i], 4);
@@ -256,6 +276,78 @@ std::vector<Scenario> scenarios()
                 for (int key : keys[hit & 1]) events.push_back (On (at + 12, key));
         }
         list.push_back ({ "extended-chords", "", events, 44100.0, 5.1, 64 });
+    }
+#endif
+#ifdef REVERIE_BENCH_PRESSURE
+    // Count only full callbacks, including the last one.
+    constexpr double pressureSeconds = 311 * 64 / 44100.0;
+    static_assert (uint64_t (pressureSeconds * 44100.0) == 311 * 64);
+    // Sweep double strikes across every position in the 16-sample control tick.
+    // The extra attack lands while the first chord is still fading.
+    for (const std::string mode : { "double", "fast", "move", "release", "strum", "layers", "retrig", "sync" })
+    {
+        const bool sweeping = mode == "move";
+        auto events = heavy;
+        if (mode == "layers") events = { P (0, strum, 0) };
+        if (mode == "strum") events.push_back (P (0, strum, 0.16));
+        if (mode == "fast" || sweeping) events.push_back (P (0, ampAttack, 0.0));
+        if (mode == "retrig" || mode == "sync")
+            events.insert (events.end(), { P (0, motionShape, Motion::star), P (0, motionDepth, 1.0),
+                                           P (0, motionRetrig, 1), P (0, motionSync, mode == "sync") });
+        if (mode == "release") events.push_back (P (0, ampRelease, 0.0));
+        const int keys[2][5] = { { 44, 45, 46, 47, 48 }, { 36, 37, 49, 50, 51 } };
+        for (int key : keys[0]) events.push_back (On (0, key));
+        for (int hit = 0; hit < 16; ++hit)
+        {
+            const uint64_t at = 8192 + hit * 641u;
+            for (int key : keys[0]) events.push_back (Off (at, key));
+            for (int key : keys[1]) events.push_back (On (at, key));
+            for (int key : keys[1]) events.push_back (Off (at + 12, key));
+            for (int key : keys[0]) events.push_back (On (at + 12, key));
+            if (mode == "retrig" || mode == "sync")
+            {
+                events.push_back (P (at, motionSpread, (hit & 1) ? 0.0 : 1.0));
+                events.push_back (P (at + 9, motionSync, (hit & 2) != 0));
+                events.push_back (P (at + 17, motionRetrig, (hit & 4) != 0));
+            }
+            if (sweeping)
+                for (int i = 0; i < 64; i += 3)
+                    events.push_back (P (at + i, motionX, (i - 32) / 32.0));
+        }
+        list.push_back ({ "pressure-" + mode, mode == "layers" ? "velvet-nebula" : "", events, 44100.0, pressureSeconds, 64 });
+    }
+    // Four clusters of four five-pad replacements. Vary the sample offset
+    // across all 16 control positions while the previous chord still fades.
+    for (bool polar : { false, true })
+    {
+        auto events = polar ? std::vector<Event> { P (0, strum, 0) } : heavy;
+        const int keys[2][5] = { { 44, 45, 46, 47, 48 }, { 36, 37, 49, 50, 51 } };
+        for (int key : keys[0]) events.push_back (On (0, key));
+        for (int hit = 0; hit < 16; ++hit)
+        {
+            const uint64_t at = 8192 + (hit / 4) * 2816 + (hit % 4) * 128 + (7 * hit) % 64;
+            for (int key : keys[hit & 1]) events.push_back (Off (at, key));
+            for (int key : keys[1 - (hit & 1)]) events.push_back (On (at, key));
+        }
+        list.push_back ({ polar ? "pressure-polar" : "pressure-bursts", polar ? "polar-lights" : "", events, 44100.0, pressureSeconds, 64 });
+    }
+
+    // Keep one processor running as a host loads each factory sound.
+    // The preset request itself runs outside the measured audio callback.
+    {
+        std::vector<Event> events;
+        static_assert (presetCount <= 310);
+        for (int index = 0; index < presetCount; ++index)
+        {
+            const uint64_t at = (uint64_t) index * (310 / presetCount) * 64;
+            events.push_back ({ at, 5, index, 0.0 });
+            for (int key = 44; key < 49; ++key)
+            {
+                events.push_back (On (at, key));
+                events.push_back (Off (at + 8 * 64, key));
+            }
+        }
+        list.push_back ({ "pressure-switch", "", events, 44100.0, pressureSeconds, 64 });
     }
 #endif
 #ifdef REVERIE_BENCH_PRESETS

@@ -154,9 +154,35 @@ private:
         // conflicts between simultaneous oscillators. Both gaps count cache lines.
         struct Band { uint8_t level, gapLines, pairGap; };
         constexpr Band layout[] {
-            { 6, 0, 0 }, { 7, 0, 0 }, { 8, 0, 0 }, { 3, 11, 7 }, { 4, 16, 2 },
-            { 2, 5, 0 }, { 9, 0, 0 }, { 1, 11, 0 }, { 0, 0, 0 }, { 5, 1, 6 }
+            { 5, 0, 0 }, { 6, 12, 2 }, { 3, 2, 1 }, { 2, 8, 0 }, { 9, 8, 0 },
+            { 8, 4, 1 }, { 4, 1, 0 }, { 1, 0, 0 }, { 7, 12, 1 }, { 0, 9, 6 }
         };
+        // Each pitch band can place simultaneous waves in different cache sets.
+        // Only construction uses this order. Audio still indexes by wave, frame and level.
+        static constexpr uint8_t sourceOrder[][waveCount] {
+            { 6, 8, 0, 4, 10, 2, 1, 11, 7, 9, 5, 3 },
+            { 7, 11, 0, 3, 6, 1, 8, 4, 2, 5, 10, 9 },
+            { 8, 9, 4, 10, 7, 0, 11, 2, 3, 5, 1, 6 },
+            { 3, 5, 0, 10, 11, 2, 4, 9, 1, 8, 7, 6 },
+            { 6, 10, 1, 8, 4, 2, 0, 3, 11, 9, 7, 5 },
+            { 9, 3, 0, 8, 7, 2, 11, 1, 10, 5, 6, 4 },
+            { 6, 8, 0, 4, 10, 2, 1, 11, 7, 9, 5, 3 },
+            { 6, 8, 0, 4, 10, 2, 1, 11, 7, 9, 5, 3 },
+            { 6, 8, 0, 4, 10, 2, 1, 11, 7, 9, 5, 3 },
+            { 6, 8, 0, 4, 10, 2, 1, 11, 7, 9, 5, 3 },
+        };
+        static_assert ([] (const uint8_t (&orders)[waveLevels][waveCount]) {
+            for (const auto& order : orders)
+            {
+                bool seen[waveCount] {};
+                for (uint8_t wave : order)
+                {
+                    if (wave >= waveCount || seen[wave]) return false;
+                    seen[wave] = true;
+                }
+            }
+            return true;
+        } (sourceOrder), "each wave must appear once per band");
         // The allocation counts every pitch band exactly once.
         static_assert ([] (const Band (&bands)[waveLevels]) {
             bool seen[waveLevels] {};
@@ -206,9 +232,10 @@ private:
         {
             const int l = band.level;
             out += band.gapLines * lineFloats;
-            for (int w = 0; w < waveCount; ++w)
+            for (int slot = 0; slot < waveCount; ++slot)
             {
-                if ((w & 3) == 2) out += band.pairGap * lineFloats;
+                const int w = sourceOrder[l][slot];
+                if ((slot & 3) == 2) out += band.pairGap * lineFloats;
                 for (int s = 0; s < waveFrames - 1; ++s)
                     copySegment (w, s, l);
             }
