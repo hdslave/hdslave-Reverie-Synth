@@ -27,8 +27,8 @@
 | --- | --- | --- |
 | MPC Sample | [0.6.13](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/v0.6.13/Reverie-0.6.13-MPC-Sample.zip) | [MPC install](#install) · `main` |
 | SP-16 | [0.4.4-sp16.36](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/sp16-v0.4.4-sp16.36/Reverie-0.4.4-sp16.36-SP-16.zip) | [Install the release](https://github.com/hdslave/hdslave-Reverie-Synth/blob/sp16-v0.4.4-sp16.36/docs/sp16-guide.md#install) · [Build from `sp16-screen`](https://github.com/hdslave/hdslave-Reverie-Synth/tree/sp16-screen#sp-16) |
-| macOS Universal | [0.3.16 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.16/Reverie-0.3.16-macOS-universal.zip) | [Desktop guide](mac-clap/README.md) · `main` |
-| Windows x64 | [0.3.16 CLAP and VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.16/Reverie-0.3.16-Windows-x64.zip) | [Desktop guide](mac-clap/README.md) · `main` |
+| macOS Universal | 0.3.17 · [CLAP](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.17/Reverie-0.3.17-macOS-universal-CLAP.zip) · [VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.17/Reverie-0.3.17-macOS-universal-VST3.zip) | [Desktop guide](mac-clap/README.md) · `main` |
+| Windows x64 | 0.3.17 · [CLAP](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.17/Reverie-0.3.17-Windows-x64-CLAP.zip) · [VST3](https://github.com/hdslave/hdslave-Reverie-Synth/releases/download/desktop-v0.3.17/Reverie-0.3.17-Windows-x64-VST3.zip) | [Desktop guide](mac-clap/README.md) · `main` |
 
 On the SP-16, [0.4.4-sp16.36](https://github.com/hdslave/hdslave-Reverie-Synth/releases/tag/sp16-v0.4.4-sp16.36) keeps all 16 voices and reduces the work of playing overlapping chords. In a five-pad test with Strum at zero, all 25 factory sounds matched the previous release’s stereo hashes and used 5.2–13.2% fewer ARM instructions on average under Cortex-A9 emulation. Real-time load on the device remains unverified.
 
