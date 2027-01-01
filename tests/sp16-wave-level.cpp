@@ -44,6 +44,25 @@ static bool checkSegments()
     return true;
 }
 
+// Every sample of every segment to the bit: FNV-1a over the floats in logical order, as 0.4.4-sp16.36 makes them.
+static bool checkSamples()
+{
+    using namespace reverie;
+    const auto& bank = WaveBank::get();
+    uint64_t hash = 14695981039346656037ull;
+    for (int w = 0; w < waveCount; ++w)
+        for (int s = 0; s < waveFrames - 1; ++s)
+            for (int l = 0; l < waveLevels; ++l)
+            {
+                const auto* bytes = reinterpret_cast<const unsigned char*> (bank.segment (w, s, l));
+                for (size_t i = 0; i < 2 * (WaveBank::lengthAt (l) + 1) * sizeof (float); ++i)
+                    hash = (hash ^ bytes[i]) * 1099511628211ull;
+            }
+    if (hash == 0x157376fb6134ded0ull) return true;
+    std::fprintf (stderr, "The wavetables changed: %016llx\n", (unsigned long long) hash);
+    return false;
+}
+
 // Keep the reference divide in the current FPSCR mode for every call.
 __attribute__((noinline)) static int referenceLevel (float cycles)
 {
@@ -104,7 +123,7 @@ static bool exponentLanes()
 
 int main()
 {
-    if (! checkSegments()) return 1;
+    if (! checkSegments() || ! checkSamples()) return 1;
     uint32_t saved;
     asm volatile ("vmrs %0, fpscr" : "=r" (saved));
     int failures = 0;
@@ -133,6 +152,6 @@ int main()
     }
     asm volatile ("vmsr fpscr, %0" :: "r" (saved) : "memory");
     if (failures != 0) return 1;
-    std::puts ("Wavetable layout passed. All nine wavetable transitions and wrapped LFO boundaries matched in all eight ARM FP modes.");
+    std::puts ("Wavetable layout and samples passed. All nine wavetable transitions and wrapped LFO boundaries matched in all eight ARM FP modes.");
     return 0;
 }

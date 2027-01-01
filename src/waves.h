@@ -3,7 +3,8 @@
 // cancellation). Every frame is built once, band-limited, for ten ranges of pitch: level L holds harmonics up to
 // 512 / 2^L in a table eight times as long (at least 64 samples), so linear interpolation stays clean (its images
 // under -45 dB). The bank is
-// made the first time a plug-in is created (about 20 ms) and shared by every instance; it is read only after that.
+// made the first time a plug-in is created and shared by every instance; it is read only after that. The SP-16's libm
+// makes that wait long, so each sine, power and exponential that frames or pitch bands share is worked out once.
 //
 // The oscillators read a segment (the span between frame f and f + 1) laid out for one 128-bit load a sample: each
 // point i holds the pair (frame f at i, frame f + 1 less frame f at i), so the four floats at 2i are both frames at
@@ -14,7 +15,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -108,6 +108,11 @@ private:
 
     using Spectrum = std::vector<double>; // amplitudes of harmonics 1..512 (index h - 1); negative flips the phase
 
+    // Plain pairs: std::complex checks every product for NaN.
+    struct Complex { double re = 0.0, im = 0.0; };
+    using Bins = std::vector<Complex>;
+    static Complex times (Complex a, Complex b) { return { a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re }; }
+
     WaveBank()
     {
         size_t total = 0;
@@ -116,14 +121,29 @@ private:
         std::vector<float> storage (total * waveCount * waveFrames);
         const float* frames[waveCount][waveFrames][waveLevels];
         float* at = storage.data();
+        const Bins factors = fftFactors();
+        const Complex natural = turn (0.0); // the turn of every harmonic whose phase is 0
+        Bins turns (topHarmonics), bins (topHarmonics), work (lengthAt (0));
+        std::vector<double> shared (topHarmonics);
         for (int w = 0; w < waveCount; ++w)
         {
-            std::vector<double> phase (topHarmonics);
-            phases (w, phase);
+            std::vector<bool> turned (topHarmonics, naturalPhases (w));
+            if (naturalPhases (w)) std::fill (turns.begin(), turns.end(), natural);
+            for (int h = 1; h <= topHarmonics; ++h) shared[(size_t) (h - 1)] = sharedTerm (w, h);
             for (int f = 0; f < waveFrames; ++f)
             {
                 Spectrum a (topHarmonics, 0.0);
-                spectrum (w, f, a);
+                spectrum (w, f, shared, a);
+                for (size_t i = 0; i < topHarmonics; ++i)
+                {
+                    if (! turned[i] && a[i] != 0.0)
+                    {
+                        turns[i] = turn (hashPhase (w, (int) i + 1));
+                        turned[i] = true;
+                    }
+                    const double half = 0.5 * a[i];
+                    bins[i] = { half * turns[i].re, half * turns[i].im };
+                }
                 // The same loudness at every frame: the full table's RMS set to 0.3.
                 double power = 0.0;
                 for (double x : a) power += 0.5 * x * x;
@@ -131,7 +151,7 @@ private:
                 for (int l = 0; l < waveLevels; ++l)
                 {
                     const uint32_t n = lengthAt (l);
-                    synthesize (a, phase, harmonicsAt (l), n, gain, at);
+                    synthesize (bins, factors, harmonicsAt (l), n, gain, work, at);
                     frames[w][f][l] = at;
                     at += n + 1;
                 }
@@ -256,22 +276,41 @@ private:
         return (double) x / 4294967296.0 * 2.0 * M_PI;
     }
 
-    static void phases (int w, std::vector<double>& phase)
+    static bool naturalPhases (int w) { return w == 0 || w == 1 || w == 3 || w == 6 || w == 8 || w == 11; } // the shapes look as named
+
+    // e^{i (phase - pi / 2)}, which every frame and pitch band of a harmonic shares. Worked out once each: the SP-16's
+    // libm needs its slow exact path for some angles, pi / 2 among them.
+    static Complex turn (double phase)
     {
-        const bool natural = w == 0 || w == 1 || w == 3 || w == 6 || w == 8 || w == 11; // the shapes look as named
-        for (int h = 1; h <= topHarmonics; ++h) phase[h - 1] = natural ? 0.0 : hashPhase (w, h);
+        const double angle = phase - M_PI / 2.0;
+        return { std::cos (angle), std::sin (angle) };
     }
 
     static double bump (double x, double centre, double width) { const double d = (x - centre) / width; return std::exp (-0.5 * d * d); }
     static double resonance (double f, double centre, double bandwidth) { const double d = (f - centre) / bandwidth; return 1.0 / (1.0 + d * d); }
 
-    // Each wave's four frames, as harmonic amplitudes.
-    static void spectrum (int w, int f, Spectrum& a)
+    static constexpr double ref = 220.0; // the pitch the formants are tuned for (they move with the note, as a wavetable's do)
+
+    // What spectrum() needs of harmonic h at every frame of a wave, worked out once.
+    static double sharedTerm (int w, int h)
     {
-        const double ref = 220.0; // the pitch the formants are tuned for (they move with the note, as a wavetable's do)
+        const double x = h, hz = ref * h;
+        switch (w)
+        {
+            case 2: return std::exp (-hz / 9000.0);
+            case 3: return std::exp (-hz / 12000.0);
+            case 6: case 7: return std::log2 (x);
+            case 10: return std::pow (x, 1.1);
+            default: return 0.0;
+        }
+    }
+
+    // Each wave's four frames, as harmonic amplitudes.
+    static void spectrum (int w, int f, const std::vector<double>& shared, Spectrum& a)
+    {
         for (int h = 1; h <= topHarmonics; ++h)
         {
-            const double x = h, hz = ref * h;
+            const double x = h, hz = ref * h, common = shared[(size_t) (h - 1)];
             double v = 0.0;
             switch (w)
             {
@@ -285,7 +324,7 @@ private:
                 case 1: // Hollow Pulse: square to a narrow pulse
                 {
                     static const double duty[waveFrames] = { 0.5, 0.36, 0.22, 0.11 };
-                    v = std::sin (M_PI * x * duty[f]) / x;
+                    if (f > 0 || h % 2 == 1) v = std::sin (M_PI * x * duty[f]) / x; // a square has no even harmonics
                     break;
                 }
                 case 2: // Choir: Oo, Oh, Ah, Eh
@@ -294,14 +333,14 @@ private:
                     static const double B[3] = { 90, 110, 170 }, G[3] = { 1.0, 0.55, 0.22 };
                     double env = 0.012;
                     for (int k = 0; k < 3; ++k) env += G[k] * resonance (hz, F[f][k], B[k]);
-                    v = env / std::sqrt (x) * std::exp (-hz / 9000.0);
+                    v = env / std::sqrt (x) * common;
                     break;
                 }
                 case 3: // Strings: bowed, the bow at four places, a body
                 {
                     static const double beta[waveFrames] = { 1.0 / 7.3, 1.0 / 9.6, 1.0 / 5.4, 1.0 / 12.5 };
                     const double body = 1.0 + 0.7 * resonance (hz, 440, 160) + 0.45 * resonance (hz, 2600, 900);
-                    v = (0.2 + 0.8 * std::fabs (std::sin (M_PI * x * beta[f]))) / x * body * std::exp (-hz / 12000.0);
+                    v = (0.2 + 0.8 * std::fabs (std::sin (M_PI * x * beta[f]))) / x * body * common;
                     if (h % 2 == 0) v = -v;
                     break;
                 }
@@ -327,12 +366,12 @@ private:
                 case 6: // Spectra: a resonant band swept up the harmonics
                 {
                     static const double centre[waveFrames] = { 1.6, 3.0, 4.4, 5.8 };
-                    v = 0.12 / x + bump (std::log2 (x), centre[f], 0.38) / std::sqrt (x);
+                    v = 0.12 / x + bump (common, centre[f], 0.38) / std::sqrt (x);
                     break;
                 }
                 case 7: // Octaves: octave stacks, then fifths among them
                 {
-                    const int p = (int) std::lround (std::log2 (x));
+                    const int p = (int) std::lround (common);
                     static const double tilt[waveFrames] = { 0.55, 0.72, 0.86, 0.86 };
                     if ((1 << p) == h) v = std::pow (tilt[f], p);
                     if (f >= 2 && h % 3 == 0)
@@ -363,7 +402,7 @@ private:
                 {
                     static const double even[waveFrames] = { 0.04, 0.25, 0.55, 0.85 };
                     static const double formant[waveFrames] = { 1500, 1300, 1150, 1800 };
-                    v = (h % 2 == 1 ? 1.0 : even[f]) / std::pow (x, 1.1) * (0.4 + resonance (hz, formant[f], 600));
+                    v = (h % 2 == 1 ? 1.0 : even[f]) / common * (0.4 + resonance (hz, formant[f], 600));
                     break;
                 }
                 default: // Sine: pure, then gentle organ partials
@@ -377,49 +416,82 @@ private:
         }
     }
 
-    // x[i] = gain * sum over h <= harmonics of a[h] sin (2 pi h i / n + phase[h]), by an inverse FFT.
-    static void synthesize (const Spectrum& a, const std::vector<double>& phase, int harmonics, uint32_t n, double gain, float* out)
+    // The factors of an inverse FFT's passes, the same at every length: pass `half` joins blocks of that length with
+    // e^{i pi k / half} at half + k.
+    static Bins fftFactors()
     {
-        std::vector<std::complex<double>> x (n);
-        const int top = std::min<int> (harmonics, (int) n / 2 - 1);
-        for (int h = 1; h <= top; ++h)
+        Bins factors (lengthAt (0));
+        for (size_t half = 1; half < factors.size(); half *= 2)
         {
-            // sin (t + p) = Im (e^{i (t + p)}): the bin h coefficient is -i/2 e^{ip}, the bin n - h its conjugate
-            const std::complex<double> c = std::polar (0.5 * a[(size_t) (h - 1)], phase[(size_t) (h - 1)] - M_PI / 2.0);
-            x[(size_t) h] = c;
-            x[(size_t) (n - (uint32_t) h)] = std::conj (c);
+            const double angle = 2.0 * M_PI / (double) (2 * half);
+            const Complex step { std::cos (angle), std::sin (angle) };
+            Complex w { 1.0, 0.0 };
+            for (size_t k = 0; k < half; ++k, w = times (w, step)) factors[half + k] = w;
         }
-        fft (x, true);
-        for (uint32_t i = 0; i < n; ++i) out[i] = (float) (gain * x[i].real());
-        out[n] = out[0];
+        return factors;
     }
 
-    static void fft (std::vector<std::complex<double>>& x, bool inverse)
+    // x[i] = gain * sum over h <= harmonics of a[h] sin (2 pi h i / n + phase[h]), by an inverse FFT of
+    // bins[h - 1] = -i/2 a[h] e^{i phase[h]} (sin (t + p) = Im (e^{i (t + p)})) and, at n - h, its conjugate.
+    static void synthesize (const Bins& bins, const Bins& factors, int harmonics, uint32_t n, double gain, Bins& x, float* out)
     {
-        const size_t n = x.size();
-        for (size_t i = 1, j = 0; i < n; ++i)
+        // The harmonics fill at most an eighth of the table, so of the four bins that the first two passes join (b and
+        // b + n/4, n/2, 3n/4) the middle two are always empty: both passes are done as each harmonic is placed.
+        std::fill_n (x.begin(), n, Complex {});
+        const uint32_t quarter = n / 4;
+        const auto group = [&] (uint32_t b) { // where the bit-reversed order puts bins b, b + n/2, b + n/4, b + 3n/4
+            uint32_t at = 0;
+            for (uint32_t bit = 1; bit < quarter; bit *= 2, b /= 2) at = 2 * at + (b & 1u);
+            return &x[4 * at];
+        };
+        const Complex quarterTurn = factors[3];
+        for (uint32_t h = 1; h <= (uint32_t) harmonics; ++h)
         {
-            size_t bit = n >> 1;
-            for (; j & bit; bit >>= 1) j ^= bit;
-            j ^= bit;
-            if (i < j) std::swap (x[i], x[j]);
+            const Complex c = bins[h - 1];
+            std::fill_n (group (h), 4, c);
         }
-        for (size_t len = 2; len <= n; len <<= 1)
+        for (uint32_t h = 1; h <= (uint32_t) harmonics; ++h)
         {
-            const double angle = (inverse ? 2.0 : -2.0) * M_PI / (double) len;
-            const std::complex<double> step (std::cos (angle), std::sin (angle));
-            for (size_t i = 0; i < n; i += len)
-            {
-                std::complex<double> w (1.0, 0.0);
-                for (size_t k = 0; k < len / 2; ++k)
+            const Complex c { bins[h - 1].re, -bins[h - 1].im }, d = times ({ -c.re, -c.im }, quarterTurn);
+            Complex* const g = group (quarter - h);
+            g[0] = { g[0].re + c.re, g[0].im + c.im };
+            g[1] = { g[1].re + d.re, g[1].im + d.im };
+            g[2] = { g[2].re - c.re, g[2].im - c.im };
+            g[3] = { g[3].re - d.re, g[3].im - d.im };
+        }
+        // The other passes but the last, two at a time.
+        size_t half = 4;
+        for (; 4 * half < n; half *= 4)
+            for (size_t i = 0; i < n; i += 4 * half)
+                for (size_t k = 0; k < half; ++k)
                 {
-                    const std::complex<double> u = x[i + k], v = x[i + k + len / 2] * w;
-                    x[i + k] = u + v;
-                    x[i + k + len / 2] = u - v;
-                    w *= step;
+                    Complex* const p = &x[i + k];
+                    const Complex a = p[0], b = times (p[half], factors[half + k]);
+                    const Complex c = p[2 * half], d = times (p[3 * half], factors[half + k]);
+                    const Complex e = times ({ c.re + d.re, c.im + d.im }, factors[2 * half + k]);
+                    const Complex g = times ({ c.re - d.re, c.im - d.im }, factors[3 * half + k]);
+                    const Complex sum { a.re + b.re, a.im + b.im }, difference { a.re - b.re, a.im - b.im };
+                    p[0] = { sum.re + e.re, sum.im + e.im };
+                    p[half] = { difference.re + g.re, difference.im + g.im };
+                    p[2 * half] = { sum.re - e.re, sum.im - e.im };
+                    p[3 * half] = { difference.re - g.re, difference.im - g.im };
                 }
-            }
+        for (; half < n / 2; half *= 2)
+            for (size_t k = 0; k < half; ++k)
+                for (size_t i = k; i < n; i += 2 * half)
+                {
+                    const Complex u = x[i], v = times (x[i + half], factors[half + k]);
+                    x[i] = { u.re + v.re, u.im + v.im };
+                    x[i + half] = { u.re - v.re, u.im - v.im };
+                }
+        // The last pass keeps only the real parts.
+        for (size_t k = 0; k < half; ++k)
+        {
+            const double u = x[k].re, v = x[k + half].re * factors[half + k].re - x[k + half].im * factors[half + k].im;
+            out[k] = (float) (gain * (u + v));
+            out[k + half] = (float) (gain * (u - v));
         }
+        out[n] = out[0];
     }
 };
 } // namespace reverie

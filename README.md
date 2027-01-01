@@ -509,6 +509,27 @@ Bloom, Ethereal Vox, Mystic Reed, Polar Lights, Satin Keys.
 
 ## Cost
 
+### Loading on the SP-16 after 0.4.4-sp16.36
+
+The plug-in builds its wavetables when a host first creates it. On the SP-16 that was nearly all of its loading time:
+the unit's math library (glibc 2.13) takes thousands of instructions for many sines, powers and exponentials, and the
+construction asked for the same ones again at every frame and pitch band. Each is now worked out once. The FFT also
+shares one table of factors, skips the passes over empty bins and joins the others two at a time.
+
+| Under Cortex-A9 QEMU | 0.4.4-sp16.36 | Now |
+| --- | ---: | ---: |
+| Guest instructions for the wavetables | 1,261.8 million | 108.9 million |
+| DriftOS checks the plug-in (one process, emulated time) | 2.6 s | 0.3 s |
+| First DriftOS start, which checks all 22 plug-ins (emulated time) | 4.9–5.2 s | 2.5–3.0 s |
+
+Every wavetable sample and its place in memory are the same, which `make test-sp16-wave-level` now checks. All 85
+reference audio hashes, the panel pictures and the guest instructions of every measured callback are unchanged.
+The table code changed size and moved some of the audio code behind it, so the placed audio functions have a new order.
+In the cache model block 128 of the burst, dense and offset strikes now has 244, 291 and 315 instruction misses, against
+253, 284 and 311 before, and no more data misses.
+
+The emulated times come from a model of the unit's processor and stick, not from an SP-16.
+
 ### Chord changes and sustained load in 0.4.4-sp16.36
 
 The SP-16 build keeps the 16 voices, note fades and presets from 0.4.4-sp16.35.
